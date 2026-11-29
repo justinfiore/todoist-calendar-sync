@@ -165,21 +165,23 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         TodoistLifecycleGateway lifecycle = gateway as TodoistLifecycleGateway
         def manager = new RecurrenceLifecycleManager(plannerConfig,
             new LifecycleMarkerWriter(lifecycle, plannerConfig),
-            { String message -> System.err.println("SmartPlanner recurrence: ${message}") })
+            { String message -> System.err.println("SmartPlanner recurrence: ${message}") },
+            new todoistcaldavsync.planner.recurrence.NativeEditAdoption(plannerConfig, applicationState, lifecycle))
         def state = new ItemsSyncStateStore(integrationConfig.applicationsDir.resolve('recurrence'))
         new TodoistItemsPoller(lifecycle, state, { Map item ->
             if (item.is_deleted == true || item.isDeleted == true) return
-            Map resolved = item
-            if (plannerConfig.routing != null && !item.project_name) {
+            Map resolved = lifecycle.fetchTask((item.id ?: item.task_id).toString())
+            if (resolved == null || resolved.checked in [true, 1] || resolved.is_deleted in [true, 1] || resolved.completed_at != null) return
+            if (plannerConfig.routing != null && !resolved.project_name) {
                 // Sync items have project IDs, not names. Never infer a name or route from an ID.
                 Map snapshot = todoistRead.fetchTasks().find { it.id?.toString() == item.id?.toString() }
-                if (snapshot == null || snapshot.project_id != item.project_id) return
-                resolved = new LinkedHashMap(item)
+                if (snapshot == null || snapshot.project_id != resolved.project_id) return
+                resolved = new LinkedHashMap(resolved)
                 resolved.project_name = snapshot.project_name
             }
             Task task = Task.fromTodoistMap(resolved, plannerConfig.durationResolver,
                 plannerConfig.manualLabel, plannerConfig.timezone)
-            if (plannerConfig.planningEligible(task)) manager.process(task)
+            if (plannerConfig.planningEligible(task, true)) manager.process(task)
         })
     }
 
@@ -187,6 +189,13 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
     PollResult pollTodoistItems() {
         if (itemsPoller == null) throw new IllegalStateException('recurrence lifecycle is disabled')
         applicationState.withMutationLock {
+            applicationState.loadSyncOperations().values().findAll {
+                it.intent.type == 'native-edit-adoption' &&
+                    (it.status != 'verified' || !applicationState.syncProjectionsCommitted(it.id.toString()))
+            }.each { Map pending ->
+                new todoistcaldavsync.planner.recurrence.NativeEditAdoption(plannerConfig, applicationState,
+                    todoistRead as TodoistLifecycleGateway).resume(pending.id.toString())
+            }
             if (plannerConfig.routing != null && integrationConfig.sync.enabled == true) {
                 Map result = syncSchedules(clock.get(), clock.get().plusSeconds(86400))
                 if (result.status != 'synchronized') throw new IllegalStateException('resolve routed sync conflicts before lifecycle mutation')
@@ -195,12 +204,12 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         }
     }
 
-    LegacyCalendarMigration migration() {
+    LegacyCalendarMigration migration(boolean dateMarkers = false) {
         if (!(calendarRead instanceof ProjectionCalendarGateway) || !(todoistRead instanceof TodoistMigrationGateway)) {
             throw new IllegalStateException('provider lacks full-payload migration/account evidence ports')
         }
         new LegacyCalendarMigration(plannerConfig, integrationConfig, applicationState,
-            calendarRead as ProjectionCalendarGateway, todoistRead as TodoistMigrationGateway, clock)
+            calendarRead as ProjectionCalendarGateway, todoistRead as TodoistMigrationGateway, clock, dateMarkers)
     }
 
     /** Explicit independent authority; standalone capacity/preview do not invoke this boundary. */
@@ -449,7 +458,10 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             Task.builder().id(task.id).content(task.content).projectId(task.projectId).projectName(task.projectName)
                 .labels(task.labels).priority(priority).deadline(task.deadline).dueTime(task.dueTime)
                 .nativeDuration(task.nativeDuration).effectiveDuration(task.effectiveDuration)
-                .durationSource(task.durationSource).manual(task.manual).allDayDue(task.allDayDue).build()
+                .durationSource(task.durationSource).manual(task.manual).allDayDue(task.allDayDue)
+                .todoistDue(task.todoistDue).deadlineDate(task.deadlineDate).description(task.description)
+                .createdAt(task.createdAt).updatedAt(task.updatedAt).completedCount(task.completedCount)
+                .lifecycleMarker(task.lifecycleMarker).build()
         }
     }
 

@@ -69,25 +69,33 @@ class RoutedProjectionGatewayWireMockSpec extends Specification {
 
         then:
         created.allDay
+        created.transparent
         created.title == 'Joint: A'
         created.start == Instant.parse('2026-11-23T11:00:00Z')
         created.end == Instant.parse('2026-11-24T11:00:00Z')
         payload.contains('DTSTART;VALUE=DATE:20261124\r\nDTEND;VALUE=DATE:20261125')
+        payload.contains('TRANSP:TRANSPARENT')
 
         when:
+        payload = payload.replace('END:VEVENT', 'X-USER-NOTE:retain this\r\n folded value\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Alarm note\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT')
         CalendarEvent timed = provider.replaceProjection(created, target('2026-11-24T14:13:00Z', 2))
 
         then:
         !timed.allDay
+        !timed.transparent
         timed.start == Instant.parse('2026-11-24T14:13:00Z')
         !payload.contains('VALUE=DATE')
         payload.contains('DTSTART:20261124T141300Z')
+        payload.contains('TRANSP:OPAQUE')
+        payload.contains('X-USER-NOTE:retain this\r\n folded value')
+        payload.contains('BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Alarm note\r\nTRIGGER:-PT5M\r\nEND:VALARM')
 
         when:
         CalendarEvent dateOnly = provider.replaceProjection(timed, target('2026-11-26', 3))
 
         then:
         dateOnly.allDay
+        dateOnly.transparent
         dateOnly.start == Instant.parse('2026-11-25T11:00:00Z')
         dateOnly.end == Instant.parse('2026-11-26T11:00:00Z')
         payload.contains('DTSTART;VALUE=DATE:20261126\r\nDTEND;VALUE=DATE:20261127')

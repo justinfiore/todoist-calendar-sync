@@ -26,6 +26,7 @@ final class PlanHash {
 
     static String canonicalize(Plan plan) {
         def sb = new StringBuilder()
+        sb.append('representation=date-preference-v2\n')
         sb.append('id=').append(plan.id).append('\n')
         sb.append('version=').append(plan.version).append('\n')
         sb.append('mode=').append(plan.mode).append('\n')
@@ -40,7 +41,10 @@ final class PlanHash {
                 .append(t.todoistDue?.recurrenceFingerprintInput() ?: '').append('|')
                 .append(t.lifecycleMarker?.deadlineMode ?: '').append('|')
                 .append(t.lifecycleMarker?.deadlineSource ?: '').append('|')
-                .append(t.lifecycleMarker?.markerGeneration ?: '').append('\n')
+                .append(t.lifecycleMarker?.markerGeneration ?: '').append('|')
+                .append(t.nativeDuration ?: '').append('|').append(t.effectiveDuration).append('|')
+                .append(t.durationSource).append('|').append(t.manual).append('|').append(t.allDayDue).append('|')
+                .append(t.description ?: '').append('\n')
         }
         plan.scheduledBlocks.toSorted { a, b -> a.id <=> b.id }.each { ScheduledBlock b ->
             sb.append('block|').append(b.id).append('|')

@@ -151,7 +151,7 @@ final class ProjectionReplacementService {
         live != null && live.etag && expected.id == live.id && expected.uid == live.uid &&
             expected.calendarName == live.calendarName && expected.title == live.title &&
             expected.description == live.description && expected.start == live.start &&
-            expected.end == live.end && expected.allDay == live.allDay
+            expected.end == live.end && expected.allDay == live.allDay && expected.transparent == live.transparent
     }
 
     static String key(CalendarEvent event) { 'calendar:' + event.calendarName + ':' + event.id }

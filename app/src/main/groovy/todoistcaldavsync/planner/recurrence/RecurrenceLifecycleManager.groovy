@@ -14,11 +14,13 @@ final class RecurrenceLifecycleManager {
     private final LifecycleMarkerWriter writer
     private final Consumer<String> log
     private final LifecycleClassifier classifier = new LifecycleClassifier()
+    private final NativeEditAdoption adoption
 
     RecurrenceLifecycleManager(PlannerConfig config, LifecycleMarkerWriter writer,
-                               Consumer<String> log = { ignored -> }) {
+                               Consumer<String> log = { ignored -> }, NativeEditAdoption adoption = null) {
         if (config == null || writer == null) throw new IllegalArgumentException('config and writer are required')
         this.config = config; this.writer = writer; this.log = log
+        this.adoption = adoption
     }
 
     LifecycleTransition process(Task live) {
@@ -26,6 +28,19 @@ final class RecurrenceLifecycleManager {
             return LifecycleTransition.noop('not_eligible')
         }
         LifecycleClassification classification = classifier.classify(live, config.recurrence.seenLabel)
+        if (adoption != null && live.lifecycleMarker?.completedCount == live.completedCount &&
+            (classification.state == LifecycleState.USER_EDITED ||
+                classification.state == LifecycleState.SENTINEL_MISSING && live.lifecycleMarker.deadlineMode == 'legacy' &&
+                    (live.lifecycleMarker.recurrenceFingerprint != LifecycleSupport.fingerprint(live.todoistDue) ||
+                        live.lifecycleMarker.lastVerifiedDue != live.todoistDue.date && live.lifecycleMarker.lastPlannerDue != live.todoistDue.date ||
+                        live.lifecycleMarker.deadlineDate != live.deadlineDate))) {
+            Task adopted = adoption.adopt(live)
+            if (adopted == null) return LifecycleTransition.noop('preview_native_edit')
+            live = adopted
+            classification = classifier.classify(live, config.recurrence.seenLabel)
+            if (live.lifecycleMarker.deadlineMode != 'legacy') return new LifecycleTransition('native_edit_adopted', live, 0, false)
+            if (!has(live, config.recurrence.onboardLabel)) return new LifecycleTransition('legacy_native_edit_adopted', live, 0, false)
+        }
         if (classification.state == LifecycleState.SENTINEL_MISSING &&
             live.lifecycleMarker?.deadlineMode == 'legacy' &&
             has(live, config.recurrence.onboardLabel)) {
@@ -77,7 +92,7 @@ final class RecurrenceLifecycleManager {
 
     private LifecycleTransition onboardLegacy(Task task) {
         LifecycleMarker previous = task.lifecycleMarker
-        LocalDate deadline = previous.pendingLegacySourceDate
+        LocalDate deadline = task.deadlineDate ?: previous.pendingLegacySourceDate
         if (deadline == null) return LifecycleTransition.frozen('legacy_source_missing')
         List<String> stagedLabels = new ArrayList<>(task.labels)
         if (!has(task, config.recurrence.seenLabel)) stagedLabels << config.recurrence.seenLabel

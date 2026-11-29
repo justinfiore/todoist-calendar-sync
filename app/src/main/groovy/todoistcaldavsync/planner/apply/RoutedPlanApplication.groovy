@@ -7,6 +7,7 @@ import todoistcaldavsync.planner.migration.MigrationState
 import todoistcaldavsync.planner.state.ApplicationStateStore
 import todoistcaldavsync.planner.state.PlanStore
 import todoistcaldavsync.planner.sync.*
+import todoistcaldavsync.planner.recurrence.DuePreferenceCodec
 
 import java.time.Duration
 import java.time.Instant
@@ -47,8 +48,8 @@ final class RoutedPlanApplication {
                 def projections = new RoutedProjections(config, calendar)
                 selected.each { ScheduledBlock block ->
                     List<Task> members = block.taskIds.collect { taskId -> inventory.find { it.id == taskId } }
-                    if (members.any { it == null || it.allDayDue }) {
-                        throw new IllegalStateException('approved block requires active timed members')
+                    if (members.any { it == null }) {
+                        throw new IllegalStateException('approved block requires active members')
                     }
                     Set<String> destinations = members.collect { config.projectionDestination(it) } as Set
                     if (destinations.size() != 1 || destinations.contains(null)) {
@@ -61,9 +62,20 @@ final class RoutedPlanApplication {
                         if (!ids.add(taskId) || Duration.between(start, end) != task.effectiveDuration) {
                             throw new IllegalStateException('approved membership/duration is inconsistent')
                         }
+                        if (task.manual && task.allDayDue) {
+                            def date = DuePreferenceCodec.preferredDate(task, config.timezone)
+                            if (start.isBefore(date.atStartOfDay(config.timezone).toInstant()) ||
+                                end.isAfter(date.plusDays(1).atStartOfDay(config.timezone).toInstant())) {
+                                throw new IllegalStateException('manual date-only work must fit wholly within its civil date')
+                            }
+                        }
                         tasks[taskId] = PlanStore.taskToMap(task)
+                        Map preference = DuePreferenceCodec.conversion(task, config.timezone, writer.dueValue(task, start))
+                        if (preference != null || DuePreferenceCodec.read(task.description) != null) resources['task:' + taskId + ':preference'] = [
+                            action: 'preference', taskId: taskId, preference: preference, commandId: UUID.randomUUID().toString()]
                         resources['task:' + taskId + ':due'] = [action: 'due', taskId: taskId,
-                            start: start.toString(), commandId: UUID.randomUUID().toString()]
+                            start: start.toString(), conversion: task.allDayDue ? preference : null,
+                            commandId: UUID.randomUUID().toString()]
                     }
                     // Bound portability and consecutive geometry before any task moves, including undated tasks.
                     String uid = ManagedEventIds.uidForOccurrences(members*.occurrenceIdentity()*.occurrenceKey())
@@ -112,12 +124,29 @@ final class RoutedPlanApplication {
             }
             boolean alreadyApplied = op.status == 'verified'
             preflight(op)
+            op.intent.resources.findAll { key, value -> value.action == 'preference' }.each { String key, Map step ->
+                Map current = store.loadSyncOperations()[id]
+                if (current.outcomes[key].state == 'verified') return
+                Task expected = PlanStore.taskFromMap(current.intent.tasks[step.taskId] as Map)
+                Task live = writer.readActive(step.taskId.toString())
+                if (current.outcomes[key].state == 'unknown' && GuardedScheduleUpdate.intendedPreference(expected, live, step.preference as Map)) {
+                    store.checkpointSyncResource(id, key, 'verified', [task: PlanStore.taskToMap(live)])
+                    return
+                }
+                if (current.outcomes[key].state == 'unknown') {
+                    throw new IllegalStateException('unknown preference outcome requires review; do not replay provenance writes')
+                }
+                preflight(current)
+                store.checkpointSyncResource(id, key, 'unknown', [attempted: true])
+                Task verified = writer.preference(expected, step.preference as Map, step.commandId.toString())
+                store.checkpointSyncResource(id, key, 'verified', [task: PlanStore.taskToMap(verified)])
+            }
             op.intent.taskIds.each { String taskId ->
                 String key = 'task:' + taskId + ':due'
                 Map current = store.loadSyncOperations()[id]
                 if (current.outcomes[key].state == 'verified') return
                 Map step = current.intent.resources[key]
-                Task expected = PlanStore.taskFromMap(current.intent.tasks[taskId] as Map)
+                Task expected = dueBaseline(current, taskId)
                 Task live = writer.readActive(taskId)
                 if (current.outcomes[key].state == 'unknown' && GroupScheduleTransform.intendedStep(expected, live, step)) {
                     store.checkpointSyncResource(id, key, 'verified', [task: PlanStore.taskToMap(live)])
@@ -125,7 +154,7 @@ final class RoutedPlanApplication {
                 }
                 preflight(current)
                 store.checkpointSyncResource(id, key, 'unknown', [attempted: true])
-                Task verified = writer.due(expected, Instant.parse(step.start.toString()), step.commandId.toString(), true)
+                Task verified = writer.due(expected, Instant.parse(step.start.toString()), step.commandId.toString(), true, step.conversion as Map)
                 store.checkpointSyncResource(id, key, 'verified', [task: PlanStore.taskToMap(verified)])
             }
             op.intent.resources.findAll { key, value -> value.action in ['create', 'update'] }.each { String key, Map targetIntent ->
@@ -182,17 +211,29 @@ final class RoutedPlanApplication {
     }
 
     /** Verify every member and surviving source/target before advancing any other resource. */
+    private Task dueBaseline(Map op, String taskId) {
+        String key = 'task:' + taskId + ':preference'
+        Task before = PlanStore.taskFromMap(op.intent.tasks[taskId] as Map)
+        Map outcome = op.outcomes[key]
+        if (outcome?.state == 'verified') return PlanStore.taskFromMap(outcome.evidence.task as Map)
+        if (outcome?.state == 'unknown') {
+            Task live = writer.readActive(taskId)
+            if (GuardedScheduleUpdate.intendedPreference(before, live, op.intent.resources[key].preference as Map)) return live
+        }
+        before
+    }
+
     private void preflight(Map op) {
         op.intent.taskIds.each { String taskId ->
             String key = 'task:' + taskId + ':due'
-            Task before = PlanStore.taskFromMap(op.intent.tasks[taskId] as Map)
+            Task before = dueBaseline(op, taskId)
             Map outcome = op.outcomes[key]
             if (outcome.state == 'verified') writer.preflight(PlanStore.taskFromMap(outcome.evidence.task as Map))
             else if (outcome.state != 'unknown' || !GroupScheduleTransform.intendedStep(before, writer.readActive(taskId), op.intent.resources[key] as Map)) {
                 writer.preflight(before)
             }
         }
-        op.intent.resources.findAll { key, value -> value.action != 'due' }.each { String key, Map resource ->
+        op.intent.resources.findAll { key, value -> !(value.action in ['due', 'preference']) }.each { String key, Map resource ->
             Map outcome = op.outcomes[key]
             CalendarEvent expected = resource.action == 'retire' ? ProjectionMetadata.eventFromMap(resource.event as Map) :
                 resource.before == null ? null : ProjectionMetadata.eventFromMap(resource.before as Map)

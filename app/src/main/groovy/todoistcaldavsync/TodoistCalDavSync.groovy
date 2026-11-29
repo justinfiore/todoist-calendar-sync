@@ -118,6 +118,7 @@ class TodoistCalDavSync {
         cli._(longOpt: 'previous-plan-id', args: 1, argName: 'id', 'Explicit stability baseline plan id')
         cli._(longOpt: 'approval', args: 1, argName: 'file', 'Exact approval JSON/YAML file')
         cli._(longOpt: 'migration-step', args: 1, argName: 'step', 'planner-migrate: inventory (default), status, approve-delete, delete, reconstruct, verify, release-sync, release-planning, review-rollback, rollback')
+        cli._(longOpt: 'migration-kind', args: 1, argName: 'kind', 'legacy (default) or date-markers (approve-upgrade and upgrade replace deletion/reconstruction)')
         cli._(longOpt: 'kind', args: 1, argName: 'kind', 'Message kind (omit for deliver-due)')
         cli._(longOpt: 'feedback', args: 1, argName: 'command', 'Structured feedback command')
         cli._(longOpt: 'actor', args: 1, argName: 'id', 'Feedback actor id')
@@ -289,11 +290,13 @@ class TodoistCalDavSync {
                         }
                         break
                     case 'planner-migrate':
-                        def migration = orchestrator.migration()
+                        String migrationKind = optionString(options, 'migration-kind') ?: 'legacy'
+                        if (!(migrationKind in ['legacy', 'date-markers'])) throw new IllegalArgumentException('unsupported migration kind')
+                        def migration = migrationKind == 'date-markers' ? orchestrator.migration(true) : orchestrator.migration()
                         String step = optionString(options, 'migration-step') ?: 'inventory'
                         Map migrationResult
                         Map migrationApproval = null
-                        if (step in ['approve-delete', 'release-sync', 'release-planning', 'rollback']) {
+                        if (step in ['approve-delete', 'approve-upgrade', 'release-sync', 'release-planning', 'rollback']) {
                             File approvalFile = new File(requiredOption(options, 'approval'))
                             migrationApproval = approvalFile.name.endsWith('.json') ?
                                 new JsonSlurper().parse(approvalFile) as Map : new YamlSlurper().parse(approvalFile) as Map
@@ -302,6 +305,8 @@ class TodoistCalDavSync {
                             case 'inventory': migrationResult = migration.inventory(); break
                             case 'status': migrationResult = migration.status(); break
                             case 'approve-delete': migrationResult = migration.approveDeletion(migrationApproval); break
+                            case 'approve-upgrade': migrationResult = migration.approveDeletion(migrationApproval); break
+                            case 'upgrade': migrationResult = migration.upgradeApproved(); break
                             case 'delete': migrationResult = migration.deleteApproved(); break
                             case 'reconstruct': migrationResult = migration.reconstruct(); break
                             case 'verify': migrationResult = migration.verify(); break

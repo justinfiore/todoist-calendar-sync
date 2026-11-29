@@ -107,6 +107,7 @@ final class RoutedSyncCycle {
                 } else {
                     switch (operation.intent.type) {
                         case 'schedule-forward': schedules.resume(operation.id.toString()); break
+                        case 'native-edit-adoption': new todoistcaldavsync.planner.recurrence.NativeEditAdoption(config, store, todoist).resume(operation.id.toString()); break
                         case 'schedule-transform': new GroupScheduleTransform(store, calendar, todoist, config).resume(operation.id.toString()); break
                         case 'projection-replacement': new ProjectionMembershipChange(store, calendar, todoist, config).resume(operation.id.toString()); break
                         default: throw new IllegalStateException('unsupported pending sync operation; repair required')

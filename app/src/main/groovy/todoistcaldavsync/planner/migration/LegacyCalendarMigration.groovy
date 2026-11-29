@@ -23,17 +23,20 @@ final class LegacyCalendarMigration {
     private final MigrationCalendarGateway legacy
     private final TodoistMigrationGateway todoist
     private final Supplier<Instant> clock
+    private final boolean dateMarkerUpgrade
     final MigrationState state
 
     LegacyCalendarMigration(PlannerConfig config, ProductionIntegrationConfig integration,
                             ApplicationStateStore store, ProjectionCalendarGateway calendar,
-                            TodoistMigrationGateway todoist, Supplier<Instant> clock = { Instant.now() }) {
+                            TodoistMigrationGateway todoist, Supplier<Instant> clock = { Instant.now() },
+                            boolean dateMarkerUpgrade = false) {
         if (config.routing == null || !(calendar instanceof MigrationCalendarGateway)) {
             throw new IllegalArgumentException('migration requires routed destinations and full-payload calendar capability')
         }
         this.config = config; this.integration = integration; this.store = store
         this.calendar = calendar; this.legacy = calendar as MigrationCalendarGateway
-        this.todoist = todoist; this.clock = clock; this.state = new MigrationState(store.directory)
+        this.todoist = todoist; this.clock = clock; this.dateMarkerUpgrade = dateMarkerUpgrade
+        this.state = new MigrationState(store.directory, dateMarkerUpgrade ? 'date-marker-upgrade' : 'migration')
     }
 
     /** Inventory has no remote writes, no credential export, and never resets an in-flight migration. */
@@ -51,6 +54,40 @@ final class LegacyCalendarMigration {
             if (resources.any { it == null }) throw new IllegalStateException('resource disappeared during inventory; retry the read-only inventory')
             List<Map> candidates = [], exclusions = []
             resources.each { Map resource ->
+                if (dateMarkerUpgrade) {
+                    try {
+                        CalendarEvent before = resource.event == null ? null : ProjectionMetadata.eventFromMap(resource.event as Map)
+                        ProjectionMetadata metadata = ProjectionMetadata.read(before)
+                        if (metadata.value.schemaVersion != 1 || !metadata.value.allDay || metadata.value.historical ||
+                            !resource.restorable || !resource.etag || resource.etag.toString().startsWith('W/')) {
+                            throw new IllegalStateException('not a versioned current legacy date-only projection')
+                        }
+                        Map member = metadata.value.members[0]
+                        Map raw = tasks.find { it.id.toString() == member.taskId }
+                        Task task = raw == null ? null : normalize(raw)
+                        CalendarEvent fresh = task == null ? null : new RoutedProjections(config, calendar).fromTask(task)
+                        if (fresh == null || !task.allDayDue || fresh.start != before.start || fresh.end != before.end ||
+                            fresh.calendarName != before.calendarName || metadata.value.routingFingerprint != config.routing.fingerprint ||
+                            ProjectionMetadata.read(fresh).value.members != metadata.value.members ||
+                            resources.count { it.uid == resource.uid } != 1) {
+                            throw new IllegalStateException('task/occurrence/date/route/version disagreement')
+                        }
+                        Map local = store.loadProjections()[ApplicationStateStore.projectionKey(before)]
+                        if (local != null && (local.status != 'current' || local.event != ProjectionMetadata.eventMap(before))) {
+                            throw new IllegalStateException('local baseline disagrees')
+                        }
+                        ProjectionMetadata.requireUnchanged(before, calendar.findEventByUid(before.uid))
+                        Map next = metadata.value + [schemaVersion: 2, kind: 'date_preference', timezone: config.timezone.id,
+                            revision: metadata.value.revision + 1]
+                        CalendarEvent target = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(before) +
+                            [etag: null, lastModified: null, transparent: true,
+                                description: new ProjectionMetadata(next).description(ProjectionMetadata.humanDescription(before), before.uid, 'date-marker-upgrade')])
+                        candidates << [resource: resource, taskId: task.id, target: ProjectionMetadata.eventMap(target), unsyncedCalendarEdit: false]
+                    } catch (RuntimeException e) {
+                        exclusions << [resource: resource, reason: e.message]
+                    }
+                    return
+                }
                 Map task = byUid[resource.uid]
                 String reason = null
                 if (!task) reason = 'unrelated_or_unmapped_history'
@@ -68,7 +105,7 @@ final class LegacyCalendarMigration {
                     unsyncedCalendarEdit: disagreement]
             }
             Map backups = backupState()
-            Map manifest = [version: 1, inventoriedAt: clock.get().toString(), account: account,
+            Map manifest = [version: 1, kind: dateMarkerUpgrade ? 'date-markers' : 'legacy', inventoriedAt: clock.get().toString(), account: account,
                 scope: scope(), routingFingerprint: config.routing.fingerprint, tasks: tasks,
                 routing: [mode: 'legacy_rules', labelsToInclude: config.routing.labelsToInclude,
                     projectsToInclude: config.routing.projectsToInclude, rules: config.routing.rules],
@@ -99,7 +136,7 @@ final class LegacyCalendarMigration {
     Map approveDeletion(Map approval) {
         store.withMutationLock {
             Map current = requireState(['INVENTORIED', 'DELETION_APPROVED'])
-            requireApproval(current, approval, 'delete', current.manifestHash.toString())
+            requireApproval(current, approval, dateMarkerUpgrade ? 'upgrade' : 'delete', current.manifestHash.toString())
             requireHeldWriters(approval)
             verifyBackup(current)
             requireNoPendingOperations()
@@ -122,6 +159,7 @@ final class LegacyCalendarMigration {
     }
 
     Map deleteApproved() {
+        if (dateMarkerUpgrade) throw new IllegalStateException('date markers require upgrade, never deletion')
         store.withMutationLock {
             Map current = requireState(['DELETION_APPROVED', 'LEGACY_DELETED'])
             if (current.stage == 'LEGACY_DELETED') { requireLegacyAbsent(current); return status() }
@@ -158,7 +196,134 @@ final class LegacyCalendarMigration {
         }
     }
 
+    /** Version-bound in-place representation change; no scheduler or Todoist mutation port. */
+    Map upgradeApproved() {
+        if (!dateMarkerUpgrade) throw new IllegalStateException('date-marker inventory required')
+        store.withMutationLock {
+            Map current = requireState(['DELETION_APPROVED', 'RECONSTRUCTING'])
+            requireApproval(current, current.approval as Map, 'upgrade', current.manifestHash.toString())
+            requireHeldWriters(current.approval as Map)
+            verifyBackup(current)
+            requireTasksUnchanged(current.manifest.tasks as List<Map>)
+            if (!current.manifest.candidates) throw new IllegalStateException('no reviewed date-marker candidates; inspect exclusions')
+            if (!current.operationId) {
+                current.operationId = 'date-marker-upgrade-' + UUID.randomUUID()
+                current.manifest.candidates.each { Map candidate ->
+                    current.created[key(candidate.resource)] = [taskId: candidate.taskId,
+                        before: candidate.resource.event, target: candidate.target, outcome: 'pending']
+                }
+                current.stage = 'RECONSTRUCTING'
+                state.save(current)
+            }
+            applyRepresentation(current, false)
+            status()
+        }
+    }
+
+    private void applyRepresentation(Map current, boolean rollback) {
+        Map rows = rollback ? current.restorations : current.created
+        String id = (rollback ? current.rollbackOperationId : current.operationId).toString()
+        if (store.loadSyncOperations().values().any {
+            it.id != id && (it.status != 'verified' || !store.syncProjectionsCommitted(it.id.toString()))
+        }) {
+            throw new IllegalStateException('overlapping operation blocks representation change')
+        }
+        Map resources = rows.collectEntries { String identity, Map row ->
+            CalendarEvent target = ProjectionMetadata.eventFromMap(row.target as Map)
+            [(ProjectionReplacementService.key(target)): [action: 'update', before: row.before, event: row.target]]
+        }
+        if (!store.loadSyncOperations()[id]) {
+            store.beginSyncOperation(id, [type: 'date-marker-representation', taskIds: rows.values()*.taskId,
+                resources: resources, manifestHash: current.manifestHash, rollback: rollback])
+        }
+        Map operation = store.loadSyncOperations()[id]
+        // Preflight the complete set before any dependent PUT, including recovery outcomes.
+        rows.each { String identity, Map row ->
+            CalendarEvent before = ProjectionMetadata.eventFromMap(row.before as Map)
+            CalendarEvent target = ProjectionMetadata.eventFromMap(row.target as Map)
+            String resource = ProjectionReplacementService.key(target)
+            CalendarEvent live = calendar.readResource(before.calendarName, before.id)
+            String outcome = operation.outcomes[resource].state
+            if (outcome in ['unknown', 'verified'] && ProjectionReplacementService.matches(target, live)) {
+                if (outcome == 'verified') ProjectionMetadata.requireUnchanged(
+                    ProjectionMetadata.eventFromMap(operation.outcomes[resource].evidence.event as Map), live)
+            } else {
+                if (outcome in ['unknown', 'verified']) throw new IllegalStateException('unknown representation outcome requires review, not replay')
+                ProjectionMetadata.requireUnchanged(before, live)
+            }
+            ProjectionMetadata.requireUnchanged(live, calendar.findEventByUid(live.uid))
+        }
+        rows.each { String identity, Map row ->
+            requireTasksUnchanged(current.manifest.tasks as List<Map>)
+            CalendarEvent target = ProjectionMetadata.eventFromMap(row.target as Map)
+            String resource = ProjectionReplacementService.key(target)
+            CalendarEvent live = calendar.readResource(target.calendarName, target.id)
+            if (!ProjectionReplacementService.matches(target, live)) {
+                CalendarEvent before = ProjectionMetadata.eventFromMap(row.before as Map)
+                ProjectionMetadata.requireUnchanged(before, live)
+                store.checkpointSyncResource(id, resource, 'unknown', [attempted: true])
+                live = calendar.replaceProjection(before, target)
+            }
+            if (!ProjectionReplacementService.matches(target, live)) throw new IllegalStateException('representation readback mismatch')
+            ProjectionMetadata.requireUnchanged(live, calendar.findEventByUid(live.uid))
+            store.checkpointSyncResource(id, resource, 'verified', [event: ProjectionMetadata.eventMap(live)])
+            row.outcome = 'verified'; row.event = ProjectionMetadata.eventMap(live)
+            state.save(current)
+        }
+        requireTasksUnchanged(current.manifest.tasks as List<Map>)
+        store.commitSyncProjections(id)
+        if (rollback) { current.stage = 'ROLLED_BACK'; state.save(current) }
+    }
+
+    private Map reviewRepresentationRollback() {
+        store.withMutationLock {
+            Map current = requireState(['RECONSTRUCTING', 'VERIFIED', 'PLANNING_RELEASED'])
+            requireNoPendingOperations()
+            requireTasksUnchanged(current.manifest.tasks as List<Map>)
+            Map review = current.created.collectEntries { String identity, Map row ->
+                if (row.outcome != 'verified') throw new IllegalStateException('reconcile upgrade before rollback review')
+                CalendarEvent expected = ProjectionMetadata.eventFromMap(row.event as Map)
+                ProjectionMetadata.requireUnchanged(expected, calendar.readResource(expected.calendarName, expected.id))
+                ProjectionMetadata.requireUnchanged(expected, calendar.findEventByUid(expected.uid))
+                [(identity): row.event]
+            }
+            current.rollbackReview = review; current.rollbackReviewHash = MigrationState.hash(review)
+            state.save(current)
+            status()
+        }
+    }
+
+    private Map rollbackRepresentation(Map approval) {
+        store.withMutationLock {
+            Map current = requireState(['RECONSTRUCTING', 'VERIFIED', 'PLANNING_RELEASED', 'ROLLING_BACK'])
+            if (!current.rollbackReview || current.rollbackReviewHash != MigrationState.hash(current.rollbackReview)) {
+                throw new IllegalStateException('fresh version-bound rollback review required')
+            }
+            requireApproval(current, approval, 'rollback', current.rollbackReviewHash.toString())
+            requireHeldWriters(approval)
+            verifyBackup(current)
+            requireTasksUnchanged(current.manifest.tasks as List<Map>)
+            if (!current.rollbackOperationId) {
+                current.rollbackOperationId = 'date-marker-rollback-' + UUID.randomUUID()
+                current.created.each { String identity, Map row ->
+                    CalendarEvent before = ProjectionMetadata.eventFromMap(current.rollbackReview[identity] as Map)
+                    CalendarEvent original = ProjectionMetadata.eventFromMap(row.before as Map)
+                    Map metadata = ProjectionMetadata.read(original).value +
+                        [revision: ProjectionMetadata.read(before).value.revision + 1]
+                    CalendarEvent target = ProjectionMetadata.eventFromMap(row.before + [etag: null, lastModified: null,
+                        description: new ProjectionMetadata(metadata).description(ProjectionMetadata.humanDescription(original), original.uid, 'date-marker-rollback')])
+                    current.restorations[identity] = [taskId: row.taskId, before: ProjectionMetadata.eventMap(before),
+                        target: ProjectionMetadata.eventMap(target), outcome: 'pending']
+                }
+                current.stage = 'ROLLING_BACK'; state.save(current)
+            }
+            applyRepresentation(current, true)
+            status()
+        }
+    }
+
     Map reconstruct() {
+        if (dateMarkerUpgrade) throw new IllegalStateException('date markers require upgrade, never reconstruction')
         store.withMutationLock {
             Map current = requireState(['LEGACY_DELETED', 'RECONSTRUCTING'])
             requireHeldWriters(current.approval as Map)
@@ -214,7 +379,7 @@ final class LegacyCalendarMigration {
         store.withMutationLock {
             Map current = requireState(['RECONSTRUCTING', 'VERIFIED'])
             parity(current)
-            if (current.syncReleased != true) {
+            if (current.syncReleased != true && !dateMarkerUpgrade) {
                 List<CalendarEvent> verified = current.created.values().collect { ProjectionMetadata.eventFromMap(it.event as Map) }
                 store.commitProjections(verified)
             }
@@ -242,6 +407,7 @@ final class LegacyCalendarMigration {
 
     /** Read-only live review; capture exact replacement versions before authorizing rollback. */
     Map reviewRollback() {
+        if (dateMarkerUpgrade) return reviewRepresentationRollback()
         store.withMutationLock {
             Map current = requireState(['DELETION_APPROVED', 'LEGACY_DELETED', 'RECONSTRUCTING', 'VERIFIED'])
             Map review = [manifestHash: current.manifestHash, created: current.created.collectEntries { String identity, Map row ->
@@ -265,6 +431,7 @@ final class LegacyCalendarMigration {
     }
 
     Map rollback(Map approval) {
+        if (dateMarkerUpgrade) return rollbackRepresentation(approval)
         store.withMutationLock {
             Map current = requireState(['DELETION_APPROVED', 'LEGACY_DELETED', 'RECONSTRUCTING', 'VERIFIED', 'ROLLING_BACK'])
             if (!current.rollbackReview || current.rollbackReviewHash != MigrationState.hash(current.rollbackReview)) {
@@ -341,6 +508,22 @@ final class LegacyCalendarMigration {
     }
 
     private void parity(Map current) {
+        if (dateMarkerUpgrade) {
+            requireNoPendingOperations()
+            if (current.syncReleased == true) { verifySyncedParity(); return }
+            requireTasksUnchanged(current.manifest.tasks as List<Map>)
+            if (current.created.size() != current.manifest.candidates.size()) throw new IllegalStateException('representation coverage incomplete')
+            current.created.values().each { Map row ->
+                CalendarEvent target = ProjectionMetadata.eventFromMap(row.target as Map)
+                CalendarEvent expected = ProjectionMetadata.eventFromMap(row.event as Map)
+                if (row.outcome != 'verified' || !ProjectionReplacementService.matches(target, expected)) {
+                    throw new IllegalStateException('representation parity incomplete')
+                }
+                ProjectionMetadata.requireUnchanged(expected, calendar.readResource(expected.calendarName, expected.id))
+                ProjectionMetadata.requireUnchanged(expected, calendar.findEventByUid(expected.uid))
+            }
+            return
+        }
         requireLegacyAbsent(current)
         if (current.syncReleased == true) { verifySyncedParity(); return }
         requireTasksUnchanged(current.reconstructionTasks as List<Map>)
@@ -379,7 +562,8 @@ final class LegacyCalendarMigration {
         fresh.each { Map raw ->
             CalendarEvent target = new RoutedProjections(config, calendar).fromTask(normalize(raw))
             if (target != null) expected[ProjectionMetadata.read(target).value.members[0].occurrenceKey] =
-                [destination: target.calendarName, allDay: target.allDay,
+                [destination: target.calendarName, allDay: target.allDay, transparent: target.transparent,
+                    kind: ProjectionMetadata.read(target).value.kind,
                     member: ProjectionMetadata.read(target).value.members[0].findAll { name, value -> name != 'taskUpdated' }]
         }
         Map records = store.loadProjections()
@@ -397,7 +581,8 @@ final class LegacyCalendarMigration {
             if (metadata.routingFingerprint != config.routing.fingerprint) throw new IllegalStateException('synced routing mismatch')
             if (record.status == 'historical') return
             metadata.members.each { Map member ->
-                Map schedule = [destination: baseline.calendarName, allDay: baseline.allDay,
+                Map schedule = [destination: baseline.calendarName, allDay: baseline.allDay, transparent: baseline.transparent,
+                    kind: metadata.kind,
                     member: member.findAll { name, value -> name != 'taskUpdated' }]
                 if (!covered.add(member.occurrenceKey.toString()) || expected[member.occurrenceKey] != schedule) {
                     throw new IllegalStateException('fresh task/projection parity mismatch blocks planning release')
@@ -449,7 +634,9 @@ final class LegacyCalendarMigration {
     }
 
     private void requireNoPendingOperations() {
-        if (store.loadSyncOperations().values().any { it.status != 'verified' }) throw new IllegalStateException('pending operation blocks migration')
+        if (store.loadSyncOperations().values().any {
+            it.status != 'verified' || !store.syncProjectionsCommitted(it.id.toString())
+        }) throw new IllegalStateException('pending operation blocks migration')
     }
 
     private void requireLegacyAbsent(Map current) {

@@ -262,7 +262,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 matchesByProviderId["${calendar.id}\u0000${event.id}"] = CalendarEvent.builder().id(event.id).uid(uid).title(event.title)
                     .description(event.description).calendarName(event.calendarName).start(event.start)
                     .end(event.end).lastModified(event.lastModified).etag(event.etag)
-                    .allDay(event.allDay).build()
+                    .allDay(event.allDay).transparent(event.transparent).build()
             }
         }
         new ArrayList<>(matchesByProviderId.values())
@@ -529,7 +529,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         try {
             CalendarEvent live = readResource(target.calendarName, target.id)
             if (live == null || !live.etag || live.uid != target.uid || live.start != target.start || live.end != target.end ||
-                live.allDay != target.allDay || live.title != target.title || live.description != target.description) {
+                live.allDay != target.allDay || live.transparent != target.transparent || live.title != target.title || live.description != target.description) {
                 throw new IllegalStateException('projection postconditions differ')
             }
             ProjectionMetadata.read(live)
@@ -729,7 +729,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             CalendarEvent.builder().id(id).uid(uid).title(resource.summary?.toString() ?: '')
                 .description(resource.description?.toString()).calendarName(calendarName)
                 .start(start).end(end).lastModified(updated).etag(resource.etag?.toString())
-                .allDay(allDay).build()
+                .allDay(allDay).transparent(resource.transparency == 'transparent').build()
         } catch (GoogleCalendarGatewayException e) {
             throw e
         } catch (Exception e) {
@@ -750,7 +750,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         Map end = event.allDay ? [date: event.end.atZone(zone).toLocalDate().toString()] :
             [dateTime: event.end.toString(), timeZone: zone.id]
         [summary: event.title, description: event.description,
-         start: start, end: end,
+         start: start, end: end, transparency: event.transparent ? 'transparent' : 'opaque',
          extendedProperties: [private: [todoistPlannerManaged: '1', plannerUid: event.uid, blockId: blockId]]]
     }
 

@@ -183,7 +183,7 @@ final class GroupScheduleTransform {
         if (intent.action == 'due') {
             if (actual.dueTime != Instant.parse(intent.start.toString()) || actual.allDayDue ||
                 (actual.todoistDue?.recurrenceFingerprintInput() ?: '') != (expected.todoistDue?.recurrenceFingerprintInput() ?: '')) return false
-            ['dueTime', 'todoistDue'].each { before.remove(it); after.remove(it) }
+            ['dueTime', 'todoistDue', 'allDayDue'].each { before.remove(it); after.remove(it) }
         } else if (intent.minutes != null) {
             if (actual.nativeDuration != Duration.ofMinutes(intent.minutes as long) || actual.durationSource != 'native') return false
             ['nativeDuration', 'effectiveMinutes', 'durationSource'].each { before.remove(it); after.remove(it) }

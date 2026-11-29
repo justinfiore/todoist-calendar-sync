@@ -85,6 +85,8 @@ final class LifecycleMarkerWriter {
 
     private static boolean basePreconditionsMatch(Task expected, Task live) {
         expected.completedCount == live.completedCount &&
+            expected.nativeDuration == live.nativeDuration && expected.content == live.content &&
+            expected.priority == live.priority && expected.projectId == live.projectId &&
             expected.todoistDue?.date == live.todoistDue?.date &&
             expected.todoistDue?.recurrenceFingerprintInput() == live.todoistDue?.recurrenceFingerprintInput()
     }

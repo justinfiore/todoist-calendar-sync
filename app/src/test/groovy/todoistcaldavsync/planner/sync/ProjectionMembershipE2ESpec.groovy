@@ -45,6 +45,8 @@ class ProjectionMembershipE2ESpec extends Specification {
     boolean interruptRetirement
     boolean interrupted
     boolean interruptUpgrade
+    boolean interruptPreferenceRead
+    boolean taskReadsUnavailable
     boolean interruptLegacyDelete
     boolean interruptImport
     String migrationAccount = 'fixture-user'
@@ -84,15 +86,20 @@ class ProjectionMembershipE2ESpec extends Specification {
                 assert allowTaskWrites
                 Map command = new JsonSlurper().parseText(form.commands)[0] as Map
                 assert command.type == 'item_update'
-                assert command.args.keySet() in [['id', 'duration'] as Set, ['id', 'due'] as Set]
+                assert command.args.keySet() in [['id', 'duration'] as Set, ['id', 'due'] as Set, ['id', 'description'] as Set]
                 if (command.args.due != null) {
                     assert command.args.due.keySet() == ['date', 'string', 'is_recurring', 'lang', 'timezone'] as Set
                     assert command.args.due.string == tasks[command.args.id].due.string
                     assert command.args.due.is_recurring
                     tasks[command.args.id].due = command.args.due
-                } else tasks[command.args.id].duration = command.args.duration
+                } else if (command.args.description != null) tasks[command.args.id].description = command.args.description
+                else tasks[command.args.id].duration = command.args.duration
                 tasks[command.args.id].updated_at = '2026-11-24T17:00:00Z'
-                taskWrites << (command.args.due != null ? 'recurring_due' : 'duration')
+                taskWrites << (command.args.due != null ? 'recurring_due' : command.args.description != null ? 'description' : 'duration')
+                if (interruptPreferenceRead && command.args.description != null) {
+                    interruptPreferenceRead = false
+                    taskReadsUnavailable = true
+                }
                 if (command.args.id == interruptDurationTask) {
                     interruptDurationTask = null
                     return aResponse().withStatus(503).build()
@@ -106,6 +113,7 @@ class ProjectionMembershipE2ESpec extends Specification {
             }, next_cursor: null])).build()
             if (path == '/todoist/projects') return okJson(JsonOutput.toJson([results: [[id: 'p', name: 'Work']], next_cursor: null])).build()
             if (path.startsWith('/todoist/tasks/')) {
+                if (taskReadsUnavailable) return aResponse().withStatus(503).build()
                 Map task = tasks[path.substring('/todoist/tasks/'.length())]
                 if (method == 'POST') {
                     assert allowTaskWrites
@@ -847,6 +855,14 @@ class ProjectionMembershipE2ESpec extends Specification {
         Approval approved = approval(plan)
         switch (edit) {
             case 'native duration': tasks.b.duration.amount = 61; break
+            case 'Due': tasks.b.due.date = '2026-11-25'; break
+            case 'Deadline': tasks.b.deadline.date = '2026-12-02'; break
+            case 'manual status': tasks.b.labels << 'manual'; break
+            case 'recurrence': tasks.b.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]; break
+            case 'projection revision':
+                Map metadata = ProjectionMetadata.read(source).value + [revision: 2]
+                events['work:' + source.id].description = new ProjectionMetadata(metadata).description('Calendar note', source.uid, 'sync')
+                break
             case 'route': tasks.b.labels = ['work', 'family']; break
             case 'group interval': events['work:' + source.id].end.dateTime = '2026-11-24T11:00:00Z'; break
             case 'appointment':
@@ -867,7 +883,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         store.loadSyncOperations().isEmpty()
 
         where:
-        edit << ['native duration', 'route', 'group interval', 'appointment']
+        edit << ['native duration', 'Due', 'Deadline', 'manual status', 'recurrence', 'projection revision',
+            'route', 'group interval', 'appointment']
     }
 
     def 'routed safe apply E2E preserves frozen groups and fully automated refusal'() {
@@ -934,6 +951,84 @@ class ProjectionMembershipE2ESpec extends Specification {
 
         cleanup:
         daemon?.close()
+    }
+
+    def 'date-only conversion preserves finite duration preference and native fields across restart'() {
+        given:
+        events.clear()
+        tasks.keySet().retainAll(['a'])
+        Map recurrence = recurring ? [string: 'every! month on the 24th', is_recurring: true, lang: 'en', timezone: timezone] : [:]
+        tasks.a.due = [date: '2026-11-24'] + recurrence
+        tasks.a.duration = null
+        tasks.a.labels = ['work', 't1'] + (manual ? ['manual'] : [])
+        tasks.a.description = 'Human description'
+        Map root = runtimeRoot()
+        root.planner.mode = 'approval_required'
+        root.planner.stability = [keep_manual_moves: false, freeze_within: 'PT0S']
+        if (midnight) root.planner.availability.working_windows.weekday = ['00:00-01:00']
+        def app = application(root)
+        assert cliSync().code == 0
+        CalendarEvent marker = liveEvents()[0]
+        Map protectedFields = tasks.a.subMap(['deadline', 'labels', 'priority', 'content', 'duration', 'completed_count'])
+
+        when:
+        Plan plan = app.preview(Instant.parse('2026-11-24T00:00:00Z'), Instant.parse('2026-11-26T00:00:00Z'))
+
+        then:
+        marker.allDay && marker.transparent
+        ProjectionMetadata.read(marker).value.kind == 'date_preference'
+        plan.scheduledBlocks.size() == 1
+        plan.scheduledBlocks[0].durationMinutes() == 60
+        !midnight || plan.scheduledBlocks[0].start == Instant.parse('2026-11-24T00:00:00Z')
+        taskWrites.empty
+        app.apply(plan.id).overallStatus == ApplyItemStatus.SKIPPED_UNAPPROVED
+
+        when:
+        allowTaskWrites = true
+        interruptUpgrade = interruption == 'calendar'
+        interruptPreferenceRead = interruption == 'preference'
+        ApplicationReceipt result = app.apply(plan.id, approval(plan))
+        if (interruption != 'none') {
+            assert !result.errors.empty
+            assert store.loadSyncOperations().values().any { it.status == 'pending' && it.intent.type == 'routed-plan' }
+            taskReadsUnavailable = false
+            result = application(root).apply(plan.id, approval(plan))
+        }
+
+        then:
+        result.errors.empty
+        result.overallStatus == ApplyItemStatus.APPLIED
+        tasks.a.subMap(protectedFields.keySet() as List) == protectedFields
+        tasks.a.due.findAll { key, value -> key != 'date' } == recurrence
+        tasks.a.description.startsWith('Human description')
+        DuePreferenceCodec.read(tasks.a.description).preferredDate == '2026-11-24'
+        taskWrites.count { it == 'description' } == 1
+        taskWrites.count { it == (recurring ? 'recurring_due' : 'due') } == 1
+        !liveEvents()[0].allDay && !liveEvents()[0].transparent
+        liveEvents()[0].end == liveEvents()[0].start.plusSeconds(3600)
+        liveEvents().size() == 1
+
+        when:
+        int writes = taskWrites.size() + mutations.size()
+        ApplicationReceipt repeated = application(root).apply(plan.id, approval(plan))
+
+        then:
+        repeated.errors.empty
+        repeated.overallStatus == ApplyItemStatus.SKIPPED_IDEMPOTENT
+        taskWrites.size() + mutations.size() == writes
+        DuePreferenceCodec.preferredDate(normalize(tasks.a), ZoneId.of('UTC')).toString() == '2026-11-24'
+
+        where:
+        manual | recurring | timezone           | midnight | interruption
+        false  | false     | null               | false    | 'none'
+        true   | false     | null               | false    | 'none'
+        false  | true      | null               | false    | 'none'
+        true   | true      | 'America/New_York' | false    | 'none'
+        false  | false     | null               | true     | 'none'
+        true   | true      | null               | true     | 'none'
+        false  | false     | null               | false    | 'calendar'
+        false  | false     | null               | false    | 'preference'
+        false  | true      | null               | false    | 'preference'
     }
 
     def 'approved routed plan E2E schedules a previously undated task without sync inventing a schedule'() {
@@ -1143,6 +1238,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         initializeSource()
         tasks.a.completed_count = 1
         tasks.a.due.date = '2026-11-25T23:17:00Z'
+        if (successorMode == 'date_only') tasks.a.due.date = '2026-11-25'
         if (successorMode == 'undated') tasks.a.due = null
         if (successorMode == 'ineligible') tasks.a.labels = ['smartplanner-seen']
         tasks.a.updated_at = '2026-11-24T12:00:00Z'
@@ -1154,19 +1250,65 @@ class ProjectionMembershipE2ESpec extends Specification {
 
         then:
         JsonOutput.toJson(tasks) == untouched
-        actual.size() == (successorMode == 'dated' ? 3 : 2)
+        actual.size() == (successorMode in ['dated', 'date_only'] ? 3 : 2)
         CalendarEvent history = actual.find { ProjectionMetadata.read(it).value.historical }
         ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:0']
         history.start == Instant.parse('2026-11-24T09:00:00Z') && history.end == Instant.parse('2026-11-24T09:30:00Z')
         CalendarEvent successor = actual.find { ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:1'] }
         successorMode == 'dated' ? successor.start == Instant.parse('2026-11-25T23:17:00Z') &&
-            successor.end == Instant.parse('2026-11-25T23:47:00Z') : successor == null
-        result.intent.departureEvidence.reports.a == 'advanced_' + (successorMode == 'dated' ? 'projected' : successorMode)
+            successor.end == Instant.parse('2026-11-25T23:47:00Z') : successorMode == 'date_only' ?
+            successor.start == Instant.parse('2026-11-25T00:00:00Z') && successor.end == Instant.parse('2026-11-26T00:00:00Z') &&
+                successor.transparent && ProjectionMetadata.read(successor).isDateMarker() : successor == null
+        result.intent.departureEvidence.reports.a == 'advanced_' + (successorMode in ['dated', 'date_only'] ? 'projected' : successorMode)
         CalendarEvent residual = actual.find { ProjectionMetadata.read(it).value.members*.taskId == ['b', 'c'] }
         residual.start == Instant.parse('2026-11-24T09:30:00Z') && residual.end == Instant.parse('2026-11-24T10:45:00Z')
 
         where:
-        successorMode << ['dated', 'undated', 'ineligible']
+        successorMode << ['dated', 'date_only', 'undated', 'ineligible']
+    }
+
+    def 'native completion of an unscheduled marker records no invented work and uses only the fresh successor preference'() {
+        given:
+        events.clear()
+        tasks.keySet().retainAll(['a'])
+        tasks.a.due = [date: '2026-11-24', is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        Task before = normalize(tasks.a)
+        def marker = new LifecycleMarker([taskId: 'a', completedCount: 0, deadlineMode: 'managed',
+            deadlineSource: 'initial_user_due', deadlineDate: '2026-11-24', lastVerifiedDue: before.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(before.todoistDue), markerGeneration: 1, lastCommandId: 'fixture'])
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', marker)
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        assert cliSync().code == 0
+        tasks.a.completed_count = count
+        tasks.a.due.date = successorDue
+        tasks.a.updated_at = '2026-11-24T12:00:00Z'
+        String untouched = JsonOutput.toJson(tasks)
+
+        when:
+        Map result = cliSync()
+        List<CalendarEvent> actual = liveEvents()
+
+        then:
+        result.code == 0
+        JsonOutput.toJson(tasks) == untouched
+        taskWrites.empty
+        actual.size() == 2
+        CalendarEvent history = actual.find { ProjectionMetadata.read(it).value.historical }
+        history.allDay && history.transparent
+        history.start == Instant.parse('2026-11-24T00:00:00Z')
+        history.end == Instant.parse('2026-11-25T00:00:00Z')
+        ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:0']
+        CalendarEvent active = actual.find { !ProjectionMetadata.read(it).value.historical }
+        ProjectionMetadata.read(active).value.members*.occurrenceKey == ['a:' + count]
+        active.allDay == (successorDue == '2026-11-27')
+        active.transparent == active.allDay
+        DuePreferenceCodec.preferredDate(normalize(tasks.a), config.timezone)?.toString() ==
+            (active.allDay ? '2026-11-27' : null)
+
+        where:
+        count | successorDue
+        1     | '2026-11-27'
+        3     | '2026-11-27T15:00:00Z'
     }
 
     def 'absence and unexplained occurrence changes cannot authorize retirement'() {
@@ -1300,6 +1442,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         created.status == 'verified'
         initial.start == task.dueTime
         initial.allDay == task.allDayDue
+        initial.transparent == task.allDayDue
         initial.title == 'Joint: Task a'
         JsonOutput.toJson(tasks) == untouched
 
@@ -1315,6 +1458,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.start == Instant.parse('2026-11-25T21:17:00Z')
         actual.end == Instant.parse('2026-11-25T22:04:00Z')
         !actual.allDay
+        !actual.transparent
         taskWrites.isEmpty()
         sync().reconcile(actual, [normalize(tasks.a)], true).status == 'unchanged'
         mutations.size() == 2
@@ -1328,6 +1472,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         then:
         reverted.status == 'verified'
         allDay.allDay
+        allDay.transparent
         allDay.start == Instant.parse('2026-11-27T00:00:00Z')
         allDay.end == Instant.parse('2026-11-28T00:00:00Z')
         events.values().first().start == [date: '2026-11-27']
@@ -1685,6 +1830,169 @@ class ProjectionMembershipE2ESpec extends Specification {
             handoff: [legacyWritersStopped: true, otherMutationLoopsHeld: true,
                 scopeHash: MigrationState.hash(current.manifest.scope), checkedAt: '2026-11-24T00:00:00Z',
                 evidence: 'isolated fixture: no legacy process, serialized planner state']]
+    }
+
+    private CalendarEvent legacyDateProjection(Map root) {
+        tasks = [a: tasks.a + [due: [date: '2026-11-24']]]
+        CalendarEvent fresh = projections().fromTask(normalize(tasks.a))
+        Map prior = new LinkedHashMap(ProjectionMetadata.read(fresh).value)
+        prior.schemaVersion = 1
+        prior.remove('kind'); prior.remove('timezone')
+        CalendarEvent old = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(fresh) +
+            [transparent: false, etag: '"old-marker"', lastModified: '2026-11-24T11:00:00Z',
+                description: new ProjectionMetadata(prior).description('Keep calendar note', fresh.uid, 'old-plan')])
+        events.clear()
+        events['work:' + old.id] = [id: old.id, destination: 'work', etag: old.etag,
+            iCalUID: 'provider-' + old.id, updated: old.lastModified.toString(), summary: old.title, description: old.description,
+            extendedProperties: [private: [plannerUid: old.uid]], transparency: 'opaque',
+            start: [date: '2026-11-24'], end: [date: '2026-11-25'], location: 'Keep location']
+        application(root).applicationState.commitProjections([old])
+        old
+    }
+
+    def 'reviewed marker upgrade recovers unknown write in place and conditionally rolls back without task writes'() {
+        given:
+        Map root = migrationRoot()
+        CalendarEvent old = legacyDateProjection(root)
+        Map nativeBefore = new JsonSlurper().parseText(JsonOutput.toJson(tasks)) as Map
+        def migration = application(root).migration(true)
+
+        when:
+        migration.inventory()
+
+        then:
+        migration.status().candidates == 1
+        mutations.empty
+
+        when:
+        migration.approveDeletion(migrationApproval(migration, 'upgrade'))
+        interruptUpgrade = true
+        migration.upgradeApproved()
+
+        then:
+        thrown(RuntimeException)
+        mutations == ['update:work:' + old.id]
+
+        when:
+        migration = application(root).migration(true)
+        migration.upgradeApproved()
+        migration.verify()
+
+        then:
+        mutations == ['update:work:' + old.id]
+        migration.status().stage == 'VERIFIED'
+        liveEvents().size() == 1
+        liveEvents()[0].transparent
+        ProjectionMetadata.read(liveEvents()[0]).isDateMarker()
+        events.values().first().location == 'Keep location'
+        tasks == nativeBefore
+        taskWrites.empty
+
+        when:
+        migration.reviewRollback()
+        migration.rollback(migrationApproval(migration, 'rollback'))
+
+        then:
+        migration.status().stage == 'ROLLED_BACK'
+        mutations == ['update:work:' + old.id, 'update:work:' + old.id]
+        !liveEvents()[0].transparent
+        ProjectionMetadata.read(liveEvents()[0]).value.schemaVersion == 1
+        tasks == nativeBefore
+        taskWrites.empty
+
+        when:
+        new MigrationState(application(root).applicationState.directory).requireAuthority('planning')
+
+        then:
+        thrown(IllegalStateException)
+    }
+
+    def 'date-marker CLI defaults to read-only inventory and performs only a separately approved upgrade'() {
+        given:
+        Map root = migrationRoot()
+        CalendarEvent old = legacyDateProjection(root)
+        String nativeBefore = JsonOutput.toJson(tasks)
+        File input = directory.resolve('marker-input.json').toFile()
+        input.text = '{}'
+        File logging = directory.resolve('marker-logging.groovy').toFile()
+        logging.text = 'log4j.rootLogger="OFF"\n'
+        Closure run = { String step, File approvalFile = null ->
+            List<String> arguments = ['-f', input.toString(), '-l', logging.toString(), '--operation',
+                'planner-migrate', '--migration-kind', 'date-markers']
+            if (step != null) arguments += ['--migration-step', step]
+            if (approvalFile != null) arguments += ['--approval', approvalFile.toString()]
+            StringBuilder output = new StringBuilder(), error = new StringBuilder()
+            int code = TodoistCalDavSync.run(arguments as String[], output, error, null, null, null, null,
+                { application(root) })
+            assert code == 0: error.toString()
+            new JsonSlurper().parseText(output.toString())
+        }
+
+        when:
+        Map inventory = run(null)
+
+        then:
+        inventory.stage == 'INVENTORIED'
+        mutations.empty
+        !liveEvents()[0].transparent
+
+        when:
+        File permission = directory.resolve('marker-approval.json').toFile()
+        permission.text = JsonOutput.toJson(migrationApproval(application(root).migration(true), 'upgrade'))
+        run('approve-upgrade', permission)
+        run('upgrade')
+        Map verified = run('verify')
+
+        then:
+        verified.stage == 'VERIFIED'
+        mutations == ['update:work:' + old.id]
+        liveEvents()[0].transparent
+        ProjectionMetadata.read(liveEvents()[0]).isDateMarker()
+        JsonOutput.toJson(tasks) == nativeBefore
+        taskWrites.empty
+    }
+
+    def 'normal sync cannot upgrade an old busy date projection after a native task edit'() {
+        given:
+        Map root = migrationRoot()
+        CalendarEvent old = legacyDateProjection(root)
+        store.commitProjections([old])
+        if (edit == 'date') tasks.a.due.date = '2026-11-25'
+        else tasks.a.duration = [amount: 45, unit: 'minute']
+        tasks.a.updated_at = '2026-11-24T20:00:00Z'
+
+        when:
+        Map result = sync().reconcile(old, [normalize(tasks.a)], false)
+
+        then:
+        result.status == 'conflict'
+        result.reason.contains('reviewed representation upgrade')
+        !liveEvents()[0].transparent
+        ProjectionMetadata.read(liveEvents()[0]).value.schemaVersion == 1
+        mutations.empty
+        taskWrites.empty
+
+        where:
+        edit << ['date', 'duration']
+    }
+
+    def 'marker upgrade refuses a resource edited after review without overwriting it'() {
+        given:
+        Map root = migrationRoot()
+        CalendarEvent old = legacyDateProjection(root)
+        def migration = application(root).migration(true)
+        migration.inventory()
+        migration.approveDeletion(migrationApproval(migration, 'upgrade'))
+        events['work:' + old.id] += [etag: '"human-change"', summary: 'Human edited title']
+
+        when:
+        migration.upgradeApproved()
+
+        then:
+        thrown(IllegalStateException)
+        events['work:' + old.id].summary == 'Human edited title'
+        mutations.empty
+        taskWrites.empty
     }
 
     def 'migration refuses an inventory from before legacy duration resolution without writes'() {

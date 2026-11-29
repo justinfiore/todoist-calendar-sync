@@ -1273,6 +1273,78 @@ class DeterministicSchedulerSpec extends Specification {
         hardPlan.id != softPlan.id
     }
 
+    def "civil date preference is weak and manual date-only work stays within its date"() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: 'America/New_York',
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            tasks: [default_deadline_mode: mode],
+            stability: [freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        Instant start = LocalDate.parse('2026-11-23').atStartOfDay(zone).toInstant()
+        Instant end = LocalDate.parse('2026-11-28').atStartOfDay(zone).toInstant()
+        Task candidate = Task.fromTodoistMap([id: 'date', content: 'Date preference',
+            due: [date: preferred], labels: manual ? ['manual'] : [],
+            deadline: deadline ? [date: deadline] : null], cfg.durationResolver, 'manual', zone)
+        def slots = dates.collect { date ->
+            def local = LocalDate.parse(date)
+            TimeSlot.builder().start(local.atTime(9, 0).atZone(zone).toInstant())
+                .end(local.atTime(10, 0).atZone(zone).toInstant()).build()
+        }
+
+        when:
+        Plan result = new DeterministicScheduler(cfg).propose([candidate], slots, start, end, start)
+
+        then:
+        result.scheduledBlocks.size() == (selected == null ? 0 : 1)
+        if (selected != null) {
+            assert result.scheduledBlocks[0].start.atZone(zone).toLocalDate().toString() == selected
+            assert result.scheduledBlocks[0].durationMinutes() == 30
+        } else assert result.unscheduled*.task*.id == ['date']
+
+        where:
+        preferred    | dates                                      | manual | deadline     | mode   || selected
+        '2026-11-24' | ['2026-11-23', '2026-11-24', '2026-11-25'] | false  | null         | 'hard' || '2026-11-24'
+        '2026-11-24' | ['2026-11-23', '2026-11-25']               | false  | null         | 'hard' || '2026-11-23'
+        '2026-11-24' | ['2026-11-25', '2026-11-26']               | false  | null         | 'hard' || '2026-11-25'
+        '2026-11-20' | ['2026-11-23', '2026-11-25']               | false  | null         | 'hard' || '2026-11-23'
+        '2026-12-10' | ['2026-11-23', '2026-11-25']               | false  | null         | 'hard' || '2026-11-25'
+        '2026-11-24' | ['2026-11-23', '2026-11-24']               | true   | null         | 'hard' || '2026-11-24'
+        '2026-11-24' | ['2026-11-23', '2026-11-25']               | true   | null         | 'hard' || null
+        '2026-11-20' | ['2026-11-23']                             | true   | null         | 'hard' || null
+        '2026-11-27' | ['2026-11-26', '2026-11-27']               | false  | '2026-11-26' | 'hard' || '2026-11-26'
+        '2026-11-27' | ['2026-11-27']                             | false  | '2026-11-26' | 'hard' || null
+        '2026-11-27' | ['2026-11-27']                             | false  | '2026-11-26' | 'soft' || '2026-11-27'
+    }
+
+    def "manual civil-date work fits wholly inside a DST day rather than using a 24 hour offset"() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: 'America/New_York',
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            stability: [freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        LocalDate date = LocalDate.parse(preferred)
+        Instant start = date.minusDays(1).atStartOfDay(zone).toInstant()
+        Instant midnight = date.atStartOfDay(zone).toInstant()
+        Instant end = date.plusDays(1).atStartOfDay(zone).toInstant()
+        Task candidate = Task.fromTodoistMap([id: 'dst', content: 'DST manual', labels: ['manual'],
+            due: [date: preferred]], cfg.durationResolver, 'manual', zone)
+        List<TimeSlot> slots = [TimeSlot.builder().start(midnight.minusSeconds(15 * 60))
+            .end(midnight.plusSeconds(45 * 60)).build(),
+            TimeSlot.builder().start(end.minusSeconds(15 * 60)).end(end.plusSeconds(45 * 60)).build()]
+
+        when:
+        Plan result = new DeterministicScheduler(cfg).propose([candidate], slots, start, end.plusSeconds(3600), start)
+
+        then:
+        Duration.between(midnight, end).toHours() == dayHours
+        result.scheduledBlocks.size() == 1
+        result.scheduledBlocks[0].start == midnight
+        result.scheduledBlocks[0].end == midnight.plusSeconds(30 * 60)
+
+        where:
+        preferred    | dayHours
+        '2026-03-08' | 23
+        '2026-11-01' | 25
+    }
+
     def "soft-blocked slots remain usable but do not create hard conflicts"() {
         given:
         def slots = [

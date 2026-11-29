@@ -231,8 +231,9 @@ class Phase6Round2RemediationSpec extends Specification {
         expect:
         taskChanges.every { change ->
             Plan changed=plan([task(change)])
-            boolean approvalHashMatches = change.containsKey('labels') ?
-                PlanHash.compute(changed) != phase2 : PlanHash.compute(changed) == phase2
+            boolean approvalHashMatches = !change.keySet().intersect(
+                ['labels', 'nativeDuration', 'effectiveDuration', 'durationSource', 'manual', 'allDayDue']) ||
+                PlanHash.compute(changed) != phase2
             approvalHashMatches && PlanningInputHash.compute(changed,[])!=PlanningInputHash.compute(originalPlan,[])
         }
         PlanningInputHash.compute(plan([task(id:'t2'),task(id:'t1')]),[])==

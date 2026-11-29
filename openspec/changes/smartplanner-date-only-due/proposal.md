@@ -26,6 +26,7 @@ SmartPlanner currently represents date-only Todoist Due as an all-day task proje
 - `planner-schedule-sync`: Distinguish nonblocking date markers from timed work; retain sync-only authority and reviewed conversion guards.
 - `calendar-to-todoist-writeback`: Keep unsupported calendar date-form edits conflict-guarded while allowing plan conversion under normal scheduling authority.
 - `legacy-calendar-migration`: Reconstruct date-only task markers without reserving capacity; version and review existing owned projection upgrades.
+- `todoist-recurrence-lifecycle`: Replace same-occurrence review-only drift handling with verified automatic native-edit adoption under enabled lifecycle authority, while retaining unknown-write recovery and explicit legacy onboarding gates.
 
 ## Impact
 
