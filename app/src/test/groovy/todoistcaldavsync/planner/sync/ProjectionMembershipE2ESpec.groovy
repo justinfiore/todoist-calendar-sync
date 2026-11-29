@@ -1687,6 +1687,26 @@ class ProjectionMembershipE2ESpec extends Specification {
                 evidence: 'isolated fixture: no legacy process, serialized planner state']]
     }
 
+    def 'migration refuses an inventory from before legacy duration resolution without writes'() {
+        given:
+        legacyEvents()
+        def migration = application(migrationRoot()).migration()
+        migration.inventory()
+        Map old = migration.state.read()
+        old.manifest.scope.remove('durationResolution')
+        old.manifestHash = MigrationState.hash(old.manifest)
+        migration.state.save(old)
+
+        when:
+        migration.approveDeletion(migrationApproval(migration))
+
+        then:
+        def error = thrown(IllegalStateException)
+        error.message.contains('config drift')
+        mutations.empty
+        taskWrites.empty
+    }
+
     def 'migration CLI E2E inventories privately and reconstructs fresh individual schedules before separate releases'() {
         given:
         legacyEvents()
@@ -1726,6 +1746,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         migration.deleteApproved()
         tasks.a.due.date = '2026-11-24T23:20:00Z'
         tasks.a.updated_at = '2026-11-24T12:00:00Z'
+        tasks.a.duration = null
+        tasks.a.labels << 't2'
         tasks.b.due = [date: '2026-11-25']
         tasks.c.due = null
         tasks.d = new JsonSlurper().parseText(JsonOutput.toJson(tasks.a)) as Map
@@ -1744,7 +1766,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         }
         mutations.take(3).every { it.startsWith('delete:work:legacy-') }
         mutations.drop(3).every { it.startsWith('create:') }
-        liveEvents().find { it.start == Instant.parse('2026-11-24T23:20:00Z') }.end == Instant.parse('2026-11-24T23:50:00Z')
+        liveEvents().find { it.start == Instant.parse('2026-11-24T23:20:00Z') }.end == Instant.parse('2026-11-25T01:20:00Z')
         liveEvents().find { it.allDay }.start == Instant.parse('2026-11-25T00:00:00Z')
         liveEvents().find { it.allDay }.end == Instant.parse('2026-11-26T00:00:00Z')
         migration.status().skipped == [[taskId: 'c', reason: 'unscheduled'],

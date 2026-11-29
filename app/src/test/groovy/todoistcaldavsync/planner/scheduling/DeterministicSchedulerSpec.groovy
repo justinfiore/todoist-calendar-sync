@@ -93,6 +93,29 @@ class DeterministicSchedulerSpec extends Specification {
         [slot('09:00', '12:00'), slot('13:00', '17:00')]
     }
 
+    def "scheduled block uses native or legacy duration from parsed configuration"() {
+        given:
+        def config = baseConfig()
+        def candidate = Task.fromTodoistMap([id: 'legacy', content: 'Legacy effort',
+            labels: [label], duration: nativeDuration], config.durationResolver)
+
+        when:
+        def plan = new DeterministicScheduler(config).propose([candidate],
+            [slot('09:00', '12:00')], dayStart, dayEnd, now)
+
+        then:
+        plan.unscheduled.empty
+        plan.scheduledBlocks.size() == 1
+        Duration.between(plan.scheduledBlocks[0].start, plan.scheduledBlocks[0].end).toMinutes() == minutes
+
+        where:
+        label | nativeDuration              | minutes
+        't1'  | null                        | 60
+        't2'  | null                        | 120
+        't3'  | null                        | 180
+        't2'  | [amount: 45, unit: 'minute'] | 45
+    }
+
     def "P1 schedules before lower priority when capacity is scarce"() {
         given:
         def slots = [slot('09:00', '10:00')] // 60m only

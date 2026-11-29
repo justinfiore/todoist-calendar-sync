@@ -1,6 +1,7 @@
 package todoistcaldavsync.planner.domain
 
 import spock.lang.Specification
+import todoistcaldavsync.planner.config.PlannerConfig
 
 import java.time.Duration
 import java.time.Instant
@@ -181,6 +182,42 @@ class TaskSpec extends Specification {
         [id: '2', content: 'l', labels: ['schedule', 't90'], priority: 1]                            | 'label:t90'  | 90
         [id: '3', content: 'd', labels: ['schedule'], priority: 1]                                   | 'default'    | 30
         [id: '4', content: 'h', labels: [], priority: 1, duration: [amount: 2, unit: 'hour']]         | 'native'     | 120
+    }
+
+    def "legacy durations work without mappings and preserve native and configured precedence"() {
+        given:
+        def config = PlannerConfig.fromMap(planner: [
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            tasks: [default_duration_minutes: 37, duration_labels: mappings]])
+
+        when:
+        def task = Task.fromTodoistMap([id: 'legacy', content: 'Legacy task',
+            labels: labels, duration: nativeDuration], config.durationResolver)
+
+        then:
+        task.effectiveDuration == Duration.ofMinutes(minutes)
+        task.durationSource == source
+
+        where:
+        labels           | mappings          | nativeDuration               | minutes | source
+        ['t1']           | [:]               | null                         | 60      | 'label:t1'
+        ['t2']           | [:]               | null                         | 120     | 'label:t2'
+        ['t3']           | [t30: 30]         | null                         | 180     | 'label:t3'
+        ['T9']           | [:]               | null                         | 540     | 'label:T9'
+        ['t10']          | [:]               | null                         | 600     | 'label:t10'
+        ['t11']          | [:]               | null                         | 11      | 'label:t11'
+        ['t30']          | [:]               | null                         | 30      | 'label:t30'
+        ['t99']          | [:]               | null                         | 99      | 'label:t99'
+        ['t0']           | [:]               | null                         | 37      | 'label:t0'
+        ['t100', 't01']   | [:]               | null                         | 37      | 'default'
+        ['time', 't-1']   | [:]               | null                         | 37      | 'default'
+        []               | [:]               | null                         | 37      | 'default'
+        ['t2', 't1']     | [:]               | null                         | 120     | 'label:t2'
+        ['T1']           | [t1: 25]          | null                         | 25      | 'label:T1'
+        ['t1', 'custom'] | [custom: 42]      | null                         | 42      | 'label:custom'
+        ['t1']           | [t1: 25]          | [amount: 45, unit: 'minute']  | 45      | 'native'
+        ['t3']           | [:]               | [amount: 2, unit: 'hour']     | 120     | 'native'
+        ['t2']           | [:]               | [amount: 0, unit: 'minute']  | 120     | 'label:t2'
     }
 
     def "duration label lookup is case-insensitive"() {
