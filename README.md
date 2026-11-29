@@ -477,8 +477,37 @@ enabled run performs a full Todoist bootstrap and establishes each configured ca
   - due date-only -> treated as all-day and forced to start at 09:00 local time
 - Duration behavior:
   - If Todoist duration exists, uses that (`minute` or `hour`)
-  - Else checks for short `t*` labels (`t1`..`t9`, `t0`, `t30` etc.)
+  - Else checks for short `t*` labels: `t1`..`t9` are hours and `t0` is the default.
+    The legacy renderer's length check excludes `t10` and two-digit minute labels,
+    despite having branches intended to handle them.
   - Else defaults to 30 minutes
+
+SmartPlanner uses one shared duration resolver for capacity reports, scheduling, routed
+sync, apply validation, and legacy-calendar migration reconstruction:
+
+1. Positive native Todoist duration takes precedence over all labels.
+2. Explicit `planner.tasks.duration_labels` mappings (values in minutes) take precedence
+   over implicit legacy estimates, even when the legacy label comes first on the task.
+3. Built-in, case-insensitive legacy labels work without configuration: `t1`..`t10`
+   mean 1..10 hours; `t11`..`t99` mean minutes; `t0` means the configured default.
+   Within either label tier, the first matching task label wins. Leading-zero,
+   negative, malformed, and three-digit values have no implicit meaning; they can
+   still be mapped explicitly.
+4. Otherwise use `planner.tasks.default_duration_minutes` (30 if omitted).
+
+This deliberately supports the two-digit labels that the legacy renderer's length
+check excludes, without changing that renderer. Date-only routed events still span
+the local calendar day; resolved effort is used for planning, not all-day event length.
+
+Runner upgrade: rebuild/restart from the updated code and generate a fresh preview
+before approving changes. Previously saved plans keep their stored durations and
+should be regenerated; apply validates fresh effective durations. On older binaries,
+add `t1: 60`, `t2: 120`, `t3: 180` (and any other needed labels) under
+`planner.tasks.duration_labels`, preserving existing mappings. The updated resolver
+requires no such additions. Runner-local files are not changed by repository updates.
+Duration resolution is bound into migration scope: old inventories/approvals cannot
+be reused across this upgrade. Re-inventory/review before deletion; do not reset an
+in-flight migration after deletion—finish or recover it with its original version first.
 
 ## Logging
 

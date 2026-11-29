@@ -220,6 +220,10 @@ planner:
       # missing/pre-cutoff creation times remain legacy until explicitly onboarded.
       rollout_cutoff: '2026-10-02T00:00:00Z'
     default_duration_minutes: 30
+    # Duration precedence: positive native Todoist duration > explicit mappings below
+    # > built-in legacy labels > default. Mappings are minutes and case-insensitive.
+    # Built-ins (even with no mappings): t1..t10 = hours, t11..t99 = minutes,
+    # t0 = default_duration_minutes. First matching task label wins within each tier.
     duration_labels:
       t15: 15
       t30: 30

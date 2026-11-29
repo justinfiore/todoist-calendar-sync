@@ -6,6 +6,28 @@ Maintain the user's current task schedule across Todoist and owned calendar even
 
 ## Requirements
 
+### Requirement: Shared native-first duration resolution
+SmartPlanner capacity, planning, routed schedule sync, apply validation and migration
+reconstruction SHALL resolve positive native Todoist duration before explicit configured
+label mappings, built-in legacy labels, and the configured default, in that order.
+Label lookup SHALL be case-insensitive; the first matching task label within a tier
+SHALL win. Explicit mappings SHALL remain minute values and override implicit legacy
+estimates. Built-in `t1` through `t10` SHALL mean hours, `t11` through `t99` SHALL mean
+minutes, and `t0` SHALL mean the configured default. Other labels SHALL have no implicit
+duration. This intentionally supports two-digit values excluded by the legacy
+renderer’s length check; the legacy renderer SHALL remain unchanged. All-day routed
+projections SHALL retain their existing local-day span. Migration approval scope SHALL
+bind these resolution semantics so an older inventory cannot authorize changed reconstruction.
+
+#### Scenario: Legacy labels need no explicit mappings
+- **WHEN** tasks have `t1`, `t2`, or `t3` and no native duration or matching configured mapping
+- **THEN** their effective durations SHALL be 60, 120, and 180 minutes respectively, even if duration mappings are absent or empty
+
+#### Scenario: Native and configured durations override implicit estimates
+- **WHEN** a task has `t2`, an explicit `t2: 90` mapping and a native duration of 45 minutes
+- **THEN** its effective duration SHALL be 45 minutes
+- **AND** without native duration it SHALL be 90 minutes
+
 ### Requirement: Sync and planning have separate authority
 SmartPlanner SHALL provide one-shot and independently scheduled sync-only operation. Explicit sync enablement SHALL authorize mirroring current schedules and manual edits, not choosing new work times. Plan generation SHALL not apply a plan. Preview-only operation with sync/lifecycle mutations disabled SHALL perform zero remote writes.
 

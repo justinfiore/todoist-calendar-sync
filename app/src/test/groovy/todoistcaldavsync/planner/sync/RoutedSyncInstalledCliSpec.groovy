@@ -90,6 +90,36 @@ class RoutedSyncInstalledCliSpec extends Specification {
         [code: process.exitValue(), output: stdout.toFile().text, error: stderr.toFile().text]
     }
 
+    def 'installed routed preview honors legacy labels and native precedence without duration mappings'() {
+        given:
+        List<Map> tasks = [
+            [id: 'shed', content: 'Clean and organize shed', labels: ['work', 't1']],
+            [id: 'budget', content: 'Budget', labels: ['work', 't2']],
+            [id: 'records', content: 'Check Social Security payroll records', labels: ['work', 't1']],
+            [id: 'three', content: 'Three hours', labels: ['work', 't3']],
+            [id: 'native', content: 'Native wins', labels: ['work', 't2'], duration: [amount: 45, unit: 'minute']]
+        ].collect { it + [project_id: 'p', due: [date: '2026-11-24T09:00:00Z'],
+            updated_at: '2026-11-24T08:00:00Z', completed_count: 0] }
+        server.stubFor(get(urlPathEqualTo('/todoist/tasks')).willReturn(okJson(JsonOutput.toJson([
+            results: tasks, next_cursor: null]))))
+
+        when:
+        Map result = run('planner-sync-preview')
+
+        then:
+        result.code == 0
+        result.error.empty
+        Map output = new JsonSlurper().parseText(result.output) as Map
+        def projected = output.results.findAll { it.status == 'preview_create' }*.event
+        projected.size() == 5
+        projected.collectEntries { event -> [(event.title): java.time.Duration.between(
+            java.time.Instant.parse(event.start), java.time.Instant.parse(event.end)).toMinutes()] } == [
+            'Clean and organize shed': 60L, Budget: 120L, 'Check Social Security payroll records': 60L,
+            'Three hours': 180L, 'Native wins': 45L]
+        server.allServeEvents.every { it.request.method.value() in ['GET', 'REPORT', 'PROPFIND'] ||
+            it.request.url == '/todoist/sync' && it.request.method.value() == 'POST' && !it.request.bodyAsString.contains('commands=') }
+    }
+
     def 'installed #operation is read-only even with forward and reverse sync configured; disabled sync refuses before HTTP'() {
         when:
         Map result = run(operation)

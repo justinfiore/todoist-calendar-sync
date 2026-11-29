@@ -479,6 +479,7 @@ final class LegacyCalendarMigration {
                 if (row.auth instanceof Map) identity.auth = row.auth.findAll { key, value -> key in ['type', 'scheme', 'username', 'password_env', 'token_env'] }
                 identity
             }, timezone: config.timezone.toString(), routingFingerprint: config.routing.fingerprint,
+            durationResolution: 'native-configured-legacy-v1',
             defaultDurationMinutes: config.defaultDurationMinutes, durationLabels: config.durationLabels]
         if (integration.calendarProvider.usesGoogleCalendarApi()) provider.accountEmail = integration.calendarProvider.googleCalendarApi.accountEmail
         provider
