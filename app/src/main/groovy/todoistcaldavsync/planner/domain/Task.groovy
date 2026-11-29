@@ -409,7 +409,7 @@ final class Task {
     }
 
     /**
-     * Resolves effective duration: native > configured duration labels > default.
+     * Resolves effective duration: native > configured duration labels > legacy t-labels > default.
      * Duration label lookup is case-insensitive.
      */
     static final class DurationResolver {
@@ -441,6 +441,14 @@ final class Task {
                     def mins = durationLabelsByLower[key.toLowerCase(Locale.ROOT)]
                     if (mins != null && mins > 0) {
                         return new ResolvedDuration(Duration.ofMinutes(mins), "label:${key}")
+                    }
+                }
+                // Explicit mappings win over implicit legacy estimates, regardless of label order.
+                for (String label : labels) {
+                    if (label != null && label.toLowerCase(Locale.ROOT) ==~ /t(?:[0-9]|[1-9][0-9])/) {
+                        int value = Integer.parseInt(label.substring(1))
+                        int minutes = value == 0 ? defaultDurationMinutes : (value <= 10 ? value * 60 : value)
+                        return new ResolvedDuration(Duration.ofMinutes(minutes), "label:${label}")
                     }
                 }
             }
