@@ -287,7 +287,8 @@ class PlanScorerSpec extends Specification {
         then:
         // usableSlotMinutes clips full slot at deadline → same 40m usable as pre-clipped slot
         withFull == withClipped
-        // Window urgency differs between a null slot and a clipped slot; the penalty itself is exact.
+        // A fragment alone does not establish total capacity; only fragmentation differs.
+        withFull == withNull - 10L
         scorer.fragmentedSlotPenalty(
             PlanScorer.usableSlotMinutes(fullSlot, start, end, deadline), 30) == 10L
         scorer.fragmentedSlotPenalty(40, 30) == 10L

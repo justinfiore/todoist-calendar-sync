@@ -682,6 +682,27 @@ class PlannerConfigSpec extends Specification {
         config.taskContexts[0].preferredWindows.size() == 1
     }
 
+    def "minimum block buffer preserves explicit zero and defaults only when absent"() {
+        when:
+        def config = PlannerConfig.fromMap(planner: [
+            mode: 'preview',
+            availability: [working_windows: [weekday: ['09:00-12:00']]],
+            stability: stability
+        ])
+
+        then:
+        config.stability.minimumBufferBetweenBlocksMinutes == expected
+
+        where:
+        stability                                                                               | expected
+        [:]                                                                                     | 10
+        [minimum_buffer_between_blocks_minutes: 0]                                               | 0
+        [minimumBufferBetweenBlocksMinutes: 0]                                                   | 0
+        [minimum_buffer_between_blocks_minutes: 0, minimumBufferBetweenBlocksMinutes: 5]          | 0
+        [minimum_buffer_between_blocks_minutes: null, minimumBufferBetweenBlocksMinutes: 5]       | 5
+        [minimum_buffer_between_blocks_minutes: 5]                                               | 5
+    }
+
     def "rejects min focus greater than max focus"() {
         when:
         PlannerConfig.fromMap(planner: [

@@ -33,7 +33,7 @@ class WeatherSchedulerSpec extends Specification {
     Instant now = LocalDate.of(2026, 8, 7).atTime(12, 0).atZone(zone).toInstant()
     Instant issued = Instant.parse('2026-08-07T12:00:00Z')
 
-    PlannerConfig configWithWeather(boolean enabled = true, Map weatherExtra = [:]) {
+    PlannerConfig configWithWeather(boolean enabled = true, Map weatherExtra = [:], int bufferMinutes = 0) {
         Map weather = [
             enabled   : enabled,
             provider  : 'fixture',
@@ -68,7 +68,7 @@ class WeatherSchedulerSpec extends Specification {
             stability   : [
                 freeze_within                        : 'PT48H',
                 keep_manual_moves                    : true,
-                minimum_buffer_between_blocks_minutes: 0,
+                minimum_buffer_between_blocks_minutes: bufferMinutes,
                 churn_penalty                        : 40
             ],
             weather     : weather
@@ -158,14 +158,14 @@ class WeatherSchedulerSpec extends Specification {
 
     def "rain invalidates deck painting and selects feasible indoor replacement in same slot"() {
         given:
-        def config = configWithWeather(true)
+        def config = configWithWeather(true, [:], bufferMinutes)
         def scheduler = new DeterministicScheduler(config)
         def deadline = LocalDate.of(2026, 8, 10).atTime(18, 0).atZone(zone).toInstant()
         def tasks = [
             task(id: 'deck', content: 'Paint the Deck', labels: ['schedule', 'outdoor', 'paint', 'deck'],
-                minutes: 90, priority: 3, deadline: deadline, projectId: 'home'),
+                minutes: minutes, priority: 3, deadline: deadline, projectId: 'home'),
             task(id: 'scouts', content: 'Scouts admin', labels: ['schedule', 'computer'],
-                minutes: 90, priority: 2, deadline: deadline, projectId: 'scouts')
+                minutes: minutes, priority: 2, deadline: deadline, projectId: 'scouts')
         ]
         def forecast = rainSaturdayClearSunday()
 
@@ -209,6 +209,13 @@ class WeatherSchedulerSpec extends Specification {
         plan.humanDiff.toLowerCase().contains('precipitation') ||
             plan.changes.any { it.taskId == 'deck' && it.reason.toLowerCase().contains('precipitation') } ||
             plan.scheduledBlocks.any { it.taskIds.contains('deck') && it.reason.toLowerCase().contains('weather') }
+
+        where:
+        minutes | bufferMinutes
+        60      | 0
+        60      | 10
+        90      | 0
+        90      | 10
     }
 
     def "non-outdoor tasks identical with weather disabled vs enabled benign forecast"() {

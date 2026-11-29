@@ -571,6 +571,23 @@ class DeterministicScheduler {
         Task primary = orderedMembers[0]
         PreviousPlacement prevPrimary = previousByTask[primary.id]
 
+        // Use one remaining-capacity estimate per task for every candidate. Measuring only
+        // the candidate fragment rewards packing into a later, tighter slot and can leave
+        // earlier weather-released capacity unused despite an otherwise equal score.
+        Map<String, Long> capacityByTask = orderedMembers.collectEntries { t ->
+            long capacity = 0L
+            remaining.each { fragment ->
+                Instant start = fragment.start.isBefore(rangeStart) ? rangeStart : fragment.start
+                Instant end = fragment.end.isAfter(rangeEnd) ? rangeEnd : fragment.end
+                if (t.deadline != null && end.isAfter(t.deadline)) end = t.deadline
+                if (end.isAfter(start)) {
+                    long minutes = Duration.between(start, end).toMinutes()
+                    if (minutes >= t.effectiveDuration.toMinutes()) capacity += minutes
+                }
+            }
+            [(t.id): capacity]
+        }
+
         Placement best = null
         for (int i = 0; i < remaining.size(); i++) {
             MutableSlot slot = remaining[i]
@@ -652,7 +669,8 @@ class DeterministicScheduler {
                 Instant primaryStart = memberStarts[primary.id] ?: start
                 long primaryScore = scorer.scorePlacement(
                     primary, primaryStart, primaryEnd, faux, reportingSlots, now, rangeEnd,
-                    previousProjectId, prevPrimary?.start, manual, batched, weatherBonusPrimary
+                    previousProjectId, prevPrimary?.start, manual, batched, weatherBonusPrimary,
+                    capacityByTask[primary.id]
                 )
                 List<Long> memberScores = [primaryScore]
                 if (orderedMembers.size() > 1) {
@@ -663,7 +681,7 @@ class DeterministicScheduler {
                         long s = scorer.scorePlacement(
                             t, memberStarts[t.id], memberEnds[t.id], faux, reportingSlots, now, rangeEnd,
                             unit.projectId(), previousByTask[t.id]?.start, manualIds.contains(t.id), true,
-                            weatherBonusByMember[t.id] ?: 0L
+                            weatherBonusByMember[t.id] ?: 0L, capacityByTask[t.id]
                         )
                         memberScores << s
                     }

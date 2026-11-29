@@ -1069,7 +1069,8 @@ final class PlannerConfig {
             raw.require_approval_for_move_within ?: raw.requireApprovalForMoveWithin,
             Duration.ofDays(7), 'planner.stability.require_approval_for_move_within', errors)
         int minBuffer = parseNonNegInt(
-            raw.minimum_buffer_between_blocks_minutes ?: raw.minimumBufferBetweenBlocksMinutes,
+            raw.minimum_buffer_between_blocks_minutes != null
+                ? raw.minimum_buffer_between_blocks_minutes : raw.minimumBufferBetweenBlocksMinutes,
             10, 'planner.stability.minimum_buffer_between_blocks_minutes', errors)
         int churnPenalty = parseNonNegInt(
             raw.churn_penalty ?: raw.churnPenalty, 40, 'planner.stability.churn_penalty', errors)

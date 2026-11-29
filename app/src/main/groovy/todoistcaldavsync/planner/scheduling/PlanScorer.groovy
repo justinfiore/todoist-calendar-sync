@@ -193,11 +193,14 @@ class PlanScorer {
      * @param weatherScoreDelta optional soft weather suitability bonus (hard weather
      *        infeasibility must be applied by the caller before scoring, or pass
      *        {@link #INFEASIBLE} via rejecting the candidate). Negative deltas are ignored.
+     * @param usableMinutesBeforeDeadline remaining pre-Deadline capacity across all fragments;
+     *        null when unknown. A candidate fragment alone is not the task's capacity.
      */
     long scorePlacement(Task task, Instant start, Instant end, TimeSlot placeableSlot,
                         List<TimeSlot> reportingSlots, Instant now, Instant rangeEnd,
                         String previousProjectId, Instant previousStart, boolean manualOverride,
-                        boolean batchedWithSameProject, long weatherScoreDelta = 0L) {
+                        boolean batchedWithSameProject, long weatherScoreDelta = 0L,
+                        Long usableMinutesBeforeDeadline = null) {
         if (start == null || end == null || !end.isAfter(start)) {
             return INFEASIBLE
         }
@@ -205,7 +208,7 @@ class PlanScorer {
             return INFEASIBLE
         }
         long score = 0L
-        Long scarcity = scarcityFor(task, now, placeableSlot)
+        Long scarcity = scarcityFor(task, now, usableMinutesBeforeDeadline)
         long urg = deadlineUrgency(task, end, now, rangeEnd, scarcity)
         if (urg == INFEASIBLE) {
             return INFEASIBLE
@@ -233,16 +236,12 @@ class PlanScorer {
     }
 
     /**
-     * Scarcity against the candidate slot only. The scheduler adds competing-work pressure
-     * when it knows the rest of the queue; unknown coverage stays null rather than zero.
+     * Scarcity is a task-level pressure, not a reward for choosing a tighter fragment.
+     * Unknown coverage stays null rather than inventing pressure from a candidate slot.
      */
-    private Long scarcityFor(Task task, Instant now, TimeSlot placeableSlot) {
+    private Long scarcityFor(Task task, Instant now, Long usableMinutesBeforeDeadline) {
         if (task?.deadline == null || !deadlinePolicy.inUrgencyWindow(task, now)) return null
-        if (placeableSlot == null) return null
-        Instant end = placeableSlot.end.isAfter(task.deadline) ? task.deadline : placeableSlot.end
-        if (!end.isAfter(placeableSlot.start)) return DeadlinePolicy.SCARCITY_SPAN
-        long usable = Duration.between(placeableSlot.start, end).toMinutes()
-        DeadlinePolicy.OptionalLong pressure = deadlinePolicy.scarcity(task, usable, 0L)
+        DeadlinePolicy.OptionalLong pressure = deadlinePolicy.scarcity(task, usableMinutesBeforeDeadline, 0L)
         return pressure.present ? pressure.value : null
     }
 
