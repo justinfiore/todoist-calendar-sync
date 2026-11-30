@@ -1,10 +1,10 @@
 # Tasks
 
-This checklist is a conditional implementation plan, not authorization to execute it. All later groups assume the recommended draft contract; task 1.1 blocks them until the owner resolves the material choices.
+This checklist is an implementation plan, not authorization to execute it. The owner has resolved all five policy choices in design.md; implementation still requires a separate request. Day/time/zone and horizon remain configurable per named run, with Sunday P8D/P30D examples only.
 
-## 1. Resolve policy and freeze the contract
+## 1. Record policy and align the contract
 
-- [ ] 1.1 Obtain owner decisions on all five approval-gate items in design.md; update proposal/design/spec/tasks together and verify no material policy remains unapproved before starting code.
+- [x] 1.1 Record the owner's five decisions across proposal/design/spec/tasks: newest-only immediate catch-up including first activation, separate same-run-superseding proposals, elapsed horizons from actual start, automatic uncertain-send retry accepting duplicates, and one daemon with persistent state/exclusive ownership. Verify the artifacts agree and strict OpenSpec validation passes.
 - [ ] 1.2 Reconcile the calendar extension with the active planner-integration daemon spec without overwriting unrelated work; verify existing interval/coalescing/approval contracts remain covered and run `openspec validate calendar-scheduled-planning-runs --strict`.
 
 ## 2. Parse weekly calendar configuration and resolve time
@@ -17,21 +17,21 @@ This checklist is a conditional implementation plan, not authorization to execut
 
 - [ ] 3.1 Add exclusive daemon state-directory ownership before recovery/provider work, using OS-lock lifecycle semantics; verify a second process cannot enter, a killed owner releases ownership, and startup failure/shutdown releases resources.
 - [ ] 3.2 Add a versioned calendar-run journal under deliveries state with atomic locked persistence, activation/revision identity, terminal watermark, skipped ranges and in-flight plan/delivery/retry data; verify reopen preserves state, reorder preserves identity, semantic edits activate a new revision, and corrupt or unwritable state refuses publication.
-- [ ] 3.3 Implement future-only initial activation, exact-boundary eligibility, newest-only downtime catch-up and one newest pending successor without losing admitted work; test first start Sunday 06:00, initialized restart Monday after three Sundays, repeated restart, blocked prior occurrence and journal compaction without duplicate admission.
+- [ ] 3.3 Implement immediate newest-occurrence catch-up including first activation, exact-boundary eligibility and one newest pending successor without losing admitted work; test first start Sunday 04:00 catches last Sunday and 06:00 catches today, initialized restart Monday after three Sundays, repeated restart, retrying prior occurrence and journal compaction without duplicate logical admission.
 - [ ] 3.4 Document persistent-volume, single-owner, state-backup and schedule-edit/removal requirements next to the daemon setup; verify the documented stop/edit/restart workflow retains unresolved publication and historical watermarks rather than deleting them.
 
 ## 4. Resume exact publication and conversation correlation
 
 - [ ] 4.1 Split scheduled plan preparation from publication enough to persist exact plan/rendered-message intent before send; add daemon tests proving a confirmed-unsent retry after restart reuses plan identity/payload/key and a crash before preparation persistence sends no unbound proposal.
 - [ ] 4.2 Integrate DeliveryLedger and conversation recovery so a confirmed receipt reconstructs channel/thread and idempotent same-run supersession; inject failures after receipt, after supersession and before occurrence completion, verifying exactly one parent and one current same-run conversation after restart.
-- [ ] 4.3 Preserve a reconciliation barrier for PENDING/UNKNOWN/NEEDS_RECONCILIATION and transport-ambiguous FAILED, including thrown outbound exceptions; verify no automatic resend, regenerated plan, manual bypass or successor publication while blocked, and other run names remain eligible.
-- [ ] 4.4 Document the owner-approved reconciliation procedure using existing audited DeliveryLedger reconciliation facilities where suitable, with exact occurrence/channel/thread/plan evidence; verify a hermetic unknown-send scenario resolves without deleting state or blindly retrying. Add a recovery CLI only if task 1.1 approves that scope.
+- [ ] 4.3 Add a calendar-publication-only audited retry path in DeliveryLedger/Slack publication for interrupted PENDING/ATTEMPT, UNKNOWN/NEEDS_RECONCILIATION and transport-ambiguous FAILED; verify automatic retries reuse the prepared payload/logical key with persisted backoff and attempt history, a durable confirmed receipt stops retries, unrelated delivery barriers remain unchanged, and other runs remain eligible.
+- [ ] 4.4 Document at-least-once publication and accepted duplicate-parent risk without requiring a recovery CLI; test Slack accepts an unconfirmed send then accepts a retry, verifying only the confirmed journal-selected thread becomes active, duplicate/uncorrelated threads cannot authorize application, and no replacement plan is generated.
 
 ## 5. Wire calendar cadence, manual work and status
 
 - [ ] 5.1 Branch SmartPlannerDaemon scheduling by trigger type, retaining legacy fixed-delay loops and independent sync/item polls; use occurrence-aware calendar admission, persisted same-occurrence backoff and at-most-60-second wall-clock reevaluation, verifying backward/forward jumps, suspend-like delay and long executions do not shift Sundays or create duplicate retry streams.
-- [ ] 5.2 Preserve per-run serialization and global mutation safety while separating manual pending work from calendar duplicates; extend daemon tests for two horizons due together, manual Saturday plan, thread replan, stale approval refusal and unresolved-publication same-run blocking, asserting zero optimizer-applied writes without authorization.
-- [ ] 5.3 Extend daemon/Slack status with next calendar due local/instant/offset, last occurrence/outcome, retry time/attempt, skipped range and reconciliation identity; verify retry does not overwrite next Sunday and both delayed due runs remain visible. Update status and command documentation in docs/SLACK_INTEGRATION.md in this group.
+- [ ] 5.2 Preserve per-run serialization and global mutation safety while separating manual pending work from calendar duplicates; extend daemon tests for configurable non-Sunday cadence/horizon as well as two horizons due together, manual Saturday plan, thread replan, stale approval refusal and fresh same-run publication queued behind automatic retries, asserting zero optimizer-applied writes without authorization.
+- [ ] 5.3 Extend daemon/Slack status with next calendar due local/instant/offset, last occurrence/outcome, retry time/attempt, skipped range and uncertain-attempt/possible-duplicate identity; verify retry does not overwrite next Sunday and both delayed due runs remain visible. Update status and command documentation in docs/SLACK_INTEGRATION.md in this group.
 
 ## 6. Integrated verification before any rollout request
 

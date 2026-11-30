@@ -4,7 +4,7 @@
 
 Admit named SmartPlanner planning runs on weekly local-calendar occurrences, preserving their identity and safe proposal publication across daylight-saving transitions, downtime and restart.
 
-Policy status: this is a review draft. The owner approval gate in `design.md` must be resolved before implementation; SHALL statements describe the recommended contract, not already-approved behavior.
+Policy status: the owner has resolved all five policy choices in `design.md`. This specification covers generic configurable weekly runs; Sunday 05:00 New York and P8D/P30D are examples. Implementation still requires separate authorization.
 
 ## ADDED Requirements
 
@@ -40,11 +40,16 @@ Weekly due instants SHALL be resolved from each local calendar date using the co
 - **AND** neither SHALL admit a second occurrence under the same nominal civil label
 
 ### Requirement: First activation and downtime have explicit missed-run behavior
-A new schedule revision SHALL durably activate without replaying earlier occurrences. After activation, the daemon SHALL admit the newest due unstarted occurrence per run and record older missed occurrences as skipped. There SHALL be no age limit on newest catch-up and no extra startup run. Existing admitted work SHALL resolve before its successor is admitted.
+A new schedule revision SHALL immediately admit the newest occurrence at or before activation, without enumerating earlier history. After downtime, the daemon SHALL admit only the newest due unstarted occurrence per run and record older missed occurrences as skipped. There SHALL be no age limit or separate startup run. Existing admitted work SHALL complete before its successor is admitted.
 
 #### Scenario: First start after Sunday morning
 - **WHEN** a never-activated schedule first starts on Sunday at 06:00 local
-- **THEN** it SHALL wait until the following Sunday at 05:00 and SHALL NOT fabricate today's missed run
+- **THEN** it SHALL immediately catch up today's 05:00 occurrence and keep the next Sunday anchor
+
+#### Scenario: First start before the next scheduled time
+- **WHEN** a never-activated Sunday 05:00 schedule first starts on Sunday at 04:00 local
+- **THEN** it SHALL immediately catch up the previous Sunday's occurrence without replaying older history
+- **AND** today's 05:00 occurrence SHALL remain independently due
 
 #### Scenario: Restart after several missed Sundays
 - **WHEN** an initialized daemon was down across three due Sundays and restarts Monday
@@ -55,7 +60,7 @@ A new schedule revision SHALL durably activate without replaying earlier occurre
 - **THEN** that occurrence SHALL be eligible at the boundary and SHALL NOT be admitted again after restart
 
 #### Scenario: New week arrives during recovery
-- **WHEN** an admitted occurrence remains retrying or awaiting reconciliation as another Sunday becomes due
+- **WHEN** an admitted occurrence remains retrying, including uncertain delivery, as another Sunday becomes due
 - **THEN** its exact work SHALL remain tracked and at most the newest unstarted successor SHALL remain pending, without a backlog of parent proposals
 
 ### Requirement: Durable occurrence identity prevents duplicate scheduled work
@@ -68,10 +73,10 @@ Scheduled identity SHALL bind run name, canonical calendar fields including zone
 #### Scenario: Reorder versus edit
 - **WHEN** run list order changes without semantic changes
 - **THEN** existing occurrence history SHALL remain authoritative
-- **AND** changing zone, time, horizon, destination or name SHALL create a new activation only after unresolved old publication is safely resolved
+- **AND** changing zone, time, horizon, destination or name SHALL create a new activation with newest-occurrence catch-up only after old in-flight publication completes
 
 ### Requirement: Recovery preserves exact plan and publication intent
-Before attempting scheduled publication the daemon SHALL durably bind an immutable prepared plan and exact message to the occurrence. Retry/restart SHALL resume that identity rather than generate a replacement. Confirmed delivery SHALL recover the exact channel/thread conversation and same-run supersession before completion. Unknown provider outcomes SHALL block further same-run publication pending reconciliation, never trigger blind resend.
+Before scheduled publication the daemon SHALL durably bind an immutable plan and exact message to the occurrence. Retry/restart SHALL reuse that identity. Confirmed delivery SHALL recover exact conversation correlation and same-run supersession before completion. Uncertain outcomes SHALL automatically retry with persisted backoff, accepting duplicate parents without requiring operator reconciliation.
 
 #### Scenario: Confirmed rejection retries
 - **WHEN** a prepared proposal is proven not sent and a retry occurs after restart
@@ -83,10 +88,20 @@ Before attempting scheduled publication the daemon SHALL durably bind an immutab
 
 #### Scenario: Transport ambiguity or incomplete send record
 - **WHEN** the provider may have accepted a send but the daemon cannot prove delivery/thread identity, including a transport-classified failed receipt
-- **THEN** the run SHALL expose reconciliation-required status and SHALL NOT resend, regenerate or publish a successor until the ambiguity is resolved
+- **THEN** the run SHALL automatically retry the same prepared plan/message with the same logical delivery key and an audited new attempt
+- **AND** it SHALL retain the uncertain attempt history and expose possible duplicates rather than pretend the prior attempt was definitely unsent
+
+#### Scenario: An uncertain retry publishes a duplicate parent
+- **WHEN** Slack accepted an earlier unconfirmed attempt and a later retry yields a confirmed receipt
+- **THEN** only the confirmed journal-selected channel/thread SHALL become the active conversation for the occurrence
+- **AND** an uncorrelated duplicate thread SHALL NOT authorize feedback/application, and the daemon SHALL stop retrying once a confirmed receipt is durable
+
+#### Scenario: Other delivery workflows encounter uncertainty
+- **WHEN** an unrelated summary, reply or manual publication has an uncertain outcome
+- **THEN** the scheduled-publication retry exception SHALL NOT weaken its existing delivery barriers
 
 ### Requirement: Manual commands and approval authority remain separate
-Manual plan/replan commands SHALL NOT consume or move calendar occurrences. Calendar proposals SHALL retain existing actor, channel, thread and exact-plan approval safeguards and SHALL NOT authorize plan application. An unresolved scheduled publication SHALL block manual same-run publication from bypassing reconciliation. Successful weekly publication SHALL supersede only its own run's prior conversation, even when unapproved.
+Manual plan/replan commands SHALL NOT consume or move calendar occurrences. Calendar proposals SHALL retain actor, channel, thread and exact-plan approval safeguards and SHALL NOT authorize application. Fresh same-run publication SHALL queue behind an in-progress scheduled publication's automatic retries. Successful weekly publication SHALL supersede only its own run's prior conversation, even when unapproved.
 
 #### Scenario: Manual plan before Sunday
 - **WHEN** an authorized user requests a fresh manual plan on Saturday
@@ -105,7 +120,7 @@ A scheduled plan SHALL use its run's existing elapsed Duration horizon beginning
 - **THEN** its planning range SHALL be [T, T plus 192 hours), not eight local midnights or the missed Sunday's range
 
 ### Requirement: Due status remains stable under delays and clock changes
-Status SHALL distinguish next calendar due instant/local offset, last occurrence/outcome, retry time/attempt, skipped work and reconciliation-required state. Calendar evaluation SHALL recheck wall time at least every 60 seconds while the daemon is available. Manual work, retries, execution duration and feedback waiting SHALL NOT shift the weekly anchor; due runs SHALL serialize safely without a simultaneous-start guarantee.
+Status SHALL distinguish next calendar due instant/local offset, last occurrence/outcome, retry time/attempt, skipped work and uncertain delivery/possible duplicates. Calendar evaluation SHALL recheck wall time at least every 60 seconds while available. Manual work, retries, execution duration and feedback waiting SHALL NOT shift the weekly anchor; due runs SHALL serialize safely without a simultaneous-start guarantee.
 
 #### Scenario: Retry and later calendar date
 - **WHEN** a scheduled run fails transiently before next Sunday
