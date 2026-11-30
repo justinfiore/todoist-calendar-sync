@@ -3,6 +3,7 @@ package todoistcaldavsync.planner.recurrence
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.util.Collections
 
 /** Todoist-owned Due value. Recurrence text is deliberately opaque. */
@@ -54,7 +55,7 @@ final class TodoistDue {
         }
         ZoneId zone = plannerZone
         if (timezone && date.contains('T') && !hasOffset(date)) {
-            try { zone = ZoneId.of(timezone) }
+            try { zone = parseZone(timezone) }
             catch (Exception e) { throw new IllegalArgumentException("Invalid due timezone '${timezone}'", e) }
         }
         new TodoistDue(date, expression, recurring, lang, timezone, timezonePresent,
@@ -113,8 +114,19 @@ final class TodoistDue {
 
     LocalDate localDate(ZoneId plannerZone) {
         if (date ==~ /\d{4}-\d{2}-\d{2}/) return LocalDate.parse(date)
-        ZoneId zone = timezone ? ZoneId.of(timezone) : plannerZone
+        ZoneId zone = timezone ? parseZone(timezone) : plannerZone
         instant.atZone(zone).toLocalDate()
+    }
+
+    private static ZoneId parseZone(String value) {
+        def offset = value =~ /^GMT ([+-])(\d{1,2}):(\d{2})$/
+        if (offset.matches()) {
+            int sign = offset.group(1) == '-' ? -1 : 1
+            int hours = Integer.parseInt(offset.group(2))
+            int minutes = Integer.parseInt(offset.group(3))
+            return ZoneOffset.ofHoursMinutes(sign * hours, sign * minutes)
+        }
+        ZoneId.of(value)
     }
 
     private static boolean hasOffset(String value) {

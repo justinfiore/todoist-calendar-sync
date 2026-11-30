@@ -12,15 +12,16 @@ final class LifecycleMarkerCodec {
 
     MarkerRead read(String description) {
         String text = description ?: ''
-        int first = text.indexOf(PREFIX)
+        String markerPrefix = text.startsWith(PREFIX.substring(2)) ? PREFIX.substring(2) : PREFIX
+        int first = text.indexOf(markerPrefix)
         if (first < 0) {
             return text.contains(WARNING) || text.contains('"owner":"smartplanner"') ?
                 MarkerRead.unsafe(text, 'relocated_or_malformed') : MarkerRead.absent(text)
         }
-        int second = text.indexOf(PREFIX, first + PREFIX.length())
+        int second = text.indexOf(PREFIX, first + markerPrefix.length())
         if (second >= 0) return MarkerRead.unsafe(text, 'duplicate')
         if (!text.endsWith(SUFFIX)) return MarkerRead.unsafe(text, 'not_suffix')
-        String json = text.substring(first + PREFIX.length(), text.length() - SUFFIX.length())
+        String json = text.substring(first + markerPrefix.length(), text.length() - SUFFIX.length())
         if (json.contains('\n') || json.contains('\r')) return MarkerRead.unsafe(text, 'non_canonical')
         try {
             Object parsed = new JsonSlurper().parseText(json)
@@ -52,7 +53,7 @@ final class LifecycleMarkerCodec {
             throw new IllegalStateException("Unsafe lifecycle marker: ${current.reason}")
         }
         String humanPrefix = current.status == MarkerStatus.VALID ? current.humanPrefix : (description ?: '')
-        humanPrefix + PREFIX + JsonOutput.toJson(marker.canonicalMap()) + SUFFIX
+        humanPrefix + (humanPrefix.isEmpty() ? PREFIX.substring(2) : PREFIX) + JsonOutput.toJson(marker.canonicalMap()) + SUFFIX
     }
 }
 
