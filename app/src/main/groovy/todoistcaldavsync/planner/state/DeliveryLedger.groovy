@@ -212,6 +212,43 @@ class DeliveryLedger {
         }
     }
 
+    /** Audited at-least-once exception, never used by manual proposals, summaries or replies. */
+    ClaimResult tryClaimCalendarPublication(DeliveryReceipt pending) {
+        String key = pending?.idempotencyKey
+        if (!key?.startsWith('calendar:') || pending.kind != 'proposal' || pending.status != 'PENDING' ||
+            !pending.metadata.payloadHash) throw new IllegalArgumentException('Bound calendar publication is required')
+        withStoreLock {
+            Map index = loadIndexUnlocked(true)
+            DeliveryReceipt delivered = findDeliveredUnlocked(index, key)
+            if (delivered != null) return ClaimResult.refused(delivered, 'ALREADY_DELIVERED')
+            DeliveryReceipt prior = loadLatestUnlocked(key)
+            index.entries.findAll { it.idempotencyKey == key }.each { entry ->
+                DeliveryReceipt historical = loadReceiptUnlocked(entry.id.toString())
+                if (historical?.metadata?.payloadHash && historical.metadata.payloadHash != pending.metadata.payloadHash) {
+                    throw new IllegalStateException('Calendar publication payload changed across attempts')
+                }
+            }
+            if (prior != null && (!(prior.status in ['PENDING', 'ATTEMPT', 'UNKNOWN', 'NEEDS_RECONCILIATION', 'FAILED']) ||
+                prior.planId != pending.planId || prior.planVersion != pending.planVersion ||
+                prior.planHash != pending.planHash || prior.proposalId != pending.proposalId ||
+                prior.destination != pending.destination ||
+                (prior.metadata.payloadHash && prior.metadata.payloadHash != pending.metadata.payloadHash))) {
+                throw new IllegalStateException('Calendar retry identity changed or prior state is not retryable')
+            }
+            Map audit = new LinkedHashMap(pending.metadata)
+            if (prior != null) audit.putAll([retryAuthorization: 'calendar-at-least-once',
+                priorReceiptId: prior.id, priorStatus: prior.status, authorizedAt: pending.attemptedAt.toString(),
+                possibleDuplicate: prior.status != 'FAILED' || prior.errorClassification in ['TRANSPORT', 'TIMEOUT', 'UNKNOWN', 'INTERRUPTED']])
+            DeliveryReceipt claimed = DeliveryReceipt.builder().id(pending.id).idempotencyKey(key)
+                .kind(pending.kind).destination(pending.destination).planId(pending.planId)
+                .planVersion(pending.planVersion).planHash(pending.planHash).proposalId(pending.proposalId)
+                .status('PENDING').attemptedAt(pending.attemptedAt).metadata(audit).build()
+            // Do not resolve/demote the prior attempt: append a separately authorized attempt.
+            writeReceiptAndIndexUnlocked(claimed)
+            ClaimResult.claimed(claimed, prior)
+        }
+    }
+
     /**
      * Record initial PENDING for an absent key (state-machine entry). Prefer
      * {@link #tryClaimPending} for pre-send. Refuses if key already has history or DELIVERED.

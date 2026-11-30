@@ -31,6 +31,55 @@ class DeliveryAndDecisionStoreSpec extends Specification {
         d
     }
 
+    def 'calendar retries audit uncertain history without opening unrelated resend barriers'() {
+        given:
+        def ledger = new DeliveryLedger(temp())
+        Instant now = Instant.parse('2027-03-07T10:00:00Z')
+        def receipt = { String id, String key, String status, String hash = 'payload-a' ->
+            DeliveryReceipt.builder().id(id).idempotencyKey(key).kind('proposal').destination('C123')
+                .planId('plan').planVersion(1).planHash('plan-hash').proposalId('proposal')
+                .attemptedAt(now).status(status).errorClassification(classification)
+                .metadata([payloadHash: hash]).build()
+        }
+        ledger.recordPending(receipt('first', 'calendar:revision:occurrence', 'PENDING'))
+        if (prior != 'PENDING') ledger.transition('calendar:revision:occurrence', ['PENDING'] as Set,
+            receipt('outcome', 'calendar:revision:occurrence', prior))
+        ledger.recordPending(receipt('manual-first', 'manual', 'PENDING'))
+
+        when:
+        def claimed = ledger.tryClaimCalendarPublication(receipt('retry', 'calendar:revision:occurrence', 'PENDING'))
+
+        then:
+        claimed.claimed
+        claimed.pending.metadata.priorStatus == prior
+        claimed.pending.metadata.retryAuthorization == 'calendar-at-least-once'
+        ledger.loadReceipt(prior == 'PENDING' ? 'first' : 'outcome').status == prior
+        !ledger.tryClaimPending('manual', receipt('manual-retry', 'manual', 'PENDING')).claimed
+
+        when:
+        ledger.tryClaimCalendarPublication(receipt('changed', 'calendar:revision:occurrence', 'PENDING', 'payload-b'))
+
+        then:
+        thrown(IllegalStateException)
+
+        when:
+        ledger.recordDelivered(receipt('confirmed', 'calendar:revision:occurrence', 'DELIVERED'))
+        def terminal = ledger.tryClaimCalendarPublication(receipt('after-confirmation', 'calendar:revision:occurrence', 'PENDING'))
+
+        then:
+        !terminal.claimed
+        terminal.existing.id == 'confirmed'
+
+        where:
+        prior                  | classification
+        'PENDING'              | null
+        'ATTEMPT'              | null
+        'UNKNOWN'              | 'AMBIGUOUS_DELIVERY'
+        'NEEDS_RECONCILIATION' | 'LEDGER_FINALIZATION'
+        'FAILED'               | 'TRANSPORT'
+        'FAILED'               | 'PROVIDER'
+    }
+
     def "delivery ledger records delivered and blocks duplicates"() {
         given:
         def ledger = new DeliveryLedger(temp())

@@ -9,6 +9,8 @@ import todoistcaldavsync.planner.messaging.*
 import todoistcaldavsync.planner.recurrence.TodoistItemsPoller
 import todoistcaldavsync.planner.state.ConversationRecord
 import todoistcaldavsync.planner.state.ConversationStore
+import todoistcaldavsync.planner.state.CalendarRunJournal
+import todoistcaldavsync.planner.state.DeliveryLedger
 
 import java.time.Duration
 import java.time.Instant
@@ -28,6 +30,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private final RegexFeedbackEngine regexFeedback
     private final Supplier<Instant> clock
     private final ScheduledExecutorService scheduler
+    private final ScheduledExecutorService calendarTimer
     private final Map<String, AtomicBoolean> running = new ConcurrentHashMap<>()
     private final Map<String, AtomicBoolean> pending = new ConcurrentHashMap<>()
     private final Map<String, Integer> retryAttempts = new ConcurrentHashMap<>()
@@ -35,10 +38,12 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean(false)
     private final AtomicBoolean closed = new AtomicBoolean(false)
     private final Set<Thread> activeAiRequests = ConcurrentHashMap.newKeySet()
+    private final Set<Thread> activeEvents = ConcurrentHashMap.newKeySet()
     private volatile Throwable fatalFailure
     private final Object mutationLock = new Object()
     private final Set<String> allowedActors
     private DeadlineRiskReplyHandler deadlineRiskHandler
+    private CalendarRunJournal calendarJournal
 
     SmartPlannerDaemon(ProductionPlannerOrchestrator orchestrator,
                        MessagingSurface surface,
@@ -55,6 +60,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
             Thread t = new Thread(r, 'smartplanner-daemon')
             t.daemon = false
             t
+        }
+        // Keep wall-clock admission live even when provider workers wait for the mutation lock.
+        this.calendarTimer = scheduler ?: Executors.newSingleThreadScheduledExecutor { Runnable r ->
+            new Thread(r, 'smartplanner-calendar-clock')
         }
         this.conversations = conversationStore ?: new ConversationStore(config.deliveriesDir.resolve('conversations'))
         this.regexFeedback = new RegexFeedbackEngine(config.feedbackRules())
@@ -76,11 +85,16 @@ final class SmartPlannerDaemon implements AutoCloseable {
     synchronized void start() {
         if (!started.compareAndSet(false, true)) return
         try {
+            calendarJournal = new CalendarRunJournal(config.deliveriesDir)
+            calendarJournal.activate(config.planningRuns(), config.slack.channel.toString(), clock.get())
             if (config.daemon.startupConnectivityCheck == true) {
                 // Deliberately uncaught: configuration/authentication/provider startup failures fail fast.
                 orchestrator.verifyConnectivity(clock.get())
             }
             surface.start(this.&handleEvent)
+            calendarJournal.snapshot().revisions.each { id, revision ->
+                if (revision.inFlight?.message) recoverCalendarReceipt(id.toString(), revision as Map)
+            }
             conversations.recoverableEventPayloads().each { Map payload ->
                 try { handleEvent(new MessagingEvent(payload)) }
                 catch (Throwable failure) {
@@ -88,12 +102,16 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 }
             }
             config.planningRuns().each { Map run ->
+                if (run.calendar) return
                 long initialMillis = run.runOnStartup == true ? 0L : (run.initialDelay as Duration).toMillis()
                 long intervalMillis = (run.interval as Duration).toMillis()
                 runtimeStatus[run.name.toString()] = [state: 'SCHEDULED',
                     nextRunAt: clock.get().plusMillis(initialMillis).toString()]
                 scheduler.scheduleWithFixedDelay({ safeScheduledRun(run) } as Runnable,
                     initialMillis, intervalMillis, TimeUnit.MILLISECONDS)
+            }
+            if (config.planningRuns().any { it.calendar } || calendarJournal.snapshot().revisions.any { id, revision -> revision.inFlight }) {
+                scheduleCalendarCheck(0L)
             }
             if (config.sync.enabled == true) {
                 runtimeStatus['sync'] = [state: 'SCHEDULED', nextRunAt: clock.get().toString()]
@@ -106,9 +124,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     TodoistItemsPoller.POLL_INTERVAL.toMillis(), TimeUnit.MILLISECONDS)
             }
         } catch (Throwable failure) {
-            started.set(false)
-            scheduler.shutdownNow()
-            try { surface.close() } catch (Throwable ignored) {}
+            try { close() } catch (Throwable cleanupFailure) { failure.addSuppressed(cleanupFailure) }
             throw failure
         }
     }
@@ -116,6 +132,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
     /** Test/operator seam for a named run. Overlap is coalesced to one pending trigger. */
     ConversationRecord runNow(String runName, Map overrides = [:]) {
         Map run = findRun(runName)
+        if (calendarWorkPending(runName)) {
+            pending.computeIfAbsent(runName) { new AtomicBoolean(false) }.set(true)
+            return null
+        }
         AtomicBoolean guard = running.computeIfAbsent(run.name.toString()) { new AtomicBoolean(false) }
         if (!guard.compareAndSet(false, true)) {
             pending.computeIfAbsent(run.name.toString()) { new AtomicBoolean(false) }.set(true)
@@ -124,6 +144,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
         try {
             synchronized (mutationLock) {
+                if (calendarWorkPending(runName)) {
+                    pending[runName].set(true)
+                    return null
+                }
                 return planAndPublish(run, latestForRun(run.name.toString()), overrides ?: [:], false)
             }
         } finally {
@@ -137,9 +161,33 @@ final class SmartPlannerDaemon implements AutoCloseable {
         config.planningRuns().each { run ->
             String name = run.name.toString()
             copy[name] = new LinkedHashMap(runtimeStatus[name] ?: [state: 'WAITING'])
+            if (run.calendar && calendarJournal != null) {
+                String revisionId = CalendarPlanningSchedule.revision(CalendarPlanningSchedule.canonical(run, config.slack.channel.toString()))
+                Map revision = calendarJournal.snapshot().revisions[revisionId] as Map
+                Instant anchor = clock.get()
+                String admittedAt = (revision?.inFlight?.occurrence ?: revision?.last?.occurrence)?.instant
+                if (admittedAt && Instant.parse(admittedAt).isAfter(anchor)) anchor = Instant.parse(admittedAt)
+                Map next = CalendarPlanningSchedule.next(run.calendar as Map, anchor)
+                copy[name].putAll([trigger: 'calendar', timezone: run.calendar.timezone.toString(),
+                    nextCalendarRunAt: next.instant, nextCalendarLocal: next.local, nextCalendarOffset: next.offset,
+                    lastOccurrence: revision?.last, skippedCount: revision?.skippedCount ?: 0,
+                    skippedRange: revision?.skippedRange, pendingOccurrence: revision?.pending,
+                    occurrence: revision?.inFlight?.occurrence, retryAt: revision?.inFlight?.retryAt,
+                    retryAttempt: revision?.inFlight?.attempt ?: 0,
+                    possibleDuplicate: (revision?.inFlight ?: revision?.last)?.possibleDuplicate ?: false,
+                    uncertainAttempt: (revision?.inFlight ?: revision?.last)?.uncertainAttempt,
+                    deliveryKey: (revision?.inFlight ?: revision?.last)?.deliveryKey])
+                if (revision?.inFlight) copy[name].state = revision.inFlight.state
+            }
         }
+        if (calendarJournal != null) copy.calendarRecovery = calendarJournal.snapshot().revisions.findAll { id, revision -> revision.inFlight }
+            .collectEntries { id, revision -> [(id): [runName: revision.config.name,
+                occurrence: revision.inFlight.occurrence, state: revision.inFlight.state,
+                retryAt: revision.inFlight.retryAt, attempt: revision.inFlight.attempt,
+                possibleDuplicate: revision.inFlight.possibleDuplicate ?: false,
+                uncertainAttempt: revision.inFlight.uncertainAttempt, deliveryKey: revision.inFlight.deliveryKey]] }
         if(runtimeStatus.ai!=null)copy.ai=new LinkedHashMap(runtimeStatus.ai)
-        ['sync', 'todoist-items'].each { if (runtimeStatus[it] != null) copy[it] = new LinkedHashMap(runtimeStatus[it]) }
+        ['sync', 'todoist-items', 'calendar'].each { if (runtimeStatus[it] != null) copy[it] = new LinkedHashMap(runtimeStatus[it]) }
         copy.authorities = [forwardSync: config.sync.enabled == true,
             reverseSync: config.sync.enabled == true && orchestrator.plannerConfig.calendarWritebackEnabled,
             lifecycle: orchestrator.plannerConfig.recurrence.enabled, planningRuns: config.planningRuns().size(),
@@ -148,6 +196,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     void handleEvent(MessagingEvent event) {
+        if (!started.get()) return
+        Thread current = Thread.currentThread()
+        boolean outermost = activeEvents.add(current)
+        try { handleOwnedEvent(event) }
+        finally { if (outermost) activeEvents.remove(current) }
+    }
+
+    private void handleOwnedEvent(MessagingEvent event) {
         if (!started.get() || event == null || event.bot || !event.channelId || event.channelId != config.slack.channel) return
         Map payload = [eventId: event.eventId, type: event.type, actorId: event.actorId,
             channelId: event.channelId, messageTs: event.messageTs, threadTs: event.threadTs,
@@ -161,6 +217,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 return
             }
             if (event.isCommand()) {
+                List<String> tokens = (event.text ?: '').trim().split(/\s+/) as List<String>
+                if (tokens.size() > 1 && tokens[0].equalsIgnoreCase('replan') && calendarWorkPending(tokens[1])) {
+                    return // Retain the inbound payload as PENDING until scheduled publication finishes.
+                }
                 handleCommand(event)
                 completed = true
                 return
@@ -193,6 +253,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 completed = true
                 return
             }
+            if (calendarWorkPending(conversation.runName) && regexFeedback.match(event.text)?.action == 'replan') return
             handleFeedback(event, conversation)
             completed = true
         } finally {
@@ -608,6 +669,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     private void replanInThread(MessagingEvent event, ConversationRecord prior, Map overrides, Plan confirmedPlan = null) {
+        if (calendarWorkPending(prior.runName)) throw new IllegalArgumentException('Scheduled publication is retrying; request replanning after it completes')
         if (!activeProposal(prior)) throw new IllegalArgumentException('The proposal changed; request a fresh review')
         Map run = findRun(prior.runName)
         Instant now = clock.get()
@@ -671,8 +733,198 @@ final class SmartPlannerDaemon implements AutoCloseable {
         conversations.save(record)
         runtimeStatus[name] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
             proposalId: proposal.id, threadTs: published.threadTs,
-            nextRunAt: clock.get().plus(run.interval as Duration).toString()]
+            nextRunAt: run.interval ? clock.get().plus(run.interval as Duration).toString() : null]
         record
+    }
+
+    private boolean calendarWorkPending(String name) {
+        if (calendarJournal == null) return false
+        Map revisions = calendarJournal.snapshot().revisions as Map
+        revisions.any { id, revision ->
+            revision.config.name == name && (revision.inFlight != null ||
+                revision.predecessors?.any { revisions[it]?.inFlight != null })
+        }
+    }
+
+    private Set<String> activeCalendarRevisions() {
+        config.planningRuns().findAll { it.calendar }.collect {
+            CalendarPlanningSchedule.revision(CalendarPlanningSchedule.canonical(it, config.slack.channel.toString()))
+        } as Set<String>
+    }
+
+    private void scheduleCalendarCheck(long delay) {
+        if (!started.get() || scheduler.isShutdown()) return
+        calendarTimer.schedule({
+            try { evaluateCalendarRuns() }
+            catch (Throwable failure) {
+                runtimeStatus['calendar'] = [state: 'STATE_FAILURE', error: safeError(failure)]
+            } finally {
+                if (started.get()) {
+                    Instant now = clock.get()
+                    List<Instant> wakeups = config.planningRuns().findAll { it.calendar }.collect {
+                        Instant.parse(CalendarPlanningSchedule.next(it.calendar as Map, now).instant.toString())
+                    }
+                    calendarJournal.snapshot().revisions.each { id, revision ->
+                        if (revision.inFlight?.retryAt) wakeups << Instant.parse(revision.inFlight.retryAt.toString())
+                    }
+                    long next = wakeups.findAll { it.isAfter(now) }.collect { Duration.between(now, it).toMillis() }.min() ?: 60_000L
+                    scheduleCalendarCheck(Math.min(60_000L, Math.max(1L, next)))
+                }
+            }
+        } as Runnable, delay, TimeUnit.MILLISECONDS)
+    }
+
+    /** Deterministic wall-clock reevaluation seam; planning itself runs on the work executor. */
+    void evaluateCalendarRuns() {
+        if (!started.get()) return
+        calendarJournal.admit(activeCalendarRevisions(), clock.get())
+        calendarJournal.snapshot().revisions.each { id, revision ->
+            Map work = revision.inFlight as Map
+            if (work == null || (work.retryAt && Instant.parse(work.retryAt.toString()).isAfter(clock.get()))) return
+            String name = revision.config.name.toString()
+            AtomicBoolean guard = running.computeIfAbsent(name) { new AtomicBoolean(false) }
+            if (!guard.compareAndSet(false, true)) return // Calendar duplicates never queue manual work.
+            try {
+                scheduler.schedule({
+                    try { synchronized (mutationLock) { executeCalendarWork(id.toString()) } }
+                    finally {
+                        guard.set(false)
+                        Map configured = config.planningRuns().find { it.name == name }
+                        if (configured && !calendarWorkPending(name)) schedulePending(configured)
+                    }
+                } as Runnable, 0L, TimeUnit.MILLISECONDS)
+            } catch (Throwable failure) { guard.set(false); throw failure }
+        }
+    }
+
+    private void executeCalendarWork(String id) {
+        Map revision = calendarJournal.snapshot().revisions[id] as Map
+        Map work = revision.inFlight as Map
+        String name = revision.config.name.toString()
+        try {
+            if (!work.message) {
+                if (conversations.list().any { it.runName == name && it.status == 'PUBLISHING_DEADLINE_REVISION' }) {
+                    throw new IllegalStateException('Planning run has an unresolved Deadline revision')
+                }
+                Instant now = clock.get()
+                Duration horizon = Duration.parse(revision.config.horizon.toString())
+                calendarJournal.edit { state -> state.revisions[id].inFlight.putAll(
+                    [state: 'PREPARING', startedAt: now.toString()]) }
+                ConversationRecord previous = latestForRun(name)
+                orchestrator.pollCalendarWriteback(now, now.plus(horizon))
+                Plan plan = orchestrator.preview(now, now.plus(horizon), previous?.planId, [:])
+                Proposal proposal = Proposal.fromPlan(plan)
+                Map message = renderer().renderProposal(plan, now).withDeliveryKey(work.deliveryKey.toString(),
+                    [planningRun: name, horizon: horizon.toString()]).toMap()
+                message.destination = revision.config.destination
+                Map overrides = [deadlineRisks: message.metadata.deadlineRisks ?: []]
+                if (message.metadata.deadlinePolicyIdentity != null) overrides.deadlinePolicyIdentity = message.metadata.deadlinePolicyIdentity
+                Map conversation = [runName: name, planId: plan.id, planVersion: plan.version,
+                    planHash: proposal.planHash, proposalId: proposal.id, iteration: 1,
+                    previousPlanId: previous?.planId, previousProposalId: previous?.proposalId,
+                    createdAt: now.toString(), updatedAt: now.toString(), status: 'ACTIVE', overrides: overrides]
+                calendarJournal.edit { state -> state.revisions[id].inFlight.putAll(
+                    [state: 'PREPARED', message: message, payloadHash: Message.fromMap(message).payloadHash(), conversation: conversation]) }
+                revision = calendarJournal.snapshot().revisions[id] as Map
+                work = revision.inFlight as Map
+            }
+            if (recoverCalendarReceipt(id, revision)) return
+            validateCalendarPublication(work)
+            calendarJournal.edit { state ->
+                Map current = state.revisions[id].inFlight
+                current.possibleDuplicate = current.possibleDuplicate == true || current.state == 'PUBLISHING'
+                current.state = 'PUBLISHING'
+                current.attempt = (current.attempt as int) + 1
+                current.remove('retryAt')
+            }
+            PublishedMessage receipt = surface.publishScheduledProposal(Message.fromMap(work.message as Map))
+            if (receipt == null || !receipt.delivered()) throw new IllegalStateException(receipt?.error ?: 'Calendar proposal delivery failed')
+            // Slack persists its receipt before returning. Retain it here too for provider-neutral recovery.
+            calendarJournal.edit { state -> state.revisions[id].inFlight.receipt =
+                [channelId: receipt.channelId, messageTs: receipt.messageTs, threadTs: receipt.threadTs] }
+            recoverCalendarReceipt(id, calendarJournal.snapshot().revisions[id] as Map)
+        } catch (Throwable failure) {
+            if (isFatalRequiredProviderAuth(failure)) {
+                runtimeStatus[name] = [state: 'FATAL_REQUIRED_PROVIDER_AUTH', error: safeError(failure)]
+                requestFatalShutdown(failure)
+                return
+            }
+            Map retained = calendarJournal.snapshot().revisions[id].inFlight as Map
+            if (retained == null) return
+            DeliveryReceipt outcome = new DeliveryLedger(config.deliveriesDir).findLatest(retained.deliveryKey.toString())
+            boolean uncertain = outcome == null ? (retained.attempt as int) > 0 :
+                (outcome.status in ['PENDING', 'ATTEMPT', 'UNKNOWN', 'NEEDS_RECONCILIATION'] ||
+                    (outcome.status == 'FAILED' && outcome.errorClassification in ['TRANSPORT', 'TIMEOUT', 'UNKNOWN', 'INTERRUPTED']))
+            int failures = (retained.failures ?: 0) as int
+            long delay = Math.min((config.daemon.retryMaxDelay as Duration).toMillis(),
+                (long) ((config.daemon.retryInitialDelay as Duration).toMillis() * Math.pow(config.daemon.retryMultiplier as double, Math.min(failures, 30))))
+            calendarJournal.edit { state ->
+                Map current = state.revisions[id].inFlight
+                current.state = current.message ? 'RETRYING' : 'ADMITTED'
+                current.failures = failures + 1
+                current.retryAt = clock.get().plusMillis(delay).toString()
+                current.error = safeError(failure)
+                current.possibleDuplicate = current.possibleDuplicate == true || uncertain
+                if (uncertain) current.uncertainAttempt = [deliveryKey: current.deliveryKey, attempt: current.attempt,
+                    receiptId: outcome?.id, status: outcome?.status ?: 'UNCONFIRMED']
+            }
+            runtimeStatus[name] = [state: 'RETRYING', error: safeError(failure)]
+        }
+    }
+
+    private void validateCalendarPublication(Map work) {
+        Message message = Message.fromMap(work.message as Map)
+        Plan plan = orchestrator.planStore.load(message.planId)
+        if (message.payloadHash() != work.payloadHash || message.idempotencyKey != work.deliveryKey || plan == null || PlanHash.compute(plan) != message.planHash ||
+            plan.version != message.planVersion || Proposal.fromPlan(plan).id != message.proposalId ||
+            work.conversation.planId != message.planId || work.conversation.proposalId != message.proposalId ||
+            work.conversation.planHash != message.planHash) throw new IllegalStateException('Calendar publication binding is invalid')
+    }
+
+    private boolean recoverCalendarReceipt(String id, Map revision) {
+        Map work = revision.inFlight as Map
+        if (!work?.message) return false
+        Map receipt = work.receipt as Map
+        if (receipt == null) {
+            DeliveryReceipt delivered = new DeliveryLedger(config.deliveriesDir).findDelivered(work.deliveryKey.toString())
+            if (delivered == null) return false
+            if (delivered.planId != work.message.planId || delivered.planVersion != work.message.planVersion ||
+                delivered.planHash != work.message.planHash || delivered.proposalId != work.message.proposalId) {
+                throw new IllegalStateException('Durable calendar receipt identity does not match prepared publication')
+            }
+            receipt = [channelId: delivered.channelId ?: delivered.destination,
+                messageTs: delivered.providerMessageId, threadTs: delivered.threadId ?: delivered.providerMessageId]
+            calendarJournal.edit { state -> state.revisions[id].inFlight.receipt = receipt }
+        }
+        validateCalendarPublication(work)
+        if (!receipt.channelId || !receipt.messageTs || !receipt.threadTs || receipt.channelId != work.message.destination) {
+            throw new IllegalStateException('Calendar receipt has no confirmed destination/thread')
+        }
+        ConversationRecord record = new ConversationRecord((work.conversation as Map) + receipt)
+        // Supersession is idempotent and scoped to this run, even after a partial prior recovery.
+        conversations.list().findAll { it.runName == record.runName &&
+            (it.channelId != record.channelId || it.threadTs != record.threadTs) && it.status != 'SUPERSEDED' }.each {
+            conversations.save(it.withStatus('SUPERSEDED', clock.get()))
+        }
+        ConversationRecord existing = conversations.find(record.channelId, record.threadTs)
+        if (existing == null) conversations.save(record)
+        calendarJournal.edit { state ->
+            Map current = state.revisions[id]
+            current.terminal = work.occurrence.label
+            current.last = [occurrence: work.occurrence, outcome: 'PUBLISHED', deliveryKey: work.deliveryKey,
+                attempt: work.attempt, possibleDuplicate: work.possibleDuplicate ?: false,
+                uncertainAttempt: work.uncertainAttempt, receipt: receipt]
+            current.inFlight = null
+        }
+        runtimeStatus[record.runName] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
+            proposalId: record.proposalId, threadTs: record.threadTs]
+        conversations.recoverableEventPayloads().each { Map payload ->
+            try { handleEvent(new MessagingEvent(payload)) }
+            catch (Throwable failure) {
+                System.err.println("SmartPlanner deferred queued event ${payload.eventId ?: 'unknown'}: ${safeError(failure)}")
+            }
+        }
+        true
     }
 
     private void safeScheduledRun(Map run) {
@@ -685,6 +937,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
         try {
             synchronized (mutationLock) {
+                if (calendarWorkPending(name)) {
+                    pending.computeIfAbsent(name) { new AtomicBoolean(false) }.set(true)
+                    return
+                }
                 planAndPublish(run, latestForRun(name), [:], false)
             }
             retryAttempts.remove(name)
@@ -766,6 +1022,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private void schedulePending(Map run) {
         String name = run.name.toString()
         AtomicBoolean flag = pending.computeIfAbsent(name) { new AtomicBoolean(false) }
+        if (calendarWorkPending(name)) return
         if (!flag.compareAndSet(true, false) || !started.get() || scheduler.isShutdown()) return
         try { scheduler.schedule({ safeScheduledRun(run) } as Runnable, 0L, TimeUnit.MILLISECONDS) }
         catch (java.util.concurrent.RejectedExecutionException ignored) { flag.set(true) }
@@ -779,7 +1036,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private ConversationRecord latestForRun(String runName) {
         conversations.list().findAll { it.runName == runName }
-            .max { a, b -> a.updatedAt <=> b.updatedAt }
+            .max { a, b -> ((a.status != 'SUPERSEDED') <=> (b.status != 'SUPERSEDED')) ?:
+                (a.updatedAt <=> b.updatedAt) }
     }
 
     private static Map validateOverrides(Plan plan, Map raw) {
@@ -822,6 +1080,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
         fatalFailure = failure
         started.set(false)
         scheduler.shutdown()
+        calendarTimer.shutdown()
         try { surface.close() } catch (Throwable ignored) {}
     }
 
@@ -868,9 +1127,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
         String header = "Readiness: `${started.get() ? 'ready' : 'stopped'}`; Socket Mode: `${surface.isConnected() ? 'connected' : 'disconnected'}`."
         List<String> runs = config.planningRuns().collect { Map run ->
             String name = run.name.toString()
-            Map status = runtimeStatus[name] ?: [state: 'WAITING']
+            Map status = statusSnapshot()[name] as Map
             String last = status.completedAt ?: status.at ?: 'never'
             String next = status.nextRunAt ?: 'not scheduled'
+            if (run.calendar) return "• `${name}`: `${status.state}`; next calendar `${status.nextCalendarLocal}` (${status.nextCalendarRunAt}); occurrence `${status.occurrence ?: status.lastOccurrence}`; retry `${status.retryAt ?: 'none'}` attempt `${status.retryAttempt}`; skipped `${status.skippedCount}` `${status.skippedRange ?: ''}`; possible duplicate `${status.possibleDuplicate}` key `${status.deliveryKey ?: 'none'}`"
             "• `${name}`: `${status.state}`; active `${running[name]?.get() == true}`; pending `${pending[name]?.get() == true}`; last `${last}`; next `${next}`"
         }
         Map authorities = statusSnapshot().authorities
@@ -899,10 +1159,27 @@ final class SmartPlannerDaemon implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) return
         started.set(false)
         activeAiRequests.each { it.interrupt() }
+        calendarTimer.shutdownNow()
         scheduler.shutdown()
         try { scheduler.awaitTermination((config.daemon.shutdownTimeout as Duration).toMillis(), TimeUnit.MILLISECONDS) }
         catch (InterruptedException e) { Thread.currentThread().interrupt() }
         if (!scheduler.isTerminated()) scheduler.shutdownNow()
-        try { surface.close() } finally { orchestrator.close() }
+        try { scheduler.awaitTermination((config.daemon.shutdownTimeout as Duration).toMillis(), TimeUnit.MILLISECONDS) }
+        catch (InterruptedException e) { Thread.currentThread().interrupt() }
+        try { surface.close() } finally {
+            try { orchestrator.close() } finally {
+                // Do not release ownership while an interrupted provider worker may still be sending.
+                if (scheduler.isTerminated() && activeEvents.empty) calendarJournal?.close()
+                else {
+                    Thread release = new Thread({
+                        while (!scheduler.awaitTermination(1, TimeUnit.DAYS)) { }
+                        while (!activeEvents.empty) Thread.sleep(100)
+                        calendarJournal?.close()
+                    } as Runnable, 'smartplanner-state-release')
+                    release.daemon = true
+                    release.start()
+                }
+            }
+        }
     }
 }
