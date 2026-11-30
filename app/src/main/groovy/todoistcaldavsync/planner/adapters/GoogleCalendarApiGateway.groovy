@@ -142,6 +142,11 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
     @Override
     Map readChanges(String calendarName, Map state, Set<String> candidateUids,
                     Instant rangeStart, Instant rangeEnd) {
+        readChanges(calendarName, state, candidateUids, rangeStart, rangeEnd, null)
+    }
+
+    Map readChanges(String calendarName, Map state, Set<String> candidateUids,
+                    Instant rangeStart, Instant rangeEnd, Closure saveBootstrapPage) {
         CalendarMapping calendar = calendars.find { it.name == calendarName }
         if (calendar == null) {
             throw new IllegalArgumentException("unknown configured Google calendar '${calendarName}'")
@@ -154,24 +159,31 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         boolean unexpanded = candidates == null
         // Existing cursors were issued for singleEvents=true. Rebootstrap only the provider cursor.
         String cursor = unexpanded == (state?.googleUnexpanded == true) ? state?.cursor?.toString() : null
+        boolean bootstrap = unexpanded && !cursor
+        Map progress = bootstrap ? state?.googleBootstrap as Map : null
+        if (progress && (progress.version != 1 || progress.calendarId != calendar.id ||
+            progress.pageSize != maxResultsPerPage)) progress = null
+        String cutoff = bootstrap ? (progress?.cutoff ?: rangeStart.atZone(timezone).toLocalDate()
+            .minusDays(30).atStartOfDay(timezone).toInstant().toString()) : null
         Map<String, String> resourceUids = new LinkedHashMap<>()
-        if (state?.resourceUids instanceof Map) {
-            (state.resourceUids as Map).each { id, uid ->
+        if ((progress?.resourceUids ?: state?.resourceUids) instanceof Map) {
+            ((progress?.resourceUids ?: state.resourceUids) as Map).each { id, uid ->
                 if (id != null && uid != null && accepts(uid.toString())) {
                     resourceUids[id.toString()] = uid.toString()
                 }
             }
         }
 
-        List<CalendarEvent> changed = []
-        List<Map> deleted = []
-        String pageToken = null
+        List<CalendarEvent> changed = (progress?.events ?: []).collect { ProjectionMetadata.eventFromMap(it as Map) }
+        List<Map> deleted = new ArrayList<>(progress?.deleted ?: [])
+        String pageToken = progress?.pageToken
         String nextSyncToken = null
-        Set<String> seenTokens = new HashSet<>()
-        int itemCount = 0
-        for (int page = 0; page < maxPagesPerCalendar; page++) {
+        Set<String> seenTokens = new LinkedHashSet<>(progress?.seenTokens ?: [])
+        int itemCount = progress?.itemCount ?: 0
+        for (int page = seenTokens.size(); page < maxPagesPerCalendar; page++) {
             Map query = [singleEvents: Boolean.toString(!unexpanded), maxResults: maxResultsPerPage.toString()]
             if (cursor) query.syncToken = cursor
+            if (bootstrap) query.timeMin = cutoff
             if (pageToken) query.pageToken = pageToken
             GatewayResponse response = sendReadWithRetry(eventsPath(calendar.id), query)
             if (response.statusCode() == 410) {
@@ -212,6 +224,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                     throw malformed('Google Calendar final change page omitted nextSyncToken')
                 }
                 Map nextState = new LinkedHashMap(state ?: [:])
+                nextState.remove('googleBootstrap')
                 nextState.cursor = nextSyncToken
                 if (unexpanded) nextState.googleUnexpanded = true
                 else nextState.remove('googleUnexpanded')
@@ -223,6 +236,12 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             if (!seenTokens.add(next)) {
                 throw new GoogleCalendarGatewayException('PAGINATION_LIMIT',
                     "Google Calendar ${calendar.name} repeated a page token")
+            }
+            if (bootstrap && saveBootstrapPage != null) {
+                saveBootstrapPage.call([version: 1, calendarId: calendar.id, pageSize: maxResultsPerPage,
+                    cutoff: cutoff, pageToken: next, seenTokens: seenTokens.toList(), itemCount: itemCount,
+                    events: changed.collect { ProjectionMetadata.eventMap(it) }, deleted: deleted.toList(),
+                    resourceUids: new LinkedHashMap<>(resourceUids)])
             }
             pageToken = next
         }

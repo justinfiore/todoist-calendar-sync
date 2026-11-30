@@ -159,31 +159,53 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         Map series = timed('series', 'unrelated', 'Unrelated recurring meeting',
             '2026-08-14T13:00:00Z', '2026-08-14T13:30:00Z') + [recurrence: ['RRULE:FREQ=DAILY']]
         Map moved = timed('owned', uid, 'Moved and resized', '2026-08-14T16:10:00Z', '2026-08-14T16:55:00Z')
+        String cutoff = '2026-07-01T04:00:00Z'
         server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
             .withQueryParam('syncToken', absent()).withQueryParam('pageToken', absent())
-            .willReturn(okJson(eventsResponse([series], 'more'))))
+            .withQueryParam('timeMin', equalTo(cutoff))
+            .willReturn(okJson(eventsResponse([series, moved], 'more'))))
         server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
             .withQueryParam('syncToken', absent()).withQueryParam('pageToken', equalTo('more'))
-            .willReturn(okJson(JsonOutput.toJson([items: [moved], nextSyncToken: 'unexpanded-cursor']))))
+            .withQueryParam('timeMin', equalTo(cutoff)).inScenario('resume')
+            .whenScenarioStateIs('Started').willSetStateTo('resumed').willReturn(aResponse().withStatus(503)))
+        server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
+            .withQueryParam('syncToken', absent()).withQueryParam('pageToken', equalTo('more'))
+            .withQueryParam('timeMin', equalTo(cutoff)).inScenario('resume')
+            .whenScenarioStateIs('resumed')
+            .willReturn(okJson(JsonOutput.toJson([items: [], nextSyncToken: 'unexpanded-cursor']))))
         server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
             .withQueryParam('syncToken', equalTo('unexpanded-cursor')).withQueryParam('pageToken', absent())
+            .withQueryParam('timeMin', absent())
             .willReturn(okJson(JsonOutput.toJson([items: [[id: 'cancelled', status: 'cancelled']], nextSyncToken: 'next']))))
-        def gateway = gateway(maxPagesPerCalendar: 2)
-        def start = Instant.parse('2026-08-01T00:00:00Z')
+        def start = Instant.parse('2026-07-31T18:00:00Z')
         def end = Instant.parse('2026-09-01T00:00:00Z')
+        Map previous = [cursor: 'old-expanded-cursor', resourceUids: [cancelled: uid]]
+        String persisted = null
 
         when:
-        Map initial = gateway.readChanges('Output', [cursor: 'old-expanded-cursor', resourceUids: [cancelled: uid]], null, start, end)
-        Map incremental = gateway.readChanges('Output', initial.state, null, start, end)
+        gateway(maxPagesPerCalendar: 2).readChanges('Output', previous, null, start, end) { progress ->
+            persisted = JsonOutput.toJson(previous + [googleBootstrap: progress])
+        }
+
+        then:
+        thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        persisted != null
+
+        when:
+        def restarted = gateway(maxPagesPerCalendar: 2)
+        Map initial = restarted.readChanges('Output', new groovy.json.JsonSlurper().parseText(persisted) as Map,
+            null, start.plus(Duration.ofDays(1)), end)
+        Map incremental = restarted.readChanges('Output', initial.state, null, start, end)
 
         then:
         initial.events*.id == ['owned']
         initial.events*.start == [Instant.parse('2026-08-14T16:10:00Z')]
         initial.events*.end == [Instant.parse('2026-08-14T16:55:00Z')]
         initial.state.cursor == 'unexpanded-cursor'
+        !initial.state.containsKey('googleBootstrap')
         incremental.deleted == [[id: 'cancelled', uid: uid]]
         incremental.state.cursor == 'next'
-        server.verify(3, getRequestedFor(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false')))
+        server.verify(4, getRequestedFor(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false')))
         noMutations()
     }
 

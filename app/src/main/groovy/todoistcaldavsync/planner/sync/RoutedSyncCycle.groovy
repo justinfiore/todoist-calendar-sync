@@ -67,11 +67,23 @@ final class RoutedSyncCycle {
         // No cross-destination write can start unless every managed feed has been read successfully.
         config.routing.destinations.each { String destination ->
             Map previous = persisted.calendars[destination] ?: [pendingEvents: [], pendingDeleted: []]
+            boolean google = changes instanceof GoogleCalendarApiGateway
+            boolean bootstrap = google && (previous.googleUnexpanded != true || !previous.cursor)
+            Closure savePage = preview ? null : { Map progress ->
+                feeds.saveCalendar(destination, previous + [googleBootstrap: progress])
+            }
             Map page
-            try { page = changes.readChanges(destination, previous, null, start, end) }
+            try {
+                page = google ? changes.readChanges(destination, previous, null, start, end, savePage) :
+                    changes.readChanges(destination, previous, null, start, end)
+            }
             catch (CalendarCursorExpiredException ignored) {
                 // Keep ownership and pending evidence; reset only the provider's disposable cursor/cache.
-                page = changes.readChanges(destination, [resourceUids: previous.resourceUids ?: [:]], null, start, end)
+                previous = previous.findAll { key, value -> !(key in ['cursor', 'googleBootstrap']) }
+                if (google && !preview) feeds.saveCalendar(destination, previous)
+                bootstrap = google
+                page = google ? changes.readChanges(destination, previous, null, start, end, savePage) :
+                    changes.readChanges(destination, [resourceUids: previous.resourceUids ?: [:]], null, start, end)
             }
             Map byId = previous.pendingEvents.collectEntries { [(it.id): it] }
             Map deleted = previous.pendingDeleted.collectEntries { [(it.id): it] }
@@ -81,6 +93,8 @@ final class RoutedSyncCycle {
             }
             page.deleted.each { Map tombstone -> deleted[tombstone.id] = tombstone; byId.remove(tombstone.id) }
             staged[destination] = page.state + [pendingEvents: byId.values().toList(), pendingDeleted: deleted.values().toList()]
+            // The final bootstrap page replaces progress with a cursor and replay evidence atomically.
+            if (bootstrap && !preview) feeds.saveCalendar(destination, staged[destination])
         }
         def page = todoist.syncItems(inbox.syncToken)
         if ((inbox.pendingItems + page.items).any { !(it.id instanceof String) || !it.id }) {
