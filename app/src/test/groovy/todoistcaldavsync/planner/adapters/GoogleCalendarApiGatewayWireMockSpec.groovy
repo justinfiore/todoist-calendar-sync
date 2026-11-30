@@ -152,6 +152,41 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         finalToken = 'new cursor'
     }
 
+    def 'routed feed replaces the expanded cursor and retains owned schedule changes and cancellations'() {
+        given:
+        String path = '/calendar/v3/calendars/output-id/events'
+        String uid = ManagedEventIds.uidForBlock('routed-edit')
+        Map series = timed('series', 'unrelated', 'Unrelated recurring meeting',
+            '2026-08-14T13:00:00Z', '2026-08-14T13:30:00Z') + [recurrence: ['RRULE:FREQ=DAILY']]
+        Map moved = timed('owned', uid, 'Moved and resized', '2026-08-14T16:10:00Z', '2026-08-14T16:55:00Z')
+        server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
+            .withQueryParam('syncToken', absent()).withQueryParam('pageToken', absent())
+            .willReturn(okJson(eventsResponse([series], 'more'))))
+        server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
+            .withQueryParam('syncToken', absent()).withQueryParam('pageToken', equalTo('more'))
+            .willReturn(okJson(JsonOutput.toJson([items: [moved], nextSyncToken: 'unexpanded-cursor']))))
+        server.stubFor(get(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false'))
+            .withQueryParam('syncToken', equalTo('unexpanded-cursor')).withQueryParam('pageToken', absent())
+            .willReturn(okJson(JsonOutput.toJson([items: [[id: 'cancelled', status: 'cancelled']], nextSyncToken: 'next']))))
+        def gateway = gateway(maxPagesPerCalendar: 2)
+        def start = Instant.parse('2026-08-01T00:00:00Z')
+        def end = Instant.parse('2026-09-01T00:00:00Z')
+
+        when:
+        Map initial = gateway.readChanges('Output', [cursor: 'old-expanded-cursor', resourceUids: [cancelled: uid]], null, start, end)
+        Map incremental = gateway.readChanges('Output', initial.state, null, start, end)
+
+        then:
+        initial.events*.id == ['owned']
+        initial.events*.start == [Instant.parse('2026-08-14T16:10:00Z')]
+        initial.events*.end == [Instant.parse('2026-08-14T16:55:00Z')]
+        initial.state.cursor == 'unexpanded-cursor'
+        incremental.deleted == [[id: 'cancelled', uid: uid]]
+        incremental.state.cursor == 'next'
+        server.verify(3, getRequestedFor(urlPathEqualTo(path)).withQueryParam('singleEvents', equalTo('false')))
+        noMutations()
+    }
+
     def "expired cursor on a later page throws without returning a partial change result"() {
         given:
         String candidate = 'candidate-uid'
