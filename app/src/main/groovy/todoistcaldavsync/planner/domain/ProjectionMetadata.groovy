@@ -15,13 +15,17 @@ final class ProjectionMetadata {
 
     ProjectionMetadata(Map source) {
         Map copy = new JsonSlurper().parseText(JsonOutput.toJson(source)) as Map
-        if (copy.schemaVersion != 1 || !ManagedEventIds.isPlannerUid(copy.uid?.toString()) ||
+        if (!(copy.schemaVersion in [1, 2]) || !ManagedEventIds.isPlannerUid(copy.uid?.toString()) ||
             !(copy.destination instanceof String) || !copy.destination ||
             !(copy.revision instanceof Number) || copy.revision < 1 || copy.revision != copy.revision.longValue() ||
             !(copy.routingFingerprint ==~ /[a-f0-9]{64}/) ||
             !(copy.members instanceof List) || !copy.members || copy.members.size() > 50 ||
             !(copy.historical instanceof Boolean) || !(copy.allDay instanceof Boolean)) {
             throw new IllegalArgumentException('projection metadata is unsupported or incomplete; repair required')
+        }
+        if (copy.schemaVersion == 2 && (!(copy.kind in ['date_preference', 'work']) ||
+            (copy.kind == 'date_preference') != copy.allDay)) {
+            throw new IllegalArgumentException('projection kind and date form disagree; repair required')
         }
         Set<String> keys = [] as Set
         Set<String> taskIds = [] as Set
@@ -52,6 +56,15 @@ final class ProjectionMetadata {
         if ((copy.allDay || copy.historical) && copy.members.size() != 1) {
             throw new IllegalArgumentException('all-day and historical projections must be individual occurrences')
         }
+        if (copy.schemaVersion == 2 && copy.kind == 'date_preference') {
+            def zone = java.time.ZoneId.of(copy.timezone?.toString())
+            Map member = copy.members[0]
+            def date = java.time.LocalDate.parse(member.due.date.toString())
+            if (Instant.parse(member.start.toString()) != date.atStartOfDay(zone).toInstant() ||
+                Instant.parse(member.end.toString()) != date.plusDays(1).atStartOfDay(zone).toInstant()) {
+                throw new IllegalArgumentException('date marker must display exactly one civil date')
+            }
+        }
         if (JsonOutput.toJson(copy).getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw new IllegalArgumentException('projection metadata exceeds portable membership limit')
         }
@@ -78,6 +91,8 @@ final class ProjectionMetadata {
         }
     }
 
+    boolean isDateMarker() { value.schemaVersion == 2 && value.kind == 'date_preference' }
+
     String description(String humanDescription, String blockId, String planId) {
         if ((humanDescription ?: '').readLines().any { it.startsWith(PREFIX) }) {
             throw new IllegalArgumentException('human description already contains portable membership')
@@ -96,6 +111,7 @@ final class ProjectionMetadata {
             expected.calendarName != live.calendarName || expected.id != live.id || expected.uid != live.uid ||
             expected.etag != live.etag || expected.description != live.description ||
             expected.start != live.start || expected.end != live.end || expected.allDay != live.allDay ||
+            expected.transparent != live.transparent ||
             expected.title != live.title) {
             throw new IllegalStateException('projection resource changed; reconciliation required')
         }
@@ -124,7 +140,7 @@ final class ProjectionMetadata {
     static Map eventMap(CalendarEvent event) {
         [id: event.id, uid: event.uid, title: event.title, description: event.description,
             calendarName: event.calendarName, start: event.start.toString(), end: event.end.toString(),
-            allDay: event.allDay, etag: event.etag, lastModified: event.lastModified?.toString()]
+            allDay: event.allDay, transparent: event.transparent, etag: event.etag, lastModified: event.lastModified?.toString()]
     }
 
     static String humanDescription(CalendarEvent event) {
@@ -140,6 +156,7 @@ final class ProjectionMetadata {
             .title(source.title?.toString()).description(source.description?.toString())
             .calendarName(source.calendarName?.toString()).start(Instant.parse(source.start.toString()))
             .end(Instant.parse(source.end.toString())).allDay(source.allDay == true)
+            .transparent(source.transparent == true)
             .etag(source.etag?.toString())
             .lastModified(source.lastModified ? Instant.parse(source.lastModified.toString()) : null).build()
     }

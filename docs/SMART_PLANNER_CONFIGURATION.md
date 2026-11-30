@@ -134,11 +134,14 @@ The full schedule-mirroring acceptance remains open in the change's task list.
 
 The new service boundary writes version-1 `projections.json` and `sync-operations.json` beneath
 `applications_dir`. This does not replace existing mappings/occurrence history or the separate
-single-output calendar-writeback state. Portable version-1 `todoist-projection:` description
+single-output calendar-writeback state. Portable version-2 `todoist-projection:` description
 metadata retains destination, ordered occurrence intervals, membership revision, routing
 fingerprint, Due tuple, native-duration presence, effective minutes and task timestamps. The
 local projection also retains exact resource ID, ETag and verified event schedule. Historical
 records contain only one completed occurrence; active records cannot overlap occurrence coverage.
+Version 2 additionally binds `kind` (`date_preference` or `work`) and the marker's civil timezone.
+Version-1 timed work remains readable; a current version-1 all-day task requires the reviewed
+representation upgrade below before planning. Unknown versions never grant free-capacity authority.
 Logical UIDs remain stable across regrouping, but Google provider IDs identify a single resource
 lifetime: a fresh UID-bound ID is allocated and journaled before creation, then reused on recovery.
 Cancelled Google IDs are never reinserted. CalDAV may reuse an absent resource URL conditionally.
@@ -166,6 +169,43 @@ human text and mapping history, and journals ambiguous outcomes for exact-resour
 Lost old local mappings, old groups, malformed portable metadata or schedule disagreement stop
 creation with an actionable repair report. Restore the complete evidence or review repair first;
 task links and event titles are not substitutes for missing membership evidence.
+
+#### Date-only Due, finite work and provenance
+
+A date-only Todoist Due is a weak civil-date preference, not an appointment, not-before boundary,
+or Deadline. A verified task marker is visible all-day but **free/nonbusy**. It consumes no planning
+capacity even on a busy task-output calendar. Genuine all-day meetings, holidays and uncertain
+lookalikes retain their configured roles and buffers. Civil dates use the planner timezone;
+spring-forward/fall-back display days may contain 23 or 25 hours, never 24 hours of claimed work.
+
+The planner prefers the original civil date among otherwise equivalent feasible choices, then
+the nearest day, with earlier placement winning ties. Independent hard/soft Deadline policy,
+urgency, protected placements and capacity win. Ordinary tasks may run before or after Due;
+off-date work is not automatically a missed Deadline. A manual date-only task may receive work
+only wholly within its date; no fit means unscheduled. Its manual label survives and the resulting
+timed placement stays protected. Other exclusion and routing rules still apply.
+
+Duration uses the shared native-first resolver, then recognized/configured legacy labels, then
+30 minutes. Preview explains preferred date, duration/source, proposed finite interval and effective
+Deadline. Scheduling does not materialize label/default duration into Todoist or create Deadline.
+Conversion uses normal planning authority: matching approval in approval-required mode, existing
+safety gates in automatic modes, no additional first-conversion confirmation. Preview cannot write;
+sync-only mirrors native state but never chooses work times. Calendar marker drags/resizes or
+date/timed-form conversions remain conflicts rather than authority to change Todoist.
+
+The owned `SmartPlanner date preference — do not edit` suffix stores task ID, completed count,
+original civil date/timezone and last planner Due, independently of lifecycle onboarding metadata.
+It survives state reconstruction and replanning, preserves human text and coexists with the lifecycle
+suffix. Do not edit either suffix. Conversion journals the preference write before Due and verifies
+both before replacing the marker with busy finite work. Unknown writes suspend overlapping work;
+restart rereads the exact intended suffix/task/resource before continuing, never rolls back Due or
+blindly retries. A successor uses fresh native Due, not the prior occurrence's preference.
+
+Provider payloads express the same semantics: Google markers use `start.date`, exclusive `end.date`
+and `transparency: transparent`; work uses `dateTime` and `opaque`. CalDAV markers use
+`DTSTART;VALUE=DATE`, exclusive `DTEND;VALUE=DATE` and `TRANSP:TRANSPARENT`; work uses finite datetimes
+and `TRANSP:OPAQUE`. Conditional replacement preserves unrelated provider properties. No 09:00
+appointment is invented from a date-only Due or a legacy default time.
 
 Group splits retain maximal consecutive unchanged runs and leave gaps untouched. Completed
 departures get individual historical intervals, not a historical copy of the former full group.
@@ -282,6 +322,27 @@ It defaults to read-only remote inventory; `--migration-step` selects an explici
 | `release-planning --approval <file>` | Separately releases first proposals after sync release and fresh parity. Normal exact plan application approval still applies. |
 | `review-rollback` | Reads live replacement versions and missing/surviving legacy resources; persists a new rollback review hash without remote writes. |
 | `rollback --approval <file>` | Removes only reviewed unchanged migration-created replacements, then restores reviewed missing legacy payloads. Preserves newer human edits and all current Todoist fields. |
+
+For existing portable version-1 owned date-only projections, use the same command with
+`--migration-kind date-markers`. Default `inventory` remains remote-read-only and exports full resource
+payloads plus private state backups under `applications_dir/date-marker-upgrade`; it does not delete
+legacy resources or overwrite the legacy migration record. Only unambiguous current date-only
+occurrences matching fresh Todoist, routing, exact provider versions and local baselines qualify.
+History, unrelated events, unknown metadata and disagreements are excluded, not guessed.
+
+Use `approve-upgrade --approval <file>` (approval action `upgrade`) then `upgrade`, **not** `delete` or
+`reconstruct`. The existing authorized-actor, expiring hash-bound approval, backup, account/scope and
+exclusive-writer checks apply. Hold old/legacy writers and all mutation loops. Each in-place update
+is journaled, version-conditioned and reread; restart `upgrade` reconciles a matching unknown outcome
+without replay, while drift stops it. `verify`, separately approved `release-sync` and
+`release-planning` retain their gates. Old routed-source approvals are invalid and must be regenerated.
+
+`review-rollback` and a separately approved `rollback` restore the prior busy interpretation only
+against unchanged reviewed versions, advance metadata revision, never restore Todoist schedules,
+and leave planning held. A binary downgrade is not a semantic rollback. Do not execute any of these
+external migration/release steps without separate operator authorization and sanitized runner-config
+verification. Isolated live Google/CalDAV free-busy and fixed/completion-relative Todoist recurrence
+acceptance is still required before production rollout; hermetic payload tests do not claim it ran.
 
 Stages persist as `INVENTORIED → DELETION_APPROVED → LEGACY_DELETED → RECONSTRUCTING → VERIFIED →
 PLANNING_RELEASED`, with separately persisted normal-sync release. Rollback uses `ROLLING_BACK →
@@ -588,8 +649,8 @@ The final description suffix beginning `**SmartPlanner metadata — do not edit*
 lifecycle authority. Human text before it remains owned by the user. A malformed, moved, duplicated,
 missing, or unsupported marker freezes writes. Rollback means disable recurrence apply and return to
 preview; it deliberately leaves marker, sentinel, mappings, and historical events intact for repair.
-Disabling recurrence also restores the legacy scheduler policy in which every Deadline is hard, so
-compare a fresh disabled preview before treating rollback output as equivalent.
+Deadline hard/soft classification remains independently configured; disabling lifecycle does not
+turn date preferences into Deadlines or authorize a semantic representation rollback.
 
 Recurring Due movement preserves Todoist's full opaque tuple. A floating tuple (`timezone` present
 but null) receives a planner-zone civil datetime; a fixed tuple with an IANA timezone receives a UTC
@@ -602,6 +663,22 @@ Mobile and voice capture use the same Todoist workflow: capture the task normall
 recurrence and Due. Post-cutoff tasks are classified automatically; pre-cutoff tasks stay in legacy-log
 mode until `smartplanner-onboard` is added. Do not dictate or paste the SmartPlanner metadata block.
 SmartPlanner owns that suffix and preserves the human description above it.
+
+Under enabled lifecycle mutation authority (not preview), unambiguous external Todoist UI/API
+recurrence, Due and current-Deadline edits are automatically adopted without another confirmation.
+Reconciliation first checks fresh native state, intact occurrence/sentinel authority, compatible
+projection baselines and durable planner operations. It updates only owned provenance and invalidates
+old plans, preserving native fields and human text. Deadline-only edits retain the original preferred
+date. Known planner echoes retain preference; unknown writes, damaged tuples and competing authority
+stop for review and saved-tuple recovery rather than becoming supposed external intent.
+
+To change monthly-on-the-5th to monthly-on-the-10th, edit the native recurrence in Todoist, not Deadline,
+metadata or labels. Adoption preserves the live current Deadline. On native completion, a managed
+successor's Deadline comes from fresh successor Due: January Deadline changed to January 10 with an
+unchanged monthly-on-the-5th rule yields February 5, not February 10. No offset is inferred. Clear
+external Due edits refresh an observed legacy candidate's pending source but do not onboard it or
+bypass cutoff/request gates. A simultaneous count/rule change whose order cannot be established
+requires review. Disabled lifecycle/preview does not acquire provenance-write authority from an edit.
 
 Managed Calendar events retain one identity per Todoist occurrence and include series/occurrence
 ownership metadata plus ID-only Todoist links. Historical occurrences are not cleanup candidates when
@@ -628,7 +705,8 @@ the complete applications directory with the other three state directories.
 
 | Observed state | Required operator action |
 | --- | --- |
-| Same count with a user Due or recurrence-rule edit | Leave provider state untouched; review the new intent and generate a fresh preview before reconciling. |
+| Same count with an unambiguous native Due, recurrence or current-Deadline edit | Enabled lifecycle automatically adopts owned provenance after reconciliation; regenerate stale plans, without extra confirmation or metadata editing. |
+| Unknown planner outcome, conflicting authority, or completion plus rule-edit race | Preserve live state and journals; reconcile the saved intent or obtain explicit repair review, never relabel the mismatch as user intent. |
 | User Deadline or `hard` edit | Treat the old plan/approval as stale and replan from the live value. |
 | Missing sentinel with valid marker | Repair or explicitly retire management; never repeat first-observation conversion. |
 | Missing, malformed, duplicate, moved, or unsupported marker | Preserve the raw description and stop writes until an explicit repair is reviewed. |

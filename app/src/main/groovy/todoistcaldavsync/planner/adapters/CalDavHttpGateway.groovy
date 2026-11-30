@@ -467,7 +467,7 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
         }
         ProjectionMetadata.requireUnchanged(expected, readResource(expected.calendarName, expected.id))
         GatewayResponse response = send(endpoint, 'PUT', URI.create(expected.id),
-            ['Content-Type': 'text/calendar; charset=utf-8', 'If-Match': expected.etag], renderCalendar(target))
+            ['Content-Type': 'text/calendar; charset=utf-8', 'If-Match': expected.etag], renderReplacement(endpoint, expected, target))
         requireStatus(response, [200, 204] as Set, 'replace projection', target.calendarName)
         verifyProjectionWrite(target)
     }
@@ -479,7 +479,7 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
         ProjectionMetadata.requireResourceUnchanged(expected, readResource(expected.calendarName, expected.id))
         ProjectionMetadata.requireResourceUnchanged(expected, findEventByUid(expected.uid))
         GatewayResponse response = send(endpoint, 'PUT', URI.create(expected.id),
-            ['Content-Type': 'text/calendar; charset=utf-8', 'If-Match': expected.etag], renderCalendar(target))
+            ['Content-Type': 'text/calendar; charset=utf-8', 'If-Match': expected.etag], renderReplacement(endpoint, expected, target))
         requireStatus(response, [200, 204] as Set, 'upgrade exact single projection', target.calendarName)
         verifyProjectionWrite(target)
     }
@@ -503,7 +503,7 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
         try {
             CalendarEvent live = readResource(target.calendarName, target.id)
             if (live == null || !live.etag || live.uid != target.uid || live.start != target.start || live.end != target.end ||
-                live.allDay != target.allDay || live.title != target.title || live.description != target.description) {
+                live.allDay != target.allDay || live.transparent != target.transparent || live.title != target.title || live.description != target.description) {
                 throw new IllegalStateException('projection postconditions differ')
             }
             ProjectionMetadata.read(live)
@@ -769,10 +769,14 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
         List<String> lines = unfold(ics)
         List<Map<String, Property>> components = []
         Map<String, Property> current = null
+        int nested = 0
         lines.each { String line ->
-            if (line.equalsIgnoreCase('BEGIN:VEVENT')) { current = [:]; return }
+            if (line.equalsIgnoreCase('BEGIN:VEVENT')) { current = [:]; nested = 0; return }
             if (line.equalsIgnoreCase('END:VEVENT')) { if (current != null) components << current; current = null; return }
             if (current == null) return
+            if (line.toUpperCase(Locale.ROOT).startsWith('BEGIN:')) { nested++; return }
+            if (line.toUpperCase(Locale.ROOT).startsWith('END:')) { nested--; return }
+            if (nested != 0) return
             int colon = line.indexOf(':')
             if (colon <= 0) return
             String left = line.substring(0, colon)
@@ -810,6 +814,7 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
                 .lastModified(componentLastModified ?: resourceLastModified)
                 .etag(etag)
                 .allDay(start.dateOnly)
+                .transparent(props.TRANSP?.value?.equalsIgnoreCase('TRANSPARENT') == true)
                 .build()
         }
         events
@@ -844,6 +849,38 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
         }
     }
 
+    /** Change only planner-owned VEVENT properties; preserve alarms, extensions and calendar components. */
+    private String renderReplacement(CalendarEndpoint endpoint, CalendarEvent expected, CalendarEvent target) {
+        GatewayResponse raw = send(endpoint, 'GET', URI.create(expected.id), ['Accept': 'text/calendar'], null)
+        requireStatus(raw, [200] as Set, 'read replacement payload', expected.calendarName)
+        if (!expected.etag || raw.etag != expected.etag) throw new IllegalStateException('replacement payload version changed')
+        Set<String> changed = ['DTSTART', 'DTEND', 'DURATION', 'TRANSP', 'SUMMARY', 'DESCRIPTION', 'DTSTAMP'] as Set
+        List<String> replacements = unfold(renderCalendar(target)).findAll { line ->
+            changed.contains(line.split('[:;]', 2)[0].toUpperCase(Locale.ROOT))
+        }
+        // Keep folded property groups verbatim, rather than parsing and reserializing unknown values.
+        List<String> groups = []
+        raw.body().replace('\r\n', '\n').replace('\r', '\n').split('\n', -1).each { String line ->
+            if ((line.startsWith(' ') || line.startsWith('\t')) && groups) groups[-1] += '\r\n' + line
+            else groups << line
+        }
+        int depth = 0
+        boolean inEvent = false
+        List<String> output = []
+        groups.each { String group ->
+            if (group.equalsIgnoreCase('END:VEVENT')) {
+                output.addAll(replacements)
+                inEvent = false
+            }
+            String name = group.split('[:;]', 2)[0].toUpperCase(Locale.ROOT)
+            if (!(inEvent && depth == 2 && changed.contains(name))) output << group
+            if (group.toUpperCase(Locale.ROOT).startsWith('BEGIN:')) depth++
+            if (group.toUpperCase(Locale.ROOT).startsWith('END:')) depth--
+            if (group.equalsIgnoreCase('BEGIN:VEVENT')) inEvent = true
+        }
+        output.join('\r\n')
+    }
+
     private String renderCalendar(CalendarEvent event) {
         [
             'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//todoist-caldav-sync//planner//EN',
@@ -853,6 +890,7 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
                 "DTSTART:${ICAL_UTC.format(event.start)}",
             event.allDay ? "DTEND;VALUE=DATE:${ICAL_DATE.format(event.end.atZone(defaultZone).toLocalDate())}" :
                 "DTEND:${ICAL_UTC.format(event.end)}",
+            "TRANSP:${event.transparent ? 'TRANSPARENT' : 'OPAQUE'}",
             "SUMMARY:${escape(event.title)}", "DESCRIPTION:${escape(event.description ?: '')}",
             'END:VEVENT', 'END:VCALENDAR', ''
         ].join('\r\n')

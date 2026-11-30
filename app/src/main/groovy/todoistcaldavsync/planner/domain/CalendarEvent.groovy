@@ -17,6 +17,7 @@ final class CalendarEvent {
     final Instant lastModified
     final String etag
     final boolean allDay
+    final boolean transparent
     final EventRole role
     final String matchedRuleName
     final String classificationReason
@@ -35,6 +36,7 @@ final class CalendarEvent {
         this.lastModified = b.lastModified
         this.etag = b.etag
         this.allDay = b.allDay
+        this.transparent = b.transparent
         this.role = b.role
         this.matchedRuleName = b.matchedRuleName
         this.classificationReason = b.classificationReason
@@ -61,6 +63,7 @@ final class CalendarEvent {
             .lastModified(lastModified)
             .etag(etag)
             .allDay(allDay)
+            .transparent(transparent)
             .role(role)
             .matchedRuleName(matchedRuleName)
             .classificationReason(reason)
@@ -93,6 +96,7 @@ final class CalendarEvent {
         private Instant lastModified
         private String etag
         private boolean allDay
+        private boolean transparent
         private EventRole role
         private String matchedRuleName
         private String classificationReason
@@ -110,6 +114,7 @@ final class CalendarEvent {
         Builder lastModified(Instant v) { this.lastModified = v; this }
         Builder etag(String v) { this.etag = v; this }
         Builder allDay(boolean v) { this.allDay = v; this }
+        Builder transparent(boolean v) { this.transparent = v; this }
         Builder role(EventRole v) { this.role = v; this }
         Builder matchedRuleName(String v) { this.matchedRuleName = v; this }
         Builder classificationReason(String v) { this.classificationReason = v; this }

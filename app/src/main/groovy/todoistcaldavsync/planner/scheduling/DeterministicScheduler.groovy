@@ -12,6 +12,7 @@ import todoistcaldavsync.planner.domain.UnscheduledTask
 import todoistcaldavsync.planner.domain.WeatherEvaluation
 import todoistcaldavsync.planner.domain.WeatherForecast
 import todoistcaldavsync.planner.scheduling.ProjectBatcher.SchedulingUnit
+import todoistcaldavsync.planner.recurrence.DuePreferenceCodec
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -111,7 +112,7 @@ class DeterministicScheduler {
             throw new IllegalArgumentException('rangeStart/rangeEnd must form a positive interval')
         }
         Instant clock = now ?: rangeStart
-        List<Task> candidates = (tasks ?: []).findAll { it != null && !it.manual }
+        List<Task> candidates = (tasks ?: []).findAll { it != null && (!it.manual || it.allDayDue) }
         candidates = candidates.toSorted { a, b -> PlanScorer.compareTaskOrder(a, b) }
         Map<String, Task> taskById = candidates.collectEntries { [(it.id): it] }
 
@@ -621,6 +622,12 @@ class DeterministicScheduler {
                     if (mEnd.isAfter(usableEnd)) {
                         membersOk = false
                     }
+                    if (t.manual && t.allDayDue) {
+                        def date = DuePreferenceCodec.preferredDate(t, config.timezone)
+                        Instant dateStart = date.atStartOfDay(config.timezone).toInstant()
+                        Instant dateEnd = date.plusDays(1).atStartOfDay(config.timezone).toInstant()
+                        if (cursor.isBefore(dateStart) || mEnd.isAfter(dateEnd)) membersOk = false
+                    }
                     memberStarts[t.id] = cursor
                     memberEnds[t.id] = mEnd
                     cursor = mEnd
@@ -704,6 +711,11 @@ class DeterministicScheduler {
                 } else {
                     reason = "Best feasible slot for '${primary.content}' (P${5 - primary.priority}); score=${score}"
                 }
+                orderedMembers.each { t ->
+                    def date = DuePreferenceCodec.preferredDate(t, config.timezone)
+                    if (date != null) reason += "; ${t.id}: preferred ${date}, ${t.effectiveDuration.toMinutes()}m (${t.durationSource})" +
+                        (memberStarts[t.id].atZone(config.timezone).toLocalDate() == date ? '' : '; work placed off preferred date; Deadline assessed independently')
+                }
 
                 // Persist member intervals in the same deterministic order as placement.
                 Map<String, Instant> orderedStarts = new LinkedHashMap<>()
@@ -724,9 +736,13 @@ class DeterministicScheduler {
                     bufferMinutes, rangeStart, rangeEnd, now)) {
                     continue
                 }
+                long displacement = orderedMembers.sum { scorer.dateDisplacement(it, candidate.memberStarts[it.id]) } as long
+                long bestDisplacement = best == null ? Long.MAX_VALUE :
+                    orderedMembers.sum { scorer.dateDisplacement(it, best.memberStarts[it.id]) } as long
                 if (best == null || candidate.score > best.score ||
-                    (candidate.score == best.score && candidate.start.isBefore(best.start)) ||
-                    (candidate.score == best.score && candidate.start == best.start && candidate.blockId < best.blockId)) {
+                    (candidate.score == best.score && displacement < bestDisplacement) ||
+                    (candidate.score == best.score && displacement == bestDisplacement && candidate.start.isBefore(best.start)) ||
+                    (candidate.score == best.score && displacement == bestDisplacement && candidate.start == best.start && candidate.blockId < best.blockId)) {
                     best = candidate
                 }
             }
@@ -1036,6 +1052,18 @@ class DeterministicScheduler {
 
         ZoneId zone = config.timezone
         List<Task> members = orderedMembers ?: unit.tasks
+        long prefixMinutesForDate = 0L
+        members.each { task ->
+            if (DuePreferenceCodec.preferredDate(task, zone) != null) {
+                def day = usableStart.atZone(zone).toLocalDate()
+                def lastDay = usableEnd.atZone(zone).toLocalDate()
+                while (!day.isAfter(lastDay)) {
+                    starts.add(day.atStartOfDay(zone).toInstant().minus(Duration.ofMinutes(prefixMinutesForDate)))
+                    day = day.plusDays(1)
+                }
+            }
+            prefixMinutesForDate += task.effectiveDuration.toMinutes()
+        }
         members.each { task ->
             config.contextsFor(task).each { ctx ->
                 ctx.preferredWindows.each { win ->

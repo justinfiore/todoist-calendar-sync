@@ -72,7 +72,8 @@ final class RoutedScheduleReconciler {
                 config.projectionDestination(task) != live.calendarName
         }
         boolean calendarChanged = live.start.toString() != metadata.value.members[0].start ||
-            live.end.toString() != metadata.value.members[-1].end || live.allDay != metadata.value.allDay
+            live.end.toString() != metadata.value.members[-1].end || live.allDay != metadata.value.allDay ||
+            (metadata.value.schemaVersion == 2 && live.transparent != metadata.isDateMarker())
         if (record == null) {
             if (taskChanged || calendarChanged) return conflict('lost local baseline with disagreement; review recovery')
             if (!preview) {
@@ -85,6 +86,9 @@ final class RoutedScheduleReconciler {
         }
         if (taskChanged && calendarChanged) return conflict('both schedules changed since verified baseline')
         if (!taskChanged && !calendarChanged) return [status: 'unchanged']
+        if (metadata.value.schemaVersion == 1 && metadata.value.allDay) {
+            return conflict('legacy date-only projection requires reviewed representation upgrade before reconciliation')
+        }
         if (calendarChanged) {
             if (!reverseEnabled) return [status: 'reverse_disabled']
             if (live.allDay != metadata.value.allDay || live.allDay) return conflict('date-only calendar conversion/edit requires explicit review')
@@ -102,11 +106,13 @@ final class RoutedScheduleReconciler {
             !task.updatedAt.isAfter(live.lastModified) || !task.updatedAt.isAfter(Instant.parse(member.taskUpdated.toString()))) {
             return conflict('task schedule edit requires strictly newer timestamps')
         }
-        Map updated = metadata.value + [revision: metadata.value.revision + 1,
-            members: [projections.member(task)], allDay: task.allDayDue]
+        Map updated = metadata.value + [schemaVersion: 2, revision: metadata.value.revision + 1,
+            members: [projections.member(task)], allDay: task.allDayDue,
+            kind: task.allDayDue ? 'date_preference' : 'work', timezone: config.timezone.id]
         def next = new ProjectionMetadata(updated)
         CalendarEvent target = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(live) + [etag: null,
             lastModified: null, start: updated.members[0].start, end: updated.members[0].end, allDay: task.allDayDue,
+            transparent: task.allDayDue,
             description: next.description(ProjectionMetadata.humanDescription(live), live.uid, 'sync')])
         if (preview) return [status: 'preview_forward', event: ProjectionMetadata.eventMap(target)]
         forward(live, target, [task])
@@ -138,7 +144,10 @@ final class RoutedScheduleReconciler {
                 ManagedEventIds.uidForOccurrences([mapping.occurrenceKey])])) {
             throw new IllegalStateException('old single-task mapping/schedule/route disagrees; review repair required')
         }
-        ProjectionMetadata metadata = new ProjectionMetadata(ProjectionMetadata.read(fresh).value + [uid: source.uid])
+        Map portable = ProjectionMetadata.read(fresh).value + [uid: source.uid]
+        // Metadata-only recovery must not silently grant new free/busy semantics to an old all-day resource.
+        if (source.allDay) portable = portable.findAll { key, value -> !(key in ['kind', 'timezone']) } + [schemaVersion: 1]
+        ProjectionMetadata metadata = new ProjectionMetadata(portable)
         CalendarEvent target = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(source) + [etag: null,
             lastModified: null, description: metadata.description(source.description, mapping.blockId, mapping.planId)])
         ProjectionMetadata.requireSingleUpgrade(source, target)

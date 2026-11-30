@@ -3,6 +3,7 @@ package todoistcaldavsync.planner.scheduling
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.Task
 import todoistcaldavsync.planner.domain.TimeSlot
+import todoistcaldavsync.planner.recurrence.DuePreferenceCodec
 
 import java.time.Duration
 import java.time.Instant
@@ -233,6 +234,13 @@ class PlanScorer {
 
     boolean isHard(Task task) {
         deadlinePolicy.isHard(task)
+    }
+
+    /** Lexicographic tie-break only: feasibility, urgency and other placement scores win. */
+    long dateDisplacement(Task task, Instant start) {
+        def preferred = DuePreferenceCodec.preferredDate(task, config.timezone)
+        preferred == null ? 0L : Math.abs(java.time.temporal.ChronoUnit.DAYS.between(
+            preferred, start.atZone(config.timezone).toLocalDate()))
     }
 
     /**

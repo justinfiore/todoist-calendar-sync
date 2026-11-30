@@ -47,12 +47,13 @@ final class RoutedProjections {
                               String planId = 'sync') {
         String uid = historical ? ManagedEventIds.uidForBlock('history:' + members[0].occurrenceKey) :
             ManagedEventIds.uidForOccurrences(members*.occurrenceKey)
-        def metadata = new ProjectionMetadata([schemaVersion: 1, uid: uid, destination: destination,
+        def metadata = new ProjectionMetadata([schemaVersion: 2, kind: allDay ? 'date_preference' : 'work', uid: uid, destination: destination,
             revision: revision, routingFingerprint: config.routing.fingerprint, historical: historical,
-            allDay: allDay, members: members])
+            allDay: allDay, timezone: config.timezone.id, members: members])
         CalendarEvent.builder().id(calendar.projectionResourceId(destination, uid)).uid(uid)
             .calendarName(destination).title(title).start(Instant.parse(members[0].start.toString()))
             .end(Instant.parse(members[-1].end.toString())).allDay(allDay)
+            .transparent(allDay)
             .description(metadata.description(humanDescription, uid, planId)).build()
     }
 }

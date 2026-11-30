@@ -9,7 +9,7 @@ import java.security.MessageDigest
 /** Private, atomic handoff evidence. Absence preserves installations not using migration. */
 final class MigrationState {
     final Path directory
-    MigrationState(Path applicationDirectory) { directory = applicationDirectory.resolve('migration') }
+    MigrationState(Path applicationDirectory, String name = 'migration') { directory = applicationDirectory.resolve(name) }
 
     Map read() {
         Path file = directory.resolve('state.json')
@@ -37,6 +37,9 @@ final class MigrationState {
     }
 
     void requireAuthority(String authority) {
+        if (directory.fileName.toString() == 'migration') {
+            new MigrationState(directory.parent, 'date-marker-upgrade').requireAuthority(authority)
+        }
         Map state = read()
         if (state == null) return
         if (state.stage == 'PLANNING_RELEASED' ||

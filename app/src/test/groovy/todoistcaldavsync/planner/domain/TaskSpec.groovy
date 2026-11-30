@@ -13,6 +13,52 @@ class TaskSpec extends Specification {
     Task.DurationResolver resolver = new Task.DurationResolver(30, [t15: 15, t30: 30, t60: 60, t90: 90])
     ZoneId ny = ZoneId.of('America/New_York')
 
+    def "civil preference survives portable task round trip but never leaks into a native successor"() {
+        given:
+        Map raw = [id: 'a', content: 'Human task', labels: [], completed_count: 3,
+            description: 'Human text ✓', due: [date: '2026-03-08']]
+        Task original = Task.fromTodoistMap(raw, resolver, 'manual', ny)
+        def codec = new todoistcaldavsync.planner.recurrence.DuePreferenceCodec()
+        Map preference = codec.conversion(original, ny, '2026-03-09T14:00:00Z')
+        raw.description = codec.merge(raw.description, preference)
+        raw.due = [date: '2026-03-09T14:00:00Z']
+
+        when:
+        Task converted = Task.fromTodoistMap(raw, resolver, 'manual', ny)
+        Task restored = todoistcaldavsync.planner.state.PlanStore.taskFromMap(
+            todoistcaldavsync.planner.state.PlanStore.taskToMap(converted))
+
+        then:
+        codec.preferredDate(restored, ny) == LocalDate.parse('2026-03-08')
+        codec.remove(restored.description) == 'Human text ✓'
+        codec.merge(restored.description, preference) == restored.description
+
+        when:
+        raw.completed_count = 4
+        raw.due = [date: '2026-03-10']
+
+        then:
+        codec.preferredDate(Task.fromTodoistMap(raw, resolver, 'manual', ny), ny) == LocalDate.parse('2026-03-10')
+
+        when:
+        raw.due = [date: '2026-03-10T14:00:00Z']
+
+        then:
+        codec.preferredDate(Task.fromTodoistMap(raw, resolver, 'manual', ny), ny) == null
+
+        when:
+        raw.completed_count = 3
+
+        then:
+        codec.preferredDate(Task.fromTodoistMap(raw, resolver, 'manual', ny), ny) == null
+
+        when:
+        codec.preferredDate(Task.fromTodoistMap(raw, resolver, 'manual', ny), ZoneId.of('UTC'))
+
+        then:
+        thrown(IllegalStateException)
+    }
+
     def "is immutable — labels list cannot be modified"() {
         given:
         def task = Task.builder()

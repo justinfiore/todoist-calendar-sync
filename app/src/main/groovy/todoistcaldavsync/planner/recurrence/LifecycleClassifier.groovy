@@ -32,15 +32,18 @@ final class LifecycleClassifier {
             return sentinel ? result(LifecycleState.MARKER_MISSING, 'sentinel_without_marker') :
                 new LifecycleClassification(LifecycleState.UNMARKED, true)
         }
-        if (!sentinel) return result(LifecycleState.SENTINEL_MISSING, 'marker_without_sentinel')
         LifecycleMarker marker = read.marker
         if (marker.taskId != live.id) return result(LifecycleState.UNSUPPORTED, 'series_identity_mismatch')
+        if (!sentinel) return result(LifecycleState.SENTINEL_MISSING, 'marker_without_sentinel')
         if (live.todoistDue == null || !live.todoistDue.recurring) {
             return result(LifecycleState.RECURRENCE_REMOVED, 'recurrence_removed')
         }
         if (!live.todoistDue.completeRecurrenceTuple()) return result(LifecycleState.UNSUPPORTED, 'incomplete_recurrence')
         if (live.completedCount < marker.completedCount) return result(LifecycleState.COUNT_REGRESSION, 'count_regression')
         if (live.completedCount > marker.completedCount) {
+            if (LifecycleSupport.fingerprint(live.todoistDue) != marker.recurrenceFingerprint) {
+                return result(LifecycleState.USER_EDITED, 'completion_and_rule_edit_require_review')
+            }
             return new LifecycleClassification(LifecycleState.ADVANCED, true, null,
                 live.completedCount - marker.completedCount - 1L)
         }

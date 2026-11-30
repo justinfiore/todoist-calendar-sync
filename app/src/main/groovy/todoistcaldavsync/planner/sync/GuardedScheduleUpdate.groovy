@@ -2,9 +2,12 @@ package todoistcaldavsync.planner.sync
 
 import todoistcaldavsync.planner.adapters.TodoistCommandState
 import todoistcaldavsync.planner.adapters.TodoistScheduleGateway
+import todoistcaldavsync.planner.adapters.LifecycleMutation
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.Task
 import todoistcaldavsync.planner.recurrence.GuardedRecurringDueUpdate
+import todoistcaldavsync.planner.recurrence.DuePreferenceCodec
+import todoistcaldavsync.planner.state.PlanStore
 
 import java.time.Duration
 import java.time.Instant
@@ -20,17 +23,18 @@ final class GuardedScheduleUpdate {
         this.config = config
     }
 
-    Task due(Task expected, Instant target, String commandId, boolean allowNewDue = false) {
+    Task due(Task expected, Instant target, String commandId, boolean allowNewDue = false, Map conversion = null) {
         Task live = preflight(expected)
-        if (target == null || live.allDayDue || (live.todoistDue == null && !allowNewDue)) {
+        if (target == null || (live.allDayDue && (conversion == null ||
+            conversion != DuePreferenceCodec.conversion(live, config.timezone, dueValue(live, target)) ||
+            DuePreferenceCodec.read(live.description) != conversion)) || (live.todoistDue == null && !allowNewDue)) {
             throw new IllegalStateException('Timed schedule required; date-only conversion is not authorized')
         }
-        if (live.dueTime == target) return live
+        if (!live.allDayDue && live.dueTime == target) return live
         Task verified
         if (live.todoistDue?.recurring) {
             // A floating recurrence stays floating in the configured account timezone, including DST.
-            String replacement = live.todoistDue.timezone == null ?
-                DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(target.atZone(config.timezone).toLocalDateTime()) : target.toString()
+            String replacement = dueValue(live, target)
             verified = GuardedRecurringDueUpdate.update(gateway, config, live.id, replacement, commandId, live)
         } else {
             gateway.updateTaskDue(live.id, target.toString())
@@ -41,6 +45,33 @@ final class GuardedScheduleUpdate {
             throw new IllegalStateException('Due write postconditions failed; reconciliation required')
         }
         verified
+    }
+
+    String dueValue(Task task, Instant target) {
+        task.todoistDue?.recurring && task.todoistDue.timezone == null ?
+            DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(target.atZone(config.timezone).toLocalDateTime()) : target.toString()
+    }
+
+    Task preference(Task expected, Map intended, String commandId) {
+        Task live = preflight(expected)
+        String description = intended == null ? DuePreferenceCodec.remove(live.description) : DuePreferenceCodec.merge(live.description, intended)
+        def outcome = gateway.updateLifecycleFields(LifecycleMutation.validated(live.id, commandId, null, null, description))
+        if (outcome == null || outcome.state == TodoistCommandState.REJECTED) {
+            throw new IllegalStateException('preference provenance write rejected')
+        }
+        Task verified = readActive(live.id)
+        if (!intendedPreference(live, verified, intended)) {
+            throw new IllegalStateException('preference provenance write requires reconciliation')
+        }
+        verified
+    }
+
+    static boolean intendedPreference(Task before, Task live, Map intended) {
+        String description = intended == null ? DuePreferenceCodec.remove(before.description) : DuePreferenceCodec.merge(before.description, intended)
+        if (live.description != description) return false
+        Map a = PlanStore.taskToMap(before), b = PlanStore.taskToMap(live)
+        ['description', 'updatedAt', 'projectName'].each { a.remove(it); b.remove(it) }
+        a == b
     }
 
     Task duration(Task expected, long minutes, String commandId) {

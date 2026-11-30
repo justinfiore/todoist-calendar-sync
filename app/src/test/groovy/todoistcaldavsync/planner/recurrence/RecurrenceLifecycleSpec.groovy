@@ -18,6 +18,196 @@ import java.time.ZoneId
 class RecurrenceLifecycleSpec extends Specification {
     def resolver = new Task.DurationResolver(30, [:])
 
+    @spock.lang.TempDir java.nio.file.Path adoptionDirectory
+
+    @Unroll
+    def "enabled reconciliation adopts external #edit without changing native fields"() {
+        given:
+        def config = PlannerConfig.fromMap(planner: [mode: 'approval_required', timezone: 'America/New_York',
+            availability: [working_windows: [weekday: ['09:00-12:00']]],
+            tasks: [recurrence: [enabled: true, rollout_cutoff: '2026-10-03T00:00:00Z']]])
+        Map originalDue = [date: '2026-10-05T14:00:00Z', string: 'every month on the 5th', is_recurring: true,
+            lang: 'en', timezone: null]
+        def previous = marker(0, 1, LifecycleSupport.fingerprint(task(originalDue, 0).todoistDue), originalDue.date)
+        String description = new LifecycleMarkerCodec().merge('Keep my note ✓', previous)
+        Map preference = [schemaVersion: 1, taskId: 't1', completedCount: 0,
+            preferredDate: '2026-10-04', timezone: config.timezone.id, plannerDue: originalDue.date]
+        description = DuePreferenceCodec.merge(description, preference)
+        Map raw = rawTask(new LinkedHashMap(originalDue), 0, ['smartplanner-seen', 't1'], description)
+        raw.duration = [amount: 45, unit: 'minute']
+        if (edit in ['rule', 'both']) raw.due = originalDue + [date: '2026-10-10', string: 'every month on the 10th']
+        if (edit in ['deadline', 'both']) raw.deadline = [date: '2026-10-12']
+        Map nativeBefore = raw.findAll { key, value -> key != 'description' }
+        int writes = 0
+        TodoistLifecycleGateway gateway = [fetchTask: { String ignored -> new LinkedHashMap(raw) },
+            updateLifecycleFields: { mutation ->
+                assert mutation.deadlineDate == null && mutation.labels == null
+                writes++
+                raw.description = mutation.description
+                new TodoistCommandResult(TodoistCommandState.COMMITTED, mutation.commandId)
+            }] as TodoistLifecycleGateway
+        def store = new todoistcaldavsync.planner.state.ApplicationStateStore(adoptionDirectory)
+        def manager = new RecurrenceLifecycleManager(config, new LifecycleMarkerWriter(gateway, config),
+            { ignored -> }, new NativeEditAdoption(config, store, gateway))
+
+        when:
+        def result = manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+        def again = manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+
+        then:
+        result.action == 'native_edit_adopted'
+        again.action == 'current'
+        writes == 1
+        raw.findAll { key, value -> key != 'description' } == nativeBefore
+        DuePreferenceCodec.read(raw.description) == (edit == 'deadline' ? preference : null)
+        new LifecycleMarkerCodec().read(DuePreferenceCodec.remove(raw.description)).humanPrefix == 'Keep my note ✓'
+        new LifecycleMarkerCodec().read(raw.description).marker.recurrenceFingerprint ==
+            LifecycleSupport.fingerprint(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone).todoistDue)
+        new LifecycleMarkerCodec().read(raw.description).marker.deadlineDate.toString() == raw.deadline.date
+        store.loadSyncOperations().values().every { it.status == 'verified' }
+
+        where:
+        edit << ['rule', 'deadline', 'both']
+    }
+
+    def "native edit adoption and recovery cannot acquire authority from preview or disabled lifecycle"() {
+        given:
+        def config = PlannerConfig.fromMap(planner: [mode: mode, timezone: 'America/New_York',
+            availability: [working_windows: [weekday: ['09:00-12:00']]],
+            tasks: [recurrence: [enabled: enabled, rollout_cutoff: '2026-10-03T00:00:00Z']]])
+        TodoistLifecycleGateway gateway = [fetchTask: { ignored -> throw new AssertionError('no provider access authorized') },
+            updateLifecycleFields: { ignored -> throw new AssertionError('no provider write authorized') }] as TodoistLifecycleGateway
+        def store = new todoistcaldavsync.planner.state.ApplicationStateStore(adoptionDirectory)
+        def adoption = new NativeEditAdoption(config, store, gateway)
+
+        expect:
+        adoption.adopt(task([date: '2026-10-10', string: 'every month on the 10th', is_recurring: true,
+            lang: 'en', timezone: null], 0)) == null
+        store.loadSyncOperations().isEmpty()
+
+        when:
+        adoption.resume('pending-operation')
+
+        then:
+        thrown(IllegalStateException)
+
+        where:
+        mode                | enabled
+        'preview'           | true
+        'approval_required' | false
+    }
+
+    def "interrupted adoption reads its exact suffix outcome without replaying or accepting a successor"() {
+        given:
+        def config = PlannerConfig.fromMap(planner: [mode: 'approval_required', timezone: 'America/New_York',
+            availability: [working_windows: [weekday: ['09:00-12:00']]],
+            tasks: [recurrence: [enabled: true, rollout_cutoff: '2026-10-03T00:00:00Z']]])
+        Map due = [date: '2026-10-05', string: 'every month on the 5th', is_recurring: true, lang: 'en', timezone: null]
+        String description = new LifecycleMarkerCodec().merge('Human text',
+            marker(0, 1, LifecycleSupport.fingerprint(task(due, 0).todoistDue), due.date))
+        Map raw = rawTask(due, 0, ['smartplanner-seen'], description, '2026-10-10')
+        int writes = 0
+        TodoistLifecycleGateway gateway = [fetchTask: { String ignored -> new LinkedHashMap(raw) },
+            updateLifecycleFields: { mutation ->
+                writes++
+                raw.description = mutation.description
+                throw new IllegalStateException('lost response after commit')
+            }] as TodoistLifecycleGateway
+        def store = new todoistcaldavsync.planner.state.ApplicationStateStore(adoptionDirectory)
+        def adoption = new NativeEditAdoption(config, store, gateway)
+
+        when:
+        adoption.adopt(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+
+        then:
+        thrown(IllegalStateException)
+        store.loadSyncOperations().values().first().status != 'verified'
+
+        when:
+        String id = store.loadSyncOperations().keySet().first()
+        def recovered = new NativeEditAdoption(config,
+            new todoistcaldavsync.planner.state.ApplicationStateStore(adoptionDirectory), gateway).resume(id)
+
+        then:
+        writes == 1
+        recovered.deadlineDate.toString() == '2026-10-10'
+        store.loadSyncOperations()[id].status == 'verified'
+
+        when:
+        raw.completed_count = 1
+        raw.due = due + [date: '2026-11-05']
+        adoption.resume(id)
+
+        then:
+        thrown(IllegalStateException)
+        writes == 1
+        raw.due.date == '2026-11-05'
+    }
+
+    def "external legacy Due refresh retains onboarding gate and does not create a Deadline"() {
+        given:
+        def config = PlannerConfig.fromMap(planner: [mode: 'approval_required', timezone: 'America/New_York',
+            availability: [working_windows: [weekday: ['09:00-12:00']]],
+            tasks: [recurrence: [enabled: true, rollout_cutoff: '2026-10-03T00:00:00Z']]])
+        Map due = [date: '2026-10-05', string: 'every month on the 5th', is_recurring: true, lang: 'en', timezone: null]
+        def previous = new LifecycleMarker(taskId: 't1', completedCount: 0, deadlineMode: 'legacy',
+            deadlineSource: 'legacy_pending', deadlineDate: null, pendingLegacySourceDate: '2026-10-05',
+            lastVerifiedDue: due.date, recurrenceFingerprint: LifecycleSupport.fingerprint(task(due, 0).todoistDue),
+            lastPlannerDue: null, markerGeneration: 1, lastCommandId: UUID.randomUUID().toString())
+        Map raw = rawTask(due + [date: '2026-10-10', string: 'every month on the 10th'], 0, [],
+            new LifecycleMarkerCodec().merge('Keep human text', previous), null)
+        int writes = 0
+        TodoistLifecycleGateway gateway = [fetchTask: { String ignored -> new LinkedHashMap(raw) },
+            updateLifecycleFields: { mutation ->
+                assert mutation.deadlineDate == null && mutation.labels == null
+                writes++
+                raw.description = mutation.description
+                new TodoistCommandResult(TodoistCommandState.COMMITTED, mutation.commandId)
+            }] as TodoistLifecycleGateway
+        def store = new todoistcaldavsync.planner.state.ApplicationStateStore(adoptionDirectory)
+        def manager = new RecurrenceLifecycleManager(config, new LifecycleMarkerWriter(gateway, config),
+            { ignored -> }, new NativeEditAdoption(config, store, gateway))
+
+        when:
+        def result = manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+
+        then:
+        result.action == 'legacy_native_edit_adopted'
+        !result.frozen
+        writes == 1
+        raw.deadline == null
+        raw.labels.empty
+        new LifecycleMarkerCodec().read(raw.description).marker.deadlineMode == 'legacy'
+        new LifecycleMarkerCodec().read(raw.description).marker.pendingLegacySourceDate.toString() == '2026-10-10'
+
+        when:
+        Map unsupported = raw + [completed_count: 1, due: raw.due + [string: 'every other month on the 10th']]
+        def classification = new LifecycleClassifier().classify(
+            Task.fromTodoistMap(unsupported + [labels: ['smartplanner-seen']], resolver, 'manual', config.timezone), 'smartplanner-seen')
+
+        then:
+        classification.reason == 'completion_and_rule_edit_require_review'
+        !classification.writable
+        writes == 1
+
+        when: 'a duplicated task contains the original legacy marker'
+        raw.id = 'copied-task'
+        def copied = Task.fromTodoistMap(raw, resolver, 'manual', config.timezone)
+        def refused = manager.process(copied)
+
+        then:
+        refused.frozen
+        refused.action == 'series_identity_mismatch'
+        writes == 1
+
+        when: 'the adoption boundary independently checks task identity'
+        new NativeEditAdoption(config, store, gateway).adopt(copied)
+
+        then:
+        thrown(IllegalStateException)
+        writes == 1
+    }
+
     def "rich Due projection is verbatim and occurrence identity is monotonic"() {
         when:
         Task task = task([date: '2026-10-03T09:00:00', string: 'every! 2 weekdays at 9am',
@@ -294,27 +484,51 @@ class RecurrenceLifecycleSpec extends Specification {
             },
             fetchTask: { String ignored -> new LinkedHashMap(raw) }
         ] as TodoistLifecycleGateway
-        def config = PlannerConfig.fromMap(planner: [mode: 'preview', timezone: 'America/New_York',
+        def config = PlannerConfig.fromMap(planner: [mode: 'approval_required', timezone: 'America/New_York',
             availability: [working_windows: [weekday: ['09:00-12:00']]],
             tasks: [recurrence: [enabled: true, rollout_cutoff: '2026-10-03T00:00:00Z']]])
+        def store = new todoistcaldavsync.planner.state.ApplicationStateStore(adoptionDirectory)
         def manager = new RecurrenceLifecycleManager(config,
-            new LifecycleMarkerWriter(gateway, config), { String message -> logs << message })
+            new LifecycleMarkerWriter(gateway, config), { String message -> logs << message },
+            new NativeEditAdoption(config, store, gateway))
 
         when: 'the legacy task is discovered and later moved by SmartPlanner'
         manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+        Map baseline = todoistcaldavsync.planner.state.PlanStore.taskToMap(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
         raw.due = new LinkedHashMap(raw.due as Map)
         raw.due.date = '2026-10-08T14:00:00Z'
+        store.beginSyncOperation('planner-move', [type: 'routed-plan', taskIds: ['t1'],
+            tasks: [t1: baseline],
+            resources: ['task:t1:due': [action: 'due']]])
+        store.checkpointSyncResource('planner-move', 'task:t1:due', 'verified',
+            [task: todoistcaldavsync.planner.state.PlanStore.taskToMap(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))])
+        store.commitSyncProjections('planner-move')
+        manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+        assert new LifecycleMarkerCodec().read(raw.description).marker.pendingLegacySourceDate.toString() == '2026-10-03'
+        if (returnToPlannerValue) {
+            raw.due.date = '2026-10-09T14:00:00Z'
+            manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+            raw.due.date = '2026-10-08T14:00:00Z'
+            manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
+        }
+        if (existingDeadline != null) raw.deadline = [date: existingDeadline]
         raw.labels = ['smartplanner-onboard']
         def result = manager.process(Task.fromTodoistMap(raw, resolver, 'manual', config.timezone))
 
         then:
         result.action == 'onboarded'
-        raw.deadline.date == '2026-10-03'
+        raw.deadline.date == (existingDeadline ?: (returnToPlannerValue ? '2026-10-08' : '2026-10-03'))
         raw.labels == ['smartplanner-seen']
         new LifecycleMarkerCodec().read(raw.description).marker.pendingLegacySourceDate == null
         logs.size() == 1
         logs[0].contains('name=Recurring task id=t1 url=https://app.todoist.com/app/task/t1')
         !logs[0].contains(raw.description)
+
+        where:
+        returnToPlannerValue | existingDeadline
+        false                | null
+        true                 | null
+        false                | '2026-10-15'
     }
 
     def "first observation with onboarding request commits marker then removes request label"() {
@@ -541,6 +755,8 @@ class RecurrenceLifecycleSpec extends Specification {
         'daily'           | 'every day'                   | '2026-10-03'                | '2026-10-03'  | '2026-10-04'                | '2026-10-05'                | '2026-10-05'
         'weekly'          | 'every monday'                | '2026-10-05'                | '2026-10-05'  | '2026-10-12'                | '2026-10-19'                | '2026-10-19'
         'monthly'         | 'every 1st'                   | '2026-10-01'                | '2026-10-01'  | '2026-11-01'                | '2026-12-01'                | '2026-12-01'
+        'monthly-edited-deadline' | 'every 5th'             | '2027-01-05'                | '2027-01-10'  | '2027-02-05'                | '2027-03-05'                | '2027-03-05'
+        'monthly-native-rule-on-10th' | 'every 10th'         | '2027-01-10'                | '2027-01-12'  | '2027-02-10'                | '2027-03-10'                | '2027-03-10'
         'yearly'          | 'every Oct 3'                 | '2026-10-03'                | '2026-10-03'  | '2027-10-03'                | '2028-10-03'                | '2028-10-03'
         'strict-relative' | 'every! 2 weekdays'           | '2026-10-05'                | '2026-10-05'  | '2026-10-07'                | '2026-10-09'                | '2026-10-09'
         'explicit-time'   | 'every day at 9am'            | '2026-10-03T09:00:00-04:00' | '2026-10-03'  | '2026-10-04T09:00:00-04:00' | '2026-10-05T09:00:00-04:00' | '2026-10-05'

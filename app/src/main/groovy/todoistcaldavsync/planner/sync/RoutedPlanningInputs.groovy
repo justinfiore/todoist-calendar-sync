@@ -24,7 +24,7 @@ final class RoutedPlanningInputs {
     /** Re-read the approved source, not its proposed placements, before the first dependent write. */
     void requireSource(Plan plan, List<Task> inventory) {
         Map source = plan.metrics.routedSource as Map
-        if (source?.schemaVersion != 1 || source.routingFingerprint != config.routing.fingerprint ||
+        if (source?.schemaVersion != 2 || source.routingFingerprint != config.routing.fingerprint ||
             !(source.tasks instanceof List) || !(source.projections instanceof List) ||
             !(source.projectionState instanceof Map)) {
             throw new IllegalStateException('missing or changed routed source; request a fresh proposal')
@@ -72,7 +72,11 @@ final class RoutedPlanningInputs {
             String key = ApplicationStateStore.projectionKey(event)
             if (owned.containsKey(key)) throw new IllegalStateException('duplicate routed resource in planning inputs')
             ProjectionMetadata.requireUnchanged(event, calendar.findEventByUid(event.uid))
-            if (metadata.value.historical) { blockers << event; return }
+            if (metadata.value.historical) {
+                if (metadata.isDateMarker() && event.transparent) return
+                blockers << event
+                return
+            }
             if (metadata.value.routingFingerprint != config.routing.fingerprint ||
                 (records[key] != null && (records[key].status != 'current' ||
                     ProjectionMetadata.read(ProjectionMetadata.eventFromMap(records[key].event as Map)).value != metadata.value))) {
@@ -94,6 +98,11 @@ final class RoutedPlanningInputs {
                 throw new IllegalStateException('calendar schedule drift; reconcile before planning')
             }
             owned[key] = event
+            if (metadata.isDateMarker()) {
+                if (!event.transparent) throw new IllegalStateException('date marker became busy; reconcile before planning')
+                return
+            }
+            if (event.allDay) throw new IllegalStateException('legacy date-only projection requires reviewed representation upgrade')
             boolean replaceable = !event.allDay && metadata.value.members.every {
                 config.planningEligible(tasks[it.taskId]) && (planningIds == null || planningIds.contains(it.taskId))
             }
@@ -107,7 +116,7 @@ final class RoutedPlanningInputs {
                 // Do not partially reschedule a projection that still contains a protected/excluded member.
                 current << block(event.uid, metadata.value.members as List, tasks, event.title, true)
             } else {
-                // An included manual/date-only task still occupies time even on an informational destination.
+                // Retained timed work still occupies time even on an informational destination.
                 blockers << event.withClassification(EventRole.HARD_BLOCKER, 'retained_projection', 'Retained current task placement')
             }
         }
@@ -115,14 +124,13 @@ final class RoutedPlanningInputs {
             config.planningEligible(it) && (planningIds == null || planningIds.contains(it.id))
         }
         inventory.findAll { Task task ->
-            task.todoistDue != null && config.projectionDestination(task) != null &&
+            task.todoistDue != null && !task.allDayDue && config.projectionDestination(task) != null &&
                 !coverage.contains(task.occurrenceIdentity().occurrenceKey()) && !candidates.contains(task)
         }.each { Task task ->
-            Instant until = task.allDayDue ? task.todoistDue.localDate(config.timezone).plusDays(1)
-                .atStartOfDay(config.timezone).toInstant() : task.dueTime.plus(task.effectiveDuration)
+            Instant until = task.dueTime.plus(task.effectiveDuration)
             blockers << CalendarEvent.builder().id('retained-' + task.id).title(task.content)
                 .calendarName(config.projectionDestination(task)).start(task.dueTime).end(until)
-                .allDay(task.allDayDue).role(EventRole.HARD_BLOCKER).build()
+                .role(EventRole.HARD_BLOCKER).build()
         }
         candidates.findAll { it.todoistDue != null && !coverage.contains(it.occurrenceIdentity().occurrenceKey()) }.each { Task task ->
             if (records.values().any { Map record -> record.status == 'cancelled' &&
@@ -149,7 +157,10 @@ final class RoutedPlanningInputs {
         List<Task> bound = inventory.findAll { candidates.contains(it) || retainedIds.contains(it.id) }
         [tasks: candidates.findAll { !retainedIds.contains(it.id) }, allTasks: bound,
             events: blockers, retained: retained, previous: previous,
-            source: [schemaVersion: 1, routingFingerprint: config.routing.fingerprint,
+            source: [schemaVersion: 2, routingFingerprint: config.routing.fingerprint,
+                deadlinePolicy: todoistcaldavsync.planner.scheduling.DeadlinePolicy.from(config).identity(),
+                durationPolicy: [defaultMinutes: config.durationResolver.defaultDurationMinutes,
+                    labels: config.durationResolver.durationLabels, resolution: 'native-configured-legacy-v1'],
                 rangeStart: start.toString(), rangeEnd: end.toString(),
                 tasks: bound.toSorted { it.id }.collect { PlanStore.taskToMap(it) },
                 calendarInputs: reads.collect { ProjectionMetadata.eventMap(it) }.toSorted {

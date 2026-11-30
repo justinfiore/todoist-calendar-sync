@@ -80,8 +80,9 @@ final class PlannerConfig {
         routing != null ? routing.destination(task) : outputCalendar
     }
 
-    boolean planningEligible(Task task) {
-        !task.manual && (routing == null || projectionDestination(task) != null) &&
+    boolean planningEligible(Task task, boolean retainManagedManualLifecycle = false) {
+        (!task.manual || task.allDayDue || retainManagedManualLifecycle && task.lifecycleMarker != null) &&
+            (routing == null || projectionDestination(task) != null) &&
             (!schedulingEligibleLabels || task.labels.any { String label ->
                 schedulingEligibleLabels.any { it.equalsIgnoreCase(label) }
             })

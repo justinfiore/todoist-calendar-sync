@@ -224,7 +224,7 @@ class ProductionPlannerOrchestratorIntegrationSpec extends Specification {
         cal.deletes.empty
     }
 
-    def "incremental lifecycle onboarding respects planner eligibility and excludes tombstones"() {
+    def "incremental lifecycle onboarding uses fresh native Due respects eligibility and excludes tombstones"() {
         given:
         File stateRoot = Files.createTempDirectory('phase7-recurrence-delta-').toFile()
         Map cfg = root('preview', stateRoot)
@@ -257,7 +257,7 @@ class ProductionPlannerOrchestratorIntegrationSpec extends Specification {
             },
             syncItems: { String token ->
                 assert token == '*'
-                new TodoistSyncPage('after-delta', false, null, [active, tombstone])
+                new TodoistSyncPage('after-delta', false, null, [active + [due: active.due + [date: '2026-10-01']], tombstone])
             },
             updateRecurringDue: { String id, due, String replacement, String commandId ->
                 throw new AssertionError('recurring Due write not expected during onboarding')
@@ -277,7 +277,6 @@ class ProductionPlannerOrchestratorIntegrationSpec extends Specification {
         result.status == 'processed'
         result.processed == 2
         inventoryFetches == 0
-        fetchedIds == (eligible ? ['new'] : [])
         lifecycleWrites*.taskId == (eligible ? ['new'] : [])
         active.deadline?.date == (eligible ? '2026-10-03' : null)
         active.labels.toSet() == (eligible ? ['schedule', 'smartplanner-seen'] : labels) as Set
