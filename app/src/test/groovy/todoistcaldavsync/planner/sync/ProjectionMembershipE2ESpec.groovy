@@ -1911,6 +1911,10 @@ class ProjectionMembershipE2ESpec extends Specification {
         given:
         Map root = migrationRoot()
         CalendarEvent old = legacyDateProjection(root)
+        File projectionsFile = application(root).applicationState.directory.resolve('projections.json').toFile()
+        Map saved = new JsonSlurper().parse(projectionsFile) as Map
+        saved.records.values()[0].event.remove('transparent')
+        projectionsFile.text = JsonOutput.toJson(saved)
         String nativeBefore = JsonOutput.toJson(tasks)
         File input = directory.resolve('marker-input.json').toFile()
         input.text = '{}'
@@ -1933,6 +1937,9 @@ class ProjectionMembershipE2ESpec extends Specification {
 
         then:
         inventory.stage == 'INVENTORIED'
+        inventory.candidates == 1
+        server.verify(0, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.+/events'))
+            .withQueryParam('iCalUID', absent()).withQueryParam('privateExtendedProperty', absent()))
         mutations.empty
         !liveEvents()[0].transparent
 
@@ -1940,6 +1947,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         File permission = directory.resolve('marker-approval.json').toFile()
         permission.text = JsonOutput.toJson(migrationApproval(application(root).migration(true), 'upgrade'))
         run('approve-upgrade', permission)
+        tasks['unrelated'] = [id: 'unrelated', content: 'Unrelated new task', project_id: 'p', labels: []]
         run('upgrade')
         Map verified = run('verify')
 
@@ -1948,7 +1956,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         mutations == ['update:work:' + old.id]
         liveEvents()[0].transparent
         ProjectionMetadata.read(liveEvents()[0]).isDateMarker()
-        JsonOutput.toJson(tasks) == nativeBefore
+        JsonOutput.toJson(tasks.findAll { it.key != 'unrelated' }) == nativeBefore
+        tasks.unrelated.content == 'Unrelated new task'
         taskWrites.empty
     }
 
@@ -1976,23 +1985,27 @@ class ProjectionMembershipE2ESpec extends Specification {
         edit << ['date', 'duration']
     }
 
-    def 'marker upgrade refuses a resource edited after review without overwriting it'() {
+    def 'marker upgrade refuses #edit after review without overwriting it'() {
         given:
         Map root = migrationRoot()
         CalendarEvent old = legacyDateProjection(root)
         def migration = application(root).migration(true)
         migration.inventory()
         migration.approveDeletion(migrationApproval(migration, 'upgrade'))
-        events['work:' + old.id] += [etag: '"human-change"', summary: 'Human edited title']
+        if (edit == 'calendar edit') events['work:' + old.id] += [etag: '"human-change"', summary: 'Human edited title']
+        else tasks.a.due.date = '2026-11-26'
 
         when:
         migration.upgradeApproved()
 
         then:
         thrown(IllegalStateException)
-        events['work:' + old.id].summary == 'Human edited title'
+        events['work:' + old.id].summary == (edit == 'calendar edit' ? 'Human edited title' : old.title)
         mutations.empty
         taskWrites.empty
+
+        where:
+        edit << ['calendar edit', 'reviewed Todoist edit']
     }
 
     def 'migration refuses an inventory from before legacy duration resolution without writes'() {
@@ -2102,11 +2115,24 @@ class ProjectionMembershipE2ESpec extends Specification {
         Map synced = app.syncSchedules(Instant.parse('2026-11-24T00:00:00Z'), Instant.parse('2026-11-26T00:00:00Z'))
         migration = app.migration()
         migration.verify()
+        CalendarEvent timed = liveEvents().find { !it.allDay && it.id != 'appointment' }
+        Map legacyMetadata = new LinkedHashMap(ProjectionMetadata.read(timed).value)
+        legacyMetadata.schemaVersion = 1
+        legacyMetadata.remove('kind')
+        legacyMetadata.remove('timezone')
+        String legacyDescription = new ProjectionMetadata(legacyMetadata).description('', timed.uid, null)
+        events.values().find { it.id == timed.id }.description = legacyDescription
+        File projectionsFile = app.applicationState.directory.resolve('projections.json').toFile()
+        Map saved = new JsonSlurper().parse(projectionsFile) as Map
+        saved.records.values().find { it.event.id == timed.id }.event.description = legacyDescription
+        projectionsFile.text = JsonOutput.toJson(saved)
+        List beforeRelease = mutations.toList()
         migration.release('planning', migrationApproval(migration, 'release-planning'))
 
         then:
         synced.status == 'synchronized'
         migration.status().stage == 'PLANNING_RELEASED'
+        mutations == beforeRelease
         new ApplicationStateStore(directory.resolve('applications')).loadProjections().size() == 2
         liveEvents().find { !it.allDay && it.id != 'appointment' }.start == Instant.parse('2026-11-25T22:07:00Z')
         events.containsKey('work:appointment')

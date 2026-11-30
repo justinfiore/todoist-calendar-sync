@@ -362,8 +362,10 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         LOG.info("Calendar parity: scanning ${mappings.size()} calendars for ${expected.size()} projections".toString())
         mappings.each { CalendarMapping mapping ->
             def byId = (byCalendar[mapping.id] ?: []).collectEntries { [(it.id): it] }
+            // A release audit must cover old events too: duplicates can be outside any planning window.
             readAllPages(mapping, [showDeleted: 'false', fields:
-                'nextPageToken,items(id,iCalUID,status,extendedProperties/private/plannerUid,summary,description,start,end,transparency,updated,etag)']).each { Map row ->
+                'nextPageToken,items(id,iCalUID,status,extendedProperties/private/plannerUid,summary,description,start,end,transparency,updated,etag)'],
+                Math.max(maxPagesPerCalendar, 200), Math.max(maxEventsPerCalendar, 50_000)).each { Map row ->
                 if (row.status == 'cancelled') return
                 CalendarEvent exact = byId[row.id]
                 if (exact != null && absent.contains(exact)) throw new IllegalStateException('retired/cancelled resource blocks planning release')
@@ -619,11 +621,12 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         calendars.find { it.name == name }
     }
 
-    private List<Map> readAllPages(CalendarMapping calendar, Map baseQuery) {
+    private List<Map> readAllPages(CalendarMapping calendar, Map baseQuery,
+                                   int pageLimit = maxPagesPerCalendar, int eventLimit = maxEventsPerCalendar) {
         List<Map> rows = []
         String pageToken = null
         Set<String> seenTokens = new HashSet<>()
-        for (int page = 0; page < maxPagesPerCalendar; page++) {
+        for (int page = 0; page < pageLimit; page++) {
             Map query = new LinkedHashMap(baseQuery)
             query.maxResults = maxResultsPerPage.toString()
             if (pageToken) query.pageToken = pageToken
@@ -634,7 +637,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 throw malformed('Google Calendar event list items must be an array')
             }
             List items = parsed.items instanceof List ? parsed.items as List : []
-            if (rows.size() + items.size() > maxEventsPerCalendar) {
+            if (rows.size() + items.size() > eventLimit) {
                 throw new GoogleCalendarGatewayException('RESULT_LIMIT',
                     "Google Calendar ${calendar.name} exceeded the configured event result bound")
             }
