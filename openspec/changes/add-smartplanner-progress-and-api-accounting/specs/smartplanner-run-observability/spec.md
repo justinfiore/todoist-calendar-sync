@@ -42,7 +42,7 @@ Timing summaries SHALL distinguish inclusive spans from exclusive work/wait/back
 
 #### Scenario: Verification contains parallel provider requests
 - **WHEN** a verification phase lasts 100 ms and two child requests overlap for that same 100 ms
-- **THEN** phase elapsed SHALL be 100 ms, aggregate request latency MAY be 200 ms labeled as request-time sum, and request count SHALL be 2
+- **THEN** phase elapsed SHALL be 100 ms, aggregate request latency SHALL be 200 ms labeled as request-time sum, and request count SHALL be 2
 - **AND** the run SHALL not claim 300 ms elapsed by adding the parent and its children
 - **AND** unknown or unattributed time SHALL remain explicit rather than forced into scheduling time
 
@@ -116,3 +116,44 @@ New diagnostics SHALL use fixed operation and error enums and numeric aggregates
 - **WHEN** fixtures include secrets and identities in task data, request paths, provider error bodies, and exception messages, and a worker later serves another run
 - **THEN** captured new logs/status SHALL contain none of those values, and the later run SHALL not inherit the earlier attribution
 - **AND** enabling diagnostics SHALL leave request count/order, outcomes, and mutation replay behavior unchanged compared with the same fixtures without diagnostics
+
+### Requirement: Consolidated human and machine completion reports
+SmartPlanner SHALL emit a consolidated report for every successful, failed or interrupted execution attempt and for terminal admitted work, containing overall elapsed time, phase breakdown, queue/lock/HTTP-backoff/application-retry waits, outcome and sanitized failed phase/classification. Reports SHALL contain separate Google Calendar and Todoist rows with logical requests, dispatch attempts, successes/failures/in-flight attempts, rate limits/retries, actual backoff and summed/max request duration. Failed and retried dispatch durations SHALL be included, while sleep and queue wait SHALL be excluded from summed request time. HTTP status and semantic processing/command outcomes SHALL remain distinguishable; a 2xx response alone SHALL not imply operation success.
+
+#### Scenario: Proposal completes successfully
+- **WHEN** proposal execution and publication finalization succeed
+- **THEN** a versioned single-line JSON summary SHALL expose stable field names, numeric millisecond durations, fixed provider/phase keys, opaque correlation IDs, coverage and outcome
+- **AND** a compact human-readable rendering from the same immutable snapshot SHALL show overall time, phase and wait breakdowns, and each provider's attempt count, success/failure totals, summed request time and actual backoff in minutes/seconds
+- **AND** both renderings SHALL identify themselves as views of the same summary and label request-time sums as nonadditive to overall elapsed
+- **AND** disabled providers SHALL show zero and unknown/skipped durations SHALL carry explicit coverage rather than invented zero
+
+#### Scenario: Failed attempt awaits another execution
+- **WHEN** preparation fails after partial work and the daemon schedules an application retry
+- **THEN** the attempt report SHALL show its failed phase, partial timings/counts, `retry_pending=true` and `work_terminal=false`, without calling the work terminally failed
+- **AND** eventual work completion SHALL include observed failed-attempt cost and application waits without duplicating attempt totals
+- **AND** a terminal error or interruption SHALL also produce both summary renderings when process execution permits, while abrupt process death SHALL leave prior diagnostics explicitly incomplete
+
+### Requirement: Rate-limited logical requests have recovery summaries
+For each logical request receiving a recognized rate-limit response, SmartPlanner SHALL emit a sanitized recovery summary on success, failure, exhaustion or interruption. It SHALL include opaque diagnostic request correlation, provider/operation/phase, total attempts, rate-limit responses before the terminal outcome, summed request duration, scheduled/actual HTTP backoff, elapsed from first dispatch and separately from first rate-limit response, final outcome/classification and exhaustion. Only active-request counters SHALL be retained; completed request histories SHALL not accumulate in memory. Application reruns SHALL remain distinct logical workload.
+
+#### Scenario: Several quota responses precede success
+- **WHEN** a synthetic four-attempt policy receives 429, 429, 429 and 200, each dispatch takes 100 ms, and intervening sleeps take 1, 2 and 4 seconds
+- **THEN** its recovery summary SHALL report 4 attempts, 3 rate-limit responses, success, 7,000 ms actual HTTP backoff, 400 ms summed request time and 7,400 ms first-dispatch-to-terminal elapsed
+- **AND** with immediate classification at the first response, first-rate-limit-to-terminal elapsed SHALL be 7,300 ms
+- **AND** other concurrently rate-limited requests SHALL not contribute to that episode, while run totals SHALL aggregate episodes once
+
+#### Scenario: Retry budget exhausts or sleep is interrupted
+- **WHEN** a quota-affected logical request cannot succeed within the existing retry policy or is interrupted during sleep
+- **THEN** its recovery summary SHALL report failure/exhaustion or interruption with actual partial sleep and no invented successful recovery
+- **AND** a later application attempt's successful request SHALL not be merged into the earlier HTTP episode
+- **AND** unresolved episodes SHALL expose quota counts and backoff/wait state through live diagnostics before terminal summary emission
+
+### Requirement: Optional per-dispatch detail is sanitized DEBUG output
+SmartPlanner SHALL support opt-in DEBUG start/end events for each application HTTP dispatch, with opaque logical correlation and attempt ordinal, fixed provider/operation/phase, page kind, start timestamp, completion duration, available numeric HTTP status and allowlisted outcome/failure classification. Such events SHALL be disabled at normal INFO, SHALL preserve all privacy rules and SHALL NOT enable wire logging or retain request histories.
+
+#### Scenario: Debugging one retry and one body failure
+- **WHEN** DEBUG is enabled for a request that receives 429 then succeeds, alongside a separate 200 response whose required body processing fails
+- **THEN** start/end events SHALL distinguish the two dispatches of the first logical request and the separate failed operation, with each elapsed time and HTTP status where available
+- **AND** a 200 processing failure SHALL retain its HTTP response status but report terminal failure rather than success
+- **AND** a blocked dispatch SHALL have a start and live in-flight evidence without a fabricated end
+- **AND** INFO-only output SHALL omit per-dispatch events, and enabling DEBUG SHALL not change counters, request behavior or privacy sentinel exclusion
