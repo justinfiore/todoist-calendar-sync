@@ -1,0 +1,58 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Proposals do not monopolize two-way sync
+With routed sync enabled, slow proposal input gathering, computation and Slack delivery SHALL NOT prevent independently scheduled sync from mirroring eligible Todoist-to-calendar and enabled calendar-to-Todoist edits. Coordination SHALL cover consistent local input capture and durable proposal transitions, not slow proposal work. Conflicting provider writes SHALL remain serialized.
+
+#### Scenario: Proposal input gathering or computation stalls
+- **WHEN** a manual, scheduled or thread-replan proposal is stalled gathering inputs or computing, and independent edits affect different owned resources on each provider
+- **THEN** sync SHALL verify both forward and reverse mirrored results before the proposal stall is released
+- **AND** proposal generation SHALL NOT apply optimizer-selected placements
+
+#### Scenario: Slack proposal delivery stalls
+- **WHEN** a prepared proposal is stalled in Slack delivery
+- **THEN** both sync directions SHALL continue to verify eligible edits before delivery resumes
+- **AND** concurrent same-run work SHALL NOT publish a competing successor or activate an obsolete conversation
+
+#### Scenario: Scheduled proposal capacity is occupied
+- **WHEN** multiple planning runs become due while scheduled proposal work is stalled
+- **THEN** independent sync SHALL retain execution capacity and verify both directions' eligible edits before proposal work completes
+- **AND** proposal admission and retries SHALL remain bounded and coalesced per run, without a growing duplicate backlog
+
+#### Scenario: Recovered feedback is slow
+- **WHEN** confirmed proposal recovery releases a retained feedback event that stalls in inference
+- **THEN** that event SHALL NOT retain proposal writer coordination or occupy the independent sync execution path
+
+### Requirement: Proposal capture uses current verified sync state without forced catch-up
+Routed proposals SHALL NOT require an additional full sync cycle before each generation. They SHALL bind a consistent captured local baseline and verified provider inputs; unresolved journal operations, uncommitted projection state or conflicting input evidence SHALL still withhold unsafe proposals. Capture races SHALL use bounded retries or a retryable outcome, not hold writer coordination across remote reads.
+
+#### Scenario: Current baseline is sufficient
+- **WHEN** no unsafe operation or inconsistent source is present and independent sync has a verified baseline
+- **THEN** proposal preparation SHALL proceed without invoking pre-plan writeback or waiting for the next full sync cycle
+
+#### Scenario: Sync changes baseline during capture
+- **WHEN** a sync mutation changes the captured baseline while remote proposal inputs are being gathered
+- **THEN** the mixed capture SHALL be discarded and retried a bounded number of times or reported retryable
+- **AND** sync SHALL NOT wait for the remote gather to finish
+
+#### Scenario: Pending operation or one-sided drift
+- **WHEN** current evidence includes an ambiguous operation, uncommitted projection membership or provider drift that existing validation cannot safely interpret
+- **THEN** proposal preparation SHALL fail closed and leave independent sync/reconciliation able to progress
+- **AND** removing pre-plan catch-up SHALL NOT fabricate a common baseline or suppress a conflict
+
+### Requirement: Intervening edits invalidate proposal application
+A proposal SHALL remain informational until existing mode and exact approval checks permit application. Under serialized writer coordination, application SHALL revalidate its bound live task, occurrence, routing, projection and policy source before dependent writes. An edit after capture SHALL NOT be overwritten merely because proposal delivery or approval happened later.
+
+#### Scenario: Forward edit after capture
+- **WHEN** a task Due or duration changes and sync mirrors it after proposal capture but before exact authorized approval in approval-required mode
+- **THEN** approval SHALL be refused as stale with zero dependent plan writes and both providers SHALL retain the mirrored edit
+
+#### Scenario: Reverse edit during delivery
+- **WHEN** an owned calendar move or resize is mirrored into Todoist while the old proposal is stalled in Slack delivery
+- **THEN** later approval of that exact old proposal SHALL be refused as stale without restoring the old slot or duration
+
+#### Scenario: Conflicting writers and safe authority
+- **WHEN** sync, lifecycle, Deadline feedback, safe apply or approved apply target overlapping state
+- **THEN** their conflicting writes SHALL remain serialized with existing pending/unknown-outcome recovery barriers
+- **AND** neither proposal generation nor publication SHALL grant application authority
