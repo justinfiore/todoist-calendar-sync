@@ -77,6 +77,32 @@ Supported learning SHALL be allowed to favor adjacent or bundled placements base
 - **THEN** the planner SHALL split or decline the learned bundle and retain the feasible hard commitment
 - **AND** reservation SHALL evaluate member timing and split fallback consistently with actual placement
 
+### Requirement: Grouping evidence distinguishes explicit feedback and tentative separation
+Explicit human grouping or ungrouping feedback SHALL provide positive or negative evidence respectively, with fresh weight 1.0 for selected tasks and 0.5 for eligible similar-task patterns. A verified move out of a group positively attributed to the human SHALL provide tentative task-specific negative evidence of fresh weight 0.5 for the moved task and former group members, without generalization. Negative evidence SHALL discourage rather than prohibit grouping. Similarity matching criteria remain an open owner decision and SHALL be resolved before implementing generalized matching.
+
+#### Scenario: Explicit feedback is not plan approval
+- **WHEN** an authorized human explicitly requests grouping or ungrouping identified tasks with collection enabled
+- **THEN** the action SHALL count once per applicable directional pattern, including after redelivery
+- **AND** recording it SHALL NOT move tasks or apply a plan
+
+#### Scenario: Adjacency and approval alone are not positive feedback
+- **WHEN** tasks are adjacent, or a planner-generated grouping is approved without explicit grouping feedback
+- **THEN** that arrangement or approval alone SHALL NOT count as positive grouping evidence
+
+#### Scenario: Human separation is weaker and task-specific
+- **WHEN** a verified human move separates a task from its former group
+- **THEN** the action SHALL contribute 0.5 fresh negative evidence to the applicable task-specific pattern
+- **AND** SHALL NOT generalize to similar tasks or establish intent as fact
+
+#### Scenario: Separation authorship is uncertain
+- **WHEN** a group member moves but human authorship cannot be positively established
+- **THEN** that move SHALL NOT count as separation evidence
+
+#### Scenario: Each pattern qualifies independently
+- **WHEN** distinct explicit actions contribute to both selected-task and eligible generalized patterns
+- **THEN** each fresh action SHALL contribute 1.0 and 0.5 respectively before decay
+- **AND** each directional pattern SHALL meet the decayed threshold independently without duplicate counting within that pattern
+
 ### Requirement: Supported learning can outweigh soft preferences but not timing rules
 Sufficiently supported learning SHALL be allowed to outweigh configured energy and focus preferences, rather than only break ties. Learning alone SHALL NOT relax an explicit timing category. Deadline-driven timing exceptions SHALL remain available under the separate timing policy.
 
@@ -154,7 +180,7 @@ The system SHALL count an applied scheduled slot as missed only when its task oc
 - **THEN** it SHALL NOT manufacture a missed-slot observation from the failed read
 
 ### Requirement: Repetition is configurable and deduplicated
-The system SHALL gate each learned pattern on the sum of decayed weights of distinct qualifying observations, defaulting to three fresh-observation equivalents. A fresh observation SHALL contribute one equivalent before decay. Task/project scheduling weights SHALL NOT multiply evidence toward this gate. Repeated reads, redelivery, and restarts SHALL NOT multiply an observation.
+The system SHALL gate each learned pattern on the sum of decayed weights of distinct qualifying observations, defaulting to three fresh-observation equivalents. A fresh observation normally contributes one equivalent before decay, except for the specified weaker grouping signals. Task/project scheduling weights SHALL NOT multiply evidence toward this gate. Repeated reads, redelivery, and restarts SHALL NOT multiply an observation.
 
 #### Scenario: Below and at threshold
 - **WHEN** the threshold is three and a pattern's summed decayed evidence weight is below three
