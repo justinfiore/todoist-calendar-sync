@@ -2130,6 +2130,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         thrown(RuntimeException)
         migration.status().stage == 'DELETION_APPROVED'
         mutations.size() == 1
+        MigrationState.readJson(migration.state.directory.resolve('state.json')).deletions.isEmpty()
+        MigrationState.readJson(migration.state.directory.resolve('deletions.json')).deletions.values().contains('unknown')
 
         when:
         migration.reconstruct()

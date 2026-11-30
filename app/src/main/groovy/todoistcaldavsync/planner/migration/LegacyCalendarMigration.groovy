@@ -180,7 +180,7 @@ final class LegacyCalendarMigration {
                 Map live = legacy.readLegacyResource(row.destination.toString(), row.id.toString())
                 if (live != null) {
                     permit.requireUnchanged(row, live)
-                    current.deletions[identity] = 'unknown'; state.save(current)
+                    state.recordDeletion(current, identity, 'unknown')
                     legacy.deleteLegacyResource(row.destination.toString(), row.id.toString(), permit)
                 } else if (!(current.deletions[identity] in ['unknown', 'absent'])) {
                     throw new IllegalStateException('unjournaled missing deletion requires review')
@@ -188,7 +188,7 @@ final class LegacyCalendarMigration {
                 if (legacy.readLegacyResource(row.destination.toString(), row.id.toString()) != null) {
                     throw new IllegalStateException('legacy deletion is unverified; reconstruction remains held')
                 }
-                current.deletions[identity] = 'absent'; state.save(current)
+                state.recordDeletion(current, identity, 'absent')
             }
             requireLegacyAbsent(current)
             current.stage = 'LEGACY_DELETED'; state.save(current)
