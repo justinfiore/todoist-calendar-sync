@@ -18,6 +18,10 @@ The system SHALL provide an explain-scheduling-decisions configuration toggle, e
 - **THEN** learning SHALL remain eligible to influence the proposal
 - **AND** the explanatory closing section SHALL be omitted without suppressing required risk warnings or approval controls
 
+#### Scenario: Required date preference explanation remains visible
+- **WHEN** a date-only task is placed away from its preferred date and the optional closing rationale is disabled
+- **THEN** the proposal SHALL still explain the deviation without describing Due alone as a missed Deadline
+
 ### Requirement: Explanations reflect the actual saved proposal
 The system SHALL ground explanations in the saved proposal's decision evidence rather than invent retrospective reasons or recompute against newer live state. When learning or a Deadline-driven timing exception influenced placement, enabled explanations SHALL identify that influence and distinguish observed patterns from known execution behavior.
 
