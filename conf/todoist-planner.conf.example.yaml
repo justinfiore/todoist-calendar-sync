@@ -158,6 +158,26 @@ planner:
         initial_delay: PT10M
         run_on_startup: true
 
+    # Opt-in alternative: replace planning_runs above, do not add a second key.
+    # Calendar triggers exclude interval/periodicity/initial_delay/run_on_startup.
+    # Horizons remain elapsed durations from actual start (192 and 720 hours).
+    # Requires persistent state and one daemon owner; see docs/SLACK_INTEGRATION.md.
+    # calendar-planning-example:start
+    # planning_runs:
+    #   - name: eight-day
+    #     horizon: P8D
+    #     calendar:
+    #       day_of_week: SUNDAY
+    #       local_time: "05:00"
+    #       timezone: America/New_York
+    #   - name: thirty-day
+    #     horizon: P30D
+    #     calendar:
+    #       day_of_week: SUNDAY
+    #       local_time: "05:00"
+    #       timezone: America/New_York
+    # calendar-planning-example:end
+
   stability:
     freeze_within: PT48H
     keep_manual_moves: true

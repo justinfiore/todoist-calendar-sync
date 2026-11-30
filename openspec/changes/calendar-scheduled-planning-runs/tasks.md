@@ -5,13 +5,13 @@ This checklist is an implementation plan, not authorization to execute it. The o
 ## 1. Record policy and align the contract
 
 - [x] 1.1 Record the owner's five decisions across proposal/design/spec/tasks: newest-only immediate catch-up including first activation, separate same-run-superseding proposals, elapsed horizons from actual start, automatic uncertain-send retry accepting duplicates, and one daemon with persistent state/exclusive ownership. Verify the artifacts agree and strict OpenSpec validation passes.
-- [ ] 1.2 Reconcile the calendar extension with the active planner-integration daemon spec without overwriting unrelated work; verify existing interval/coalescing/approval contracts remain covered and run `openspec validate calendar-scheduled-planning-runs --strict`.
+- [x] 1.2 Reconcile the calendar extension with the active planner-integration daemon spec without overwriting unrelated work; verify existing interval/coalescing/approval contracts remain covered and run `openspec validate calendar-scheduled-planning-runs --strict`.
 
 ## 2. Parse weekly calendar configuration and resolve time
 
-- [ ] 2.1 Extend ProductionIntegrationConfig with exclusive interval/calendar triggers, strict calendar validation and unchanged interval defaults; extend existing configuration tests to reject mixed timing, unknown calendar keys, invalid zone/day/time and accept both named P8D/P30D runs before provider access.
-- [ ] 2.2 Add calendar occurrence/next-due resolution using existing ScheduleOccurrence civil-time semantics where reusable, without coupling planning to summary windows; verify March 7/14 and October 31/November 7, 2027 produce 167/169-hour weeks, gap 02:30 resolves to 03:00 and fold 01:30 selects the earlier offset exactly once under non-New-York host timezone.
-- [ ] 2.3 Add the opt-in two-run example to conf/todoist-planner.conf.example.yaml and describe trigger versus Duration horizon in docs/SLACK_INTEGRATION.md; verify the example parses with existing configuration validation and the original interval example still parses unchanged.
+- [x] 2.1 Extend ProductionIntegrationConfig with exclusive interval/calendar triggers, strict calendar validation and unchanged interval defaults; extend existing configuration tests to reject mixed timing, unknown calendar keys, invalid zone/day/time and accept both named P8D/P30D runs before provider access.
+- [x] 2.2 Add calendar occurrence/next-due resolution using existing ScheduleOccurrence civil-time semantics where reusable, without coupling planning to summary windows; verify March 7/14 and October 31/November 7, 2027 produce 167/169-hour weeks, gap 02:30 resolves to 03:00 and fold 01:30 selects the earlier offset exactly once under non-New-York host timezone.
+- [x] 2.3 Add the opt-in two-run example to conf/todoist-planner.conf.example.yaml and describe trigger versus Duration horizon in docs/SLACK_INTEGRATION.md; verify the example parses with existing configuration validation and the original interval example still parses unchanged.
 
 ## 3. Persist occurrence ownership and admission
 

@@ -125,13 +125,39 @@ Patterns are ordered Java regular expressions and use full-string matching; the 
 Invalid patterns fail configuration validation. Unknown actors fail closed. Inline token fields are
 rejected.
 
+### Opt-in weekly calendar planning
+
+The existing interval runs above retain fixed-delay scheduling and their startup defaults. To opt in,
+replace selected run entries with the commented two-run example in
+[`conf/todoist-planner.conf.example.yaml`](../conf/todoist-planner.conf.example.yaml). Each run requires
+a unique `name`, a positive ISO-8601 `horizon` between PT5M and P90D, and exactly one trigger:
+`interval` (or its existing `periodicity` alias), or `calendar`. A calendar map accepts only
+`day_of_week` (uppercase MONDAY through SUNDAY), `local_time` (quoted HH:mm, 00:00–23:59), and an
+explicit IANA `timezone` such as America/New_York. Missing/invalid values, unknown calendar keys, and
+calendar entries containing `interval`, `periodicity`, `initial_delay`, or `run_on_startup` are startup
+errors—even when a conflicting field is null or `run_on_startup` is false. No host timezone is inherited.
+
+The example's eight-day/P8D and thirty-day/P30D runs independently become due Sunday at 05:00 New
+York time. Other weekdays, times, zones and horizons are supported; these are not built-in run types.
+The trigger follows local civil time through DST, while the horizon remains an elapsed Duration from
+**actual planning start**: P8D is 192 hours and P30D is 720 hours, not local-midnight counts. A gap uses
+the first valid time after the gap; a fold uses its earlier offset once. Due work serializes safely;
+two runs due at 05:00 are not guaranteed to start simultaneously.
+
+First activation immediately catches up the newest occurrence at or before now, without an age limit
+or a separate startup run. Starting before this Sunday's due time catches last Sunday; starting after
+it catches today. After downtime only the newest unstarted occurrence is retained and older missed
+weeks are recorded as skipped. Already admitted work finishes first, with at most one newest pending
+successor. Successful publication completes the occurrence: waiting for approval does not pause the
+next week. Each new proposal supersedes only its own run's previous proposal, even if unapproved.
+
 ## Commands and conversations
 
 The default slash command is `/smartplanner`:
 
 - `/smartplanner plan [run-name]` initiates one configured horizon immediately; omitting the name initiates all configured runs.
 - `/smartplanner replan run-name [feedback]` creates a linked iteration in that run's active proposal thread.
-- `/smartplanner status` reports daemon run state.
+- `/smartplanner status` reports daemon run state, including calendar due/recovery details below.
 - `/smartplanner help` prints command and thread-feedback help.
 
 `@SmartPlanner plan daily`, `replan daily prefer mornings`, `status`, and `help` are also accepted through app mentions. Slash-command
@@ -144,6 +170,11 @@ thread while retaining the exact previous/current plan and proposal identities. 
 root messages, bot messages, unauthorized actors, duplicate Slack events, and stale/unknown threads
 cannot apply changes.
 
+Manual `plan` and thread `replan` do not consume or move calendar occurrences. Fresh same-run
+publication queues behind an in-progress scheduled publication's automatic retries. Scheduling alone
+never approves or applies a proposal; independently enabled sync, writeback or lifecycle features may
+still mutate remote state, so proposal-only planning does not make the whole daemon read-only.
+
 Regex actions are `acknowledge`, `approve`, `reject`, `replan`, `apply_safe`, `status`, and `help`.
 Rules may include deterministic conversation-scoped `horizon`, `priority_overrides`,
 `exclude_task_ids`, and `freeze_task_ids`. If AI and
@@ -155,6 +186,13 @@ follow-up matches the configured deterministic action phrase. Stale, expired, mi
 or out-of-range overrides fail closed. The LLM has no direct mutation port.
 
 ## Working status
+
+Daemon/Slack status distinguishes trigger type and zone; next calendar due instant plus local
+date/time/offset (`nextCalendarRunAt`); last scheduled occurrence and outcome; retry time (`retryAt`)
+and attempt; skipped count/range; and uncertain-attempt/possible-duplicate identity. Next calendar due
+is separate from retry time and is not moved by execution duration, manual commands or feedback.
+Due/admitted, running, retrying uncertain publication, and waiting-for-feedback states have different
+meanings. Inspect every run when several are due; one delayed run does not erase the others' due state.
 
 For Slack-originated work, SmartPlanner calls `assistant.threads.setStatus` with the channel, thread,
 status, and optional loading messages. Slack expires a status after two minutes and clears it when the
@@ -183,6 +221,45 @@ failed callback work is retried locally, and interrupted payloads are recovered 
 proposals block the prior plan identity before the new Slack message is exposed. Socket readiness is
 reported from the live SDK connection probe rather than process-start state. Restart restores proposal
 threads and exact plan identity. Back up all four state directories together.
+
+### Calendar state ownership and schedule changes
+
+Calendar scheduling requires a persistent volume for planner state, including the calendar-run journal
+under `planner.integration.state.deliveries_dir`. Run exactly **one active daemon per state directory**;
+an exclusive OS ownership lock is acquired before recovery/provider work and a second owner is rejected.
+This is local durable scheduling, not an active-active or distributed failover system. Corrupt/unwritable
+required state fails closed before calendar publication; preserve the files and investigate rather than
+deleting the journal to make startup succeed. Loss of state looks like first activation and may repeat
+previously completed work. Compaction must retain terminal watermarks.
+
+For edits, removal, migration or rollback:
+
+1. Stop the daemon gracefully and verify the old owner exited. Back up all four state directories
+   together while stopped, including journals, receipts, unresolved attempts and terminal watermarks.
+2. Edit configuration offline. Reordering unchanged runs preserves identity. Renaming a run or changing
+   its day/time/zone, horizon or Slack destination creates a new schedule revision with immediate
+   newest-occurrence catch-up. Do not delete old state for removed or edited runs.
+3. Restart one compatible daemon against the same persistent state. Old unresolved publication must
+   finish before replacement work becomes runnable; removal is not permission to abandon an uncertain
+   send. Preserve old revision history and watermarks even when returning to interval mode.
+4. Check ownership, next due times, retries and possible duplicates in status before normal operation.
+   A binary rollback requires explicit journal/schema compatibility review: do not let an older binary
+   consume an unsupported retry lifecycle or erase evidence. No production restart is implied by this guide.
+
+### Scheduled publication is at least once
+
+Before sending a calendar proposal, durable state binds the exact immutable plan, rendered message
+and logical delivery key. Restart/retry reuses them instead of generating a replacement plan. An
+uncertain or interrupted send automatically retries with persisted backoff and audited attempt history;
+no recovery CLI or manual reconciliation gate is required. **Slack may have accepted an unconfirmed
+attempt, so a retry can create duplicate parent messages.** This accepted at-least-once publication
+policy is not exactly-once networking and does not weaken unrelated summary/manual delivery barriers.
+
+A durable confirmed receipt stops retries; recovery completes exact conversation correlation and
+same-run supersession from that receipt. Only the confirmed journal-selected channel/thread is active
+for the occurrence. Visible but uncorrelated duplicate threads cannot authorize feedback or application,
+even if their text contains the same plan ID. Status retains uncertain attempt/possible duplicate
+identities so operators can distinguish delivery ambiguity from the next weekly due time.
 
 ## Acceptance test
 

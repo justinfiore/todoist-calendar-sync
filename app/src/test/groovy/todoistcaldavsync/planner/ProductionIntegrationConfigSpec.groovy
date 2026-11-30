@@ -73,6 +73,113 @@ class ProductionIntegrationConfigSpec extends Specification {
         integration.calendarProvider.googleCalendarApi.accountEmail == 'operator@example.test'
     }
 
+    def 'commented calendar example opts in without changing active interval examples'() {
+        given:
+        String template = new File('../conf/todoist-planner.conf.example.yaml').text
+        Map root = new YamlSlurper().parseText(template) as Map
+        String commented = (template =~ /(?s)# calendar-planning-example:start\n(.*?)\s*# calendar-planning-example:end/)[0][1]
+        String fragment = commented.readLines().collect { it.replaceFirst(/^    # ?/, '') }.join('\n')
+
+        expect:
+        ProductionIntegrationConfig.fromMap(root, configDir).planningRuns()*.interval == [
+            java.time.Duration.ofHours(6), java.time.Duration.ofDays(1), java.time.Duration.ofDays(7)]
+
+        when:
+        root.planner.daemon.planning_runs = (new YamlSlurper().parseText(fragment) as Map).planning_runs
+        def runs = ProductionIntegrationConfig.fromMap(root, configDir).planningRuns()
+
+        then:
+        runs*.name == ['eight-day', 'thirty-day']
+        runs*.horizon == [java.time.Duration.ofDays(8), java.time.Duration.ofDays(30)]
+        runs.every { it.calendar.timezone == java.time.ZoneId.of('America/New_York') && it.interval == null }
+    }
+
+    def 'calendar runs normalize independent elapsed horizons and any configured weekday'() {
+        given:
+        Map root = validRoot()
+        root.planner.daemon = [planning_runs: [
+            [name: 'eight-day', horizon: 'P8D', calendar: [day_of_week: day, local_time: '05:00', timezone: 'America/New_York']],
+            [name: 'thirty-day', horizon: 'P30D', calendar: [day_of_week: day, local_time: '05:00', timezone: 'America/New_York']]
+        ]]
+
+        when:
+        def runs = ProductionIntegrationConfig.fromMap(root, configDir).planningRuns()
+
+        then:
+        runs*.name == ['eight-day', 'thirty-day']
+        runs*.horizon == [java.time.Duration.ofHours(192), java.time.Duration.ofHours(720)]
+        runs.every { it.interval == null && !it.containsKey('initialDelay') && !it.containsKey('runOnStartup') }
+        runs.every { it.calendar == [dayOfWeek: java.time.DayOfWeek.valueOf(day),
+            localTime: java.time.LocalTime.of(5, 0), timezone: java.time.ZoneId.of('America/New_York')] }
+
+        when:
+        runs[0].calendar.localTime = java.time.LocalTime.NOON
+
+        then:
+        thrown(UnsupportedOperationException)
+
+        where:
+        day << ['SUNDAY', 'WEDNESDAY']
+    }
+
+    def 'calendar rejects timing fields by presence even when false or null'() {
+        given:
+        Map root = validRoot()
+        Map run = [name: 'weekly', horizon: 'P8D', calendar: [day_of_week: 'SUNDAY', local_time: '05:00', timezone: 'America/New_York']]
+        run[field] = value
+        root.planner.daemon = [planning_runs: [run]]
+
+        when:
+        ProductionIntegrationConfig.fromMap(root, configDir)
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains('planner.daemon.planning_runs[0].calendar')
+        error.message.contains(field)
+
+        where:
+        [field, value] << ['interval', 'periodicity', 'initial_delay', 'run_on_startup'].collectMany { field ->
+            [false, null, 'PT1H'].collect { value -> [field, value] }
+        }
+    }
+
+    def 'invalid calendar fields fail with actionable paths before provider construction'() {
+        given:
+        Map root = validRoot()
+        root.planner.daemon = [planning_runs: [[name: 'weekly', horizon: 'P8D', calendar: calendar]]]
+
+        when:
+        ProductionIntegrationConfig.fromMap(root, configDir)
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains('planner.daemon.planning_runs[0].calendar')
+        error.message.contains(fragment)
+
+        where:
+        [calendar, fragment] << [
+            [null, 'must be a map'], [false, 'must be a map'], ['weekly', 'must be a map'],
+            [[day_of_week: 'SUNDAY', local_time: '05:00', timezone: 'UTC', cron: '*'], 'unsupported keys'],
+            *[null, 'MONDAAY', 'monday', '1', ''].collect { [[day_of_week: it, local_time: '05:00', timezone: 'UTC'], 'day_of_week'] },
+            *[null, '25:00', '24:00', '05:60', '5:00', '05:00:00', ''].collect { [[day_of_week: 'MONDAY', local_time: it, timezone: 'UTC'], 'local_time'] },
+            *[null, '', 'Invalid/Zone', '-05:00', 'UTC-05:00'].collect { [[day_of_week: 'MONDAY', local_time: '05:00', timezone: it], 'timezone'] }
+        ]
+    }
+
+    def 'interval defaults and periodicity alias retain their exact normalized output'() {
+        given:
+        Map root = validRoot()
+        root.planner.daemon = [planning_runs: [[name: 'legacy', horizon: 'P3D', (key): 'PT6H']]]
+
+        expect:
+        ProductionIntegrationConfig.fromMap(root, configDir).planningRuns() == [[
+            name: 'legacy', horizon: java.time.Duration.ofDays(3), interval: java.time.Duration.ofHours(6),
+            initialDelay: java.time.Duration.ZERO, runOnStartup: true]]
+
+        where:
+        key << ['interval', 'periodicity']
+    }
+
     def 'sync-only daemon accepts no planning schedules with explicit interval and forward authority'() {
         given:
         Map root = validRoot()

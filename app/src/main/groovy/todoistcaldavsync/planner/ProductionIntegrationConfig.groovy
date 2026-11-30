@@ -8,7 +8,10 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.time.DayOfWeek
 import java.time.Duration
+import java.time.LocalTime
+import java.time.ZoneId
 import java.util.regex.Pattern
 import java.util.regex.PatternSyntaxException
 
@@ -447,13 +450,21 @@ final class ProductionIntegrationConfig {
             String name = row.name?.toString()?.trim()
             if (!name || !names.add(name)) throw new IllegalArgumentException("planner.daemon.planning_runs[${idx}].name must be unique and nonblank")
             Duration horizon = parseDuration(row.horizon, null, "planner.daemon.planning_runs[${idx}].horizon")
+            if (horizon.compareTo(Duration.ofMinutes(5)) < 0 || horizon.compareTo(Duration.ofDays(90)) > 0) {
+                throw new IllegalArgumentException("planner.daemon.planning_runs[${idx}].horizon must be between PT5M and P90D")
+            }
+            if (row.containsKey('calendar')) {
+                String path = "planner.daemon.planning_runs[${idx}]"
+                def mixed = ['interval', 'periodicity', 'initial_delay', 'run_on_startup'].findAll { row.containsKey(it) }
+                if (mixed) throw new IllegalArgumentException("${path}.calendar cannot be combined with ${mixed.join(', ')}")
+                runs << Collections.unmodifiableMap([name: name, horizon: horizon,
+                    calendar: parsePlanningCalendar(row.calendar, "${path}.calendar")])
+                return
+            }
             Duration interval = parseDuration(row.interval ?: row.periodicity, null, "planner.daemon.planning_runs[${idx}].interval")
             Duration initial = parseDuration(row.initial_delay, Duration.ZERO, "planner.daemon.planning_runs[${idx}].initial_delay", true)
             if (initial.compareTo(Duration.ofDays(30)) > 0) {
                 throw new IllegalArgumentException("planner.daemon.planning_runs[${idx}].initial_delay must be between PT0S and P30D")
-            }
-            if (horizon.compareTo(Duration.ofMinutes(5)) < 0 || horizon.compareTo(Duration.ofDays(90)) > 0) {
-                throw new IllegalArgumentException("planner.daemon.planning_runs[${idx}].horizon must be between PT5M and P90D")
             }
             if (interval.compareTo(Duration.ofSeconds(10)) < 0 || interval.compareTo(Duration.ofDays(30)) > 0) {
                 throw new IllegalArgumentException("planner.daemon.planning_runs[${idx}].interval must be between PT10S and P30D")
@@ -482,6 +493,25 @@ final class ProductionIntegrationConfig {
          retryMaxDelay: retryMax,
          retryMultiplier: multiplier,
          planningRuns: Collections.unmodifiableList(runs)]
+    }
+
+    private static Map parsePlanningCalendar(Object section, String path) {
+        if (!(section instanceof Map)) throw new IllegalArgumentException("${path} must be a map")
+        Map raw = section as Map
+        def unknown = raw.keySet().findAll { !(it in ['day_of_week', 'local_time', 'timezone']) }
+        if (unknown) throw new IllegalArgumentException("${path} contains unsupported keys: ${unknown.join(', ')}")
+        DayOfWeek day
+        try { day = DayOfWeek.valueOf(raw.day_of_week?.toString()) }
+        catch (Exception ignored) { throw new IllegalArgumentException("${path}.day_of_week must be an uppercase day such as SUNDAY") }
+        String time = raw.local_time?.toString()
+        if (!(time ==~ /(?:[01][0-9]|2[0-3]):[0-5][0-9]/)) {
+            throw new IllegalArgumentException("${path}.local_time must be HH:mm (00:00..23:59)")
+        }
+        String zone = raw.timezone?.toString()
+        if (!ZoneId.availableZoneIds.contains(zone)) {
+            throw new IllegalArgumentException("${path}.timezone must be an explicit IANA timezone such as America/New_York")
+        }
+        Collections.unmodifiableMap([dayOfWeek: day, localTime: LocalTime.parse(time), timezone: ZoneId.of(zone)])
     }
 
     private static Map parseSlack(Map raw, boolean daemonEnabled) {

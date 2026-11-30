@@ -1562,6 +1562,513 @@ class SmartPlannerDaemonSpec extends Specification {
         surface?.close()
     }
 
+    private static Map weeklyDaemon(String day = 'SUNDAY', String time = '05:00', String zone = 'America/New_York') {
+        [enabled: true, startup_connectivity_check: false, shutdown_timeout: 'PT0.1S',
+         retry: [initial_delay: 'PT5S', max_delay: 'PT1M', multiplier: 2],
+         planning_runs: [[name: 'eight-day', horizon: 'P8D', calendar: [day_of_week: day, local_time: time, timezone: zone]],
+                         [name: 'thirty-day', horizon: 'P30D', calendar: [day_of_week: day, local_time: time, timezone: zone]]]]
+    }
+
+    private static void calendarCycle(SmartPlannerDaemon daemon, ManualScheduler scheduler) {
+        int before = scheduler.oneShot.size()
+        daemon.evaluateCalendarRuns()
+        new ArrayList(scheduler.oneShot.drop(before)).each { it.command.run() }
+    }
+
+    private static class HermeticSlackSurface implements MessagingSurface {
+        final SlackSocketModeMessagingSurface delegate
+        final SlackMessagingGateway gateway
+        boolean crashAfterReceipt
+        HermeticSlackSurface(Path directory, Closure transport) {
+            delegate = new SlackSocketModeMessagingSurface([channel: 'C123'], null, null, null,
+                new todoistcaldavsync.planner.state.DeliveryLedger(directory))
+            gateway = new SlackMessagingGateway(mode: 'chat_api', destination: 'C123', botTokenOverride: 'fixture', transport: transport)
+        }
+        void start(java.util.function.Consumer<MessagingEvent> handler) {
+            delegate.@connected = true
+            delegate.@outbound = gateway
+        }
+        PublishedMessage publishProposal(Message message) { delegate.publishProposal(message) }
+        PublishedMessage publishScheduledProposal(Message message) {
+            PublishedMessage receipt = delegate.publishScheduledProposal(message)
+            if (crashAfterReceipt) throw new IOException('crash after durable provider receipt, before journal receipt')
+            receipt
+        }
+        PublishedMessage reply(String channel, String thread, String text, String key) { delegate.reply(channel, thread, text, key) }
+        void setWorkingStatus(String channel, String thread, String status, List<String> loading) { }
+        void clearWorkingStatus(String channel, String thread) { }
+        boolean isConnected() { delegate.isConnected() }
+        void close() { delegate.close() }
+    }
+
+    def 'uncertain accepted Slack parent is retried exactly and only confirmed selected thread authorizes feedback'() {
+        given:
+        File state = Files.createTempDirectory('calendar-duplicate-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        Map config = weeklyDaemon()
+        config.planning_runs = config.planning_runs.take(1)
+        List<Map> accepted = []
+        Closure transport = { SlackMessagingGateway.HttpCall call ->
+            accepted << (new JsonSlurper().parseText(call.body) as Map)
+            if (accepted.size() == 1) throw new IOException('accepted by provider, response lost')
+            new SlackMessagingGateway.HttpResult(200, JsonOutput.toJson([ok: true, channel: 'C123', ts: "5000.${accepted.size()}"]))
+        }
+        def surface = new HermeticSlackSurface(state.toPath().resolve('deliveries'), transport)
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: config])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+
+        when:
+        calendarCycle(daemon, scheduler)
+        daemon.close()
+        scheduler = new ManualScheduler()
+        surface = new HermeticSlackSurface(state.toPath().resolve('deliveries'), transport)
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: config])
+        daemon = parts[0]
+        daemon.start()
+        now.set(now.get().plusSeconds(5))
+        calendarCycle(daemon, scheduler)
+        calendarCycle(daemon, scheduler)
+        def records = new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list()
+
+        then:
+        accepted.size() == 2
+        accepted[0] == accepted[1]
+        records.size() == 1
+        records[0].threadTs == '5000.2'
+        daemon.statusSnapshot()['eight-day'].lastOccurrence.possibleDuplicate
+        def ledger = new todoistcaldavsync.planner.state.DeliveryLedger(parts[5].deliveriesDir)
+        ledger.listReceiptIds().collect { ledger.loadReceipt(it) }.any { it.metadata.retryAuthorization == 'calendar-at-least-once' && it.metadata.possibleDuplicate }
+
+        when:
+        daemon.handleEvent(new MessagingEvent(eventId: 'duplicate-approve', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', threadTs: '5000.1', messageTs: '6000.1', text: 'approve'))
+
+        then:
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+        accepted.size() == 2
+
+        when: 'the confirmed thread can acknowledge, but not implicitly apply'
+        daemon.handleEvent(new MessagingEvent(eventId: 'selected-ack', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', threadTs: '5000.2', messageTs: '6000.2', text: 'ack'))
+
+        then:
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', '5000.2').status == 'ACKNOWLEDGED'
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'durable delivery receipt recovers when return to the calendar journal was interrupted'() {
+        given:
+        File state = Files.createTempDirectory('calendar-durable-receipt-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        Map config = weeklyDaemon()
+        config.planning_runs = config.planning_runs.take(1)
+        int sends = 0
+        Closure transport = { SlackMessagingGateway.HttpCall call ->
+            sends++
+            new SlackMessagingGateway.HttpResult(200, '{"ok":true,"channel":"C123","ts":"5000.1"}')
+        }
+        def surface = new HermeticSlackSurface(state.toPath().resolve('deliveries'), transport)
+        surface.crashAfterReceipt = true
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: config])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+
+        when:
+        calendarCycle(daemon, scheduler)
+
+        then:
+        sends == 1
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list().empty
+
+        when:
+        daemon.close()
+        scheduler = new ManualScheduler()
+        surface = new HermeticSlackSurface(state.toPath().resolve('deliveries'), transport)
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: config])
+        daemon = parts[0]
+        daemon.start() // receipt recovery is not delayed by the retry timestamp
+        calendarCycle(daemon, scheduler)
+
+        then:
+        sends == 1
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list()*.threadTs == ['5000.1']
+        daemon.statusSnapshot()['eight-day'].lastOccurrence.outcome == 'PUBLISHED'
+
+        cleanup:
+        daemon?.close()
+    }
+
+    private static class RangeCalendar extends InMemoryCalendarGateway {
+        List<Map> ranges = []
+        RangeCalendar() { super('Planned') }
+        @Override List<CalendarEvent> fetchEvents(Instant start, Instant end) {
+            ranges << [start: start, end: end]
+            super.fetchEvents(start, end)
+        }
+    }
+
+    def 'calendar multiweek lifecycle keeps separate horizons catches newest and survives restart and DST'() {
+        given:
+        File state = Files.createTempDirectory('calendar-lifecycle-').toFile()
+        def now = new AtomicReference<>(Instant.parse(first))
+        def scheduler = new ManualScheduler()
+        def surface = new InMemoryMessagingSurface()
+        def calendar = new RangeCalendar()
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()], calendar)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+
+        when:
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.proposals.size() == 2
+        surface.proposals*.metadata*.planningRun == ['eight-day', 'thirty-day']
+        calendar.ranges == [[start: now.get(), end: now.get().plusSeconds(192 * 3600)],
+                            [start: now.get(), end: now.get().plusSeconds(720 * 3600)]]
+        daemon.statusSnapshot()['eight-day'].nextCalendarRunAt == next
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list()*.status == ['ACTIVE', 'ACTIVE']
+
+        when: 'next week crosses DST, then the wall clock moves backwards'
+        now.set(Instant.parse(next))
+        calendarCycle(daemon, scheduler)
+        now.set(Instant.parse(first))
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.proposals.size() == 4
+        daemon.statusSnapshot()['eight-day'].nextCalendarRunAt == Instant.parse(next).plusSeconds(7 * 86400).toString()
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list().count { it.status == 'ACTIVE' } == 2
+
+        when: 'restart after three missed weeks admits only newest, not each missed Sunday'
+        daemon.close()
+        now.set(Instant.parse(later))
+        scheduler = new ManualScheduler()
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()], calendar)
+        daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler)
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.proposals.size() == 6
+        daemon.statusSnapshot()['eight-day'].skippedCount == 2
+        daemon.statusSnapshot()['thirty-day'].skippedCount == 2
+        daemon.statusSnapshot()['eight-day'].lastOccurrence.occurrence.label == latestLabel
+        calendar.upserts.empty && calendar.deletes.empty
+        parts[2].dueUpdates.empty && parts[2].deadlineUpdates.empty && parts[2].priorityUpdates.empty
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        first                  | next                   | later                  | latestLabel
+        '2027-03-07T10:37:00Z' | '2027-03-14T09:00:00Z' | '2027-04-05T12:00:00Z' | '2027-04-04T05:00'
+        '2027-10-31T09:37:00Z' | '2027-11-07T10:00:00Z' | '2027-11-29T12:00:00Z' | '2027-11-28T05:00'
+    }
+
+    def 'manual plan and thread replan preserve configurable calendar cadence and refuse stale approval'() {
+        given:
+        File state = Files.createTempDirectory('calendar-manual-').toFile()
+        def now = new AtomicReference<>(Instant.parse(start))
+        def scheduler = new ManualScheduler()
+        def surface = new InMemoryMessagingSurface()
+        def parts = build(state, now, surface, null, null, null, scheduler, null,
+            [daemon: weeklyDaemon(day, time, zone)])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler) // initial catch-up of the prior week
+
+        when:
+        def manual = daemon.runNow('eight-day')
+        daemon.handleEvent(new MessagingEvent(eventId: 'manual-replan', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', threadTs: manual.threadTs, messageTs: '2000.1', text: 'try again'))
+
+        then:
+        daemon.statusSnapshot()['eight-day'].nextCalendarRunAt == due
+        surface.replies.any { it.text?.contains('Revised proposal') }
+
+        when:
+        now.set(Instant.parse(due).minusSeconds(1))
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.proposals.size() == 3
+
+        when:
+        now.set(Instant.parse(due))
+        calendarCycle(daemon, scheduler)
+        daemon.handleEvent(new MessagingEvent(eventId: 'stale-approval', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', threadTs: manual.threadTs, messageTs: '2000.2', text: 'approve'))
+
+        then:
+        surface.proposals.size() == 5
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', manual.threadTs).status == 'SUPERSEDED'
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        day         | time    | zone               | start                  | due
+        'WEDNESDAY' | '19:45' | 'Asia/Kathmandu'   | '2027-03-09T14:00:00Z' | '2027-03-10T14:00:00Z'
+        'SUNDAY'    | '05:00' | 'America/New_York' | '2027-03-13T22:00:00Z' | '2027-03-14T09:00:00Z'
+    }
+
+    def 'restart retries exact prepared message with backoff while other run succeeds and manual publication waits'() {
+        given:
+        File state = Files.createTempDirectory('calendar-retry-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        def surface = new FlakySurface(remainingProposalFailures: 1)
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+
+        when:
+        calendarCycle(daemon, scheduler)
+        Map failed = daemon.statusSnapshot()['eight-day']
+        Map root = new JsonSlurper().parse(parts[5].deliveriesDir.resolve('calendar-runs.json').toFile()) as Map
+        Map prepared = root.revisions.values().find { it.config.name == 'eight-day' }.inFlight
+        daemon.runNow('eight-day')
+
+        then:
+        failed.retryAt == '2027-03-07T10:00:05Z'
+        failed.nextCalendarRunAt == '2027-03-14T09:00:00Z'
+        surface.delegate.proposals.size() == 1
+        surface.delegate.proposals[0].metadata.planningRun == 'thirty-day'
+
+        when:
+        daemon.close()
+        scheduler = new ManualScheduler()
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.delegate.proposals.size() == 1
+
+        when:
+        now.set(Instant.parse('2027-03-07T10:00:05Z'))
+        daemon.runNow('eight-day') // retain one pending manual trigger behind retry
+        daemon.handleEvent(new MessagingEvent(eventId: 'queued-command-replan', type: 'command', actorId: 'U1',
+            channelId: 'C123', threadTs: 'command.1', messageTs: 'command.2', text: 'replan eight-day'))
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.delegate.proposals.size() == 2
+        surface.delegate.proposals.last().toMap() == prepared.message
+        surface.delegate.replies.any { it.text?.contains('Revised proposal') }
+        scheduler.oneShot.last().delayMillis == 0L
+
+        when:
+        scheduler.oneShot.last().command.run()
+
+        then:
+        surface.delegate.proposals.size() == 3
+        surface.delegate.proposals.last().planId != prepared.message.planId
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'calendar receipt recovery completes supersession without another parent after conversation persistence fails'() {
+        given:
+        File state = Files.createTempDirectory('calendar-receipt-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        def surface = new InMemoryMessagingSurface()
+        int writes = 0
+        boolean fail = false
+        Path journalPath = state.toPath().resolve('deliveries/calendar-runs.json')
+        Path backupPath = journalPath.resolveSibling('calendar-runs.backup')
+        def store = new ConversationStore(state.toPath().resolve('deliveries/conversations'), { Map root ->
+            if (fail && ++writes == (failOnWrite == 3 ? 2 : failOnWrite)) {
+                if (failOnWrite != 3) throw new IOException('injected conversation crash boundary')
+                Files.move(journalPath, backupPath)
+                Files.createDirectory(journalPath) // conversation saves, but occurrence completion cannot persist
+            }
+        })
+        def parts = build(state, now, surface, null, null, null, scheduler, store, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler)
+        now.set(Instant.parse('2027-03-14T09:00:00Z'))
+        fail = true
+
+        when:
+        try { calendarCycle(daemon, scheduler) } catch (IOException ignored) { }
+        if (failOnWrite == 3) {
+            Files.delete(journalPath)
+            Files.move(backupPath, journalPath)
+        }
+        daemon.close()
+        scheduler = new ManualScheduler()
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.proposals.size() == 4
+        def records = new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list()
+        records.count { it.status == 'ACTIVE' } == 2
+        records.findAll { it.status == 'ACTIVE' }*.planId.toSet() == surface.proposals.drop(2)*.planId.toSet()
+        daemon.statusSnapshot()['eight-day'].lastOccurrence.outcome == 'PUBLISHED'
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        failOnWrite << [1, 2, 3]
+    }
+
+    def 'long publication permits bounded clock reevaluation and retains only newest successors for both due runs'() {
+        given:
+        File state = Files.createTempDirectory('calendar-long-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        def entered = new CountDownLatch(1)
+        def release = new CountDownLatch(1)
+        def delegate = new InMemoryMessagingSurface()
+        MessagingSurface surface = [start: { handler -> delegate.start(handler) },
+            publishProposal: { Message message ->
+                if (message.metadata.planningRun == 'eight-day') {
+                    entered.countDown()
+                    assert release.await(10, TimeUnit.SECONDS)
+                }
+                delegate.publishProposal(message)
+            }, reply: { a, b, c, d -> delegate.reply(a, b, c, d) },
+            setWorkingStatus: { a, b, c, d -> }, clearWorkingStatus: { a, b -> },
+            isConnected: { true }, close: { delegate.close() }] as MessagingSurface
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        daemon.evaluateCalendarRuns()
+        Thread worker = new Thread({ scheduler.oneShot[1].command.run() } as Runnable)
+        worker.start()
+        assert entered.await(5, TimeUnit.SECONDS)
+
+        when: 'suspend-like clock jump is observed while publication is still active'
+        now.set(Instant.parse('2027-03-29T12:00:00Z'))
+        scheduler.oneShot[0].command.run()
+
+        then:
+        scheduler.oneShot.size() == 4 // initial check, two admitted workers, one bounded recheck
+        scheduler.oneShot.last().delayMillis == 60_000L
+        daemon.statusSnapshot()['eight-day'].occurrence.label == '2027-03-07T05:00'
+        daemon.statusSnapshot()['thirty-day'].occurrence.label == '2027-03-07T05:00'
+        daemon.statusSnapshot()['eight-day'].pendingOccurrence.label == '2027-03-28T05:00'
+        daemon.statusSnapshot()['thirty-day'].pendingOccurrence.label == '2027-03-28T05:00'
+
+        when:
+        release.countDown()
+        worker.join(5000)
+        scheduler.oneShot[2].command.run()
+        calendarCycle(daemon, scheduler)
+
+        then:
+        !worker.alive
+        delegate.proposals.size() == 4
+        daemon.statusSnapshot()['eight-day'].skippedCount == 2
+        daemon.statusSnapshot()['thirty-day'].skippedCount == 2
+        parts[2].dueUpdates.empty && parts[3].upserts.empty
+
+        cleanup:
+        release?.countDown()
+        worker?.join(5000)
+        daemon?.close()
+    }
+
+    def 'calendar owner is obtained before provider startup and released on startup failure'() {
+        given:
+        File state = Files.createTempDirectory('calendar-owner-startup-').toFile()
+        def now = new AtomicReference<>(initial)
+        def scheduler = new ManualScheduler()
+        def firstSurface = new InMemoryMessagingSurface()
+        def first = build(state, now, firstSurface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])[0]
+        first.start()
+        def secondSurface = new InMemoryMessagingSurface()
+        def second = build(state, now, secondSurface, null, null, null, new ManualScheduler(), null, [daemon: weeklyDaemon()])[0]
+
+        when:
+        second.start()
+
+        then:
+        thrown(IllegalStateException)
+        !secondSurface.connected
+
+        when:
+        first.close()
+        MessagingSurface broken = [start: { handler -> throw new IllegalStateException('startup failure') }, close: { }] as MessagingSurface
+        def failed = build(state, now, broken, null, null, null, new ManualScheduler(), null, [daemon: weeklyDaemon()])[0]
+        failed.start()
+
+        then:
+        thrown(IllegalStateException)
+
+        when:
+        def finalDaemon = build(state, now, new InMemoryMessagingSurface(), null, null, null, new ManualScheduler(), null, [daemon: weeklyDaemon()])[0]
+        finalDaemon.start()
+        finalDaemon.close()
+
+        then:
+        noExceptionThrown()
+
+        cleanup:
+        first?.close()
+        second?.close()
+        failed?.close()
+        finalDaemon?.close()
+    }
+
+    def 'failed required preparation persistence publishes no unbound parent'() {
+        given:
+        File state = Files.createTempDirectory('calendar-prepare-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        def surface = new InMemoryMessagingSurface()
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        int before = scheduler.oneShot.size()
+        daemon.evaluateCalendarRuns()
+        Path path = parts[5].deliveriesDir.resolve('calendar-runs.json')
+        Path backup = path.resolveSibling('calendar-runs.backup')
+        Files.move(path, backup)
+        Files.createDirectory(path) // required atomic replacement now fails after preview, before send
+
+        when:
+        try { scheduler.oneShot[before].command.run() } catch (IOException ignored) { }
+
+        then:
+        surface.proposals.empty
+
+        when:
+        Files.delete(path)
+        Files.move(backup, path)
+        daemon.close()
+        scheduler = new ManualScheduler()
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler)
+
+        then:
+        surface.proposals.size() == 2
+
+        cleanup:
+        daemon?.close()
+    }
+
     def 'daemon configuration rejects malformed schedules regex and missing Socket Mode references'() {
         given:
         File state = Files.createTempDirectory('smartplanner-config-').toFile()

@@ -41,6 +41,18 @@ final class Message {
         new Builder()
     }
 
+    /** Exact publication intent, stable across JSON persistence and map key ordering. */
+    String payloadHash() {
+        java.security.MessageDigest.getInstance('SHA-256')
+            .digest(groovy.json.JsonOutput.toJson(canonicalPayload(toMap())).getBytes('UTF-8')).encodeHex().toString()
+    }
+
+    private static Object canonicalPayload(Object value) {
+        if (value instanceof Map) return new TreeMap(value.collectEntries { key, nested -> [(key.toString()): canonicalPayload(nested)] })
+        if (value instanceof Collection) return value.collect { canonicalPayload(it) }
+        value
+    }
+
     /**
      * Immutable copy with a different delivery idempotency key (and optional metadata merge).
      * Used by MessagingService to attach occurrence-scoped keys without mutating the rendered Message.

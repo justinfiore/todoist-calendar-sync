@@ -16,18 +16,23 @@ The installed application SHALL expose `planner-daemon` as the primary SmartPlan
 - **THEN** the application SHALL execute that bounded operation with the same authority and safety rules and then exit
 
 ### Requirement: Multiple planning horizons are independently configurable
-The daemon SHALL schedule one or more uniquely named planning runs. Each run SHALL have a positive configured planning horizon and periodicity, optional initial delay/run-on-startup behavior, bounded values, deterministic time-zone handling, and no overlapping execution for the same run.
+The daemon SHALL schedule one or more uniquely named planning runs. Each run SHALL have a positive configured elapsed Duration horizon and exactly one interval or weekly calendar trigger, bounded values, deterministic time-zone handling, and no overlapping execution for the same run. Interval runs SHALL retain optional initial delay/run-on-startup behavior and existing defaults. Calendar runs SHALL follow the `planning-run-calendar-scheduling` contract, rejecting interval/periodicity, initial-delay and run-on-startup fields by presence, even when false or null.
 
 #### Scenario: Multiple horizons become due
 - **WHEN** daily, weekly, and medium runs have different configured horizons and intervals
 - **THEN** each SHALL plan `[current time, current time plus its own horizon)` at its own due time and persist run identity with the plan
 
 #### Scenario: Same run is triggered while active
-- **WHEN** a periodic or Slack trigger arrives for a run already active or queued
+- **WHEN** an interval or manual Slack trigger arrives for a run already active or queued
 - **THEN** the daemon SHALL coalesce duplicate work to at most one pending trigger rather than overlap provider/state mutations
 
+#### Scenario: Calendar duplicate and manual work remain separate
+- **WHEN** a calendar occurrence is observed again during execution or retry
+- **THEN** it SHALL NOT queue an extra run for that occurrence, and manual plan/replan SHALL NOT consume or shift the calendar occurrence
+- **AND** fresh same-run publication SHALL wait behind unresolved scheduled publication while other runs remain independently eligible
+
 #### Scenario: Schedule configuration is invalid
-- **WHEN** a run name is blank/duplicate or a horizon/interval/delay is malformed, nonpositive, or outside documented bounds
+- **WHEN** a run name is blank/duplicate, a horizon/interval/delay is malformed or outside documented bounds, a required positive duration is nonpositive, or a calendar trigger is invalid or mixed with interval timing
 - **THEN** startup SHALL fail before provider calls or background threads begin
 
 ### Requirement: Every scheduled plan is proposed through the Messaging Surface

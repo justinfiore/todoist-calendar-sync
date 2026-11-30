@@ -135,6 +135,13 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
     }
 
     @Override
+    PublishedMessage publishScheduledProposal(Message message) {
+        requireConnected()
+        if (deliveryLedger == null) throw new IllegalStateException('Calendar publication requires a durable delivery ledger')
+        fromReceipt(durableSend(message, true))
+    }
+
+    @Override
     PublishedMessage reply(String channelId, String threadTs, String text, String idempotencyKey) {
         requireConnected()
         Message message = Message.builder()
@@ -231,16 +238,19 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         Response.builder().statusCode(503).body('SmartPlanner callback queue is full; retry this event.').build()
     }
 
-    private DeliveryReceipt durableSend(Message message) {
+    private DeliveryReceipt durableSend(Message message, boolean calendarPublication = false) {
         if (deliveryLedger == null) return outbound.send(message)
         Instant attempted = Instant.now()
+        Map metadata = [transport: 'slack_socket_mode']
+        if (calendarPublication) metadata.payloadHash = message.payloadHash()
         DeliveryReceipt pending = DeliveryReceipt.builder()
             .id("pending-${UUID.randomUUID()}").idempotencyKey(message.idempotencyKey)
             .kind(message.kind).destination(message.destination).planId(message.planId)
             .planVersion(message.planVersion).planHash(message.planHash).proposalId(message.proposalId)
-            .status('PENDING').attemptedAt(attempted).metadata([transport: 'slack_socket_mode'])
+            .status('PENDING').attemptedAt(attempted).metadata(metadata)
             .build()
-        def claim = deliveryLedger.tryClaimPending(message.idempotencyKey, pending)
+        def claim = calendarPublication ? deliveryLedger.tryClaimCalendarPublication(pending)
+            : deliveryLedger.tryClaimPending(message.idempotencyKey, pending)
         if (!claim.claimed) {
             if (claim.existing?.status == 'DELIVERED') return claim.existing
             throw new SlackSurfaceException("Delivery ${message.idempotencyKey} is not safely resendable: ${claim.reason}")
