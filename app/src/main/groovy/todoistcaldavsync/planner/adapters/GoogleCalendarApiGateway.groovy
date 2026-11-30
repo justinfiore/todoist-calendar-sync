@@ -150,7 +150,10 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         Set<String> candidates = candidateUids == null ? null :
             new HashSet<>(candidateUids.findAll { it }*.toString())
         Closure<Boolean> accepts = { String uid -> candidates == null ? !!uid : candidates.contains(uid) }
-        String cursor = state?.cursor?.toString()
+        // Routed projections are standalone resources. Expanding unrelated series can exhaust the page budget.
+        boolean unexpanded = candidates == null
+        // Existing cursors were issued for singleEvents=true. Rebootstrap only the provider cursor.
+        String cursor = unexpanded == (state?.googleUnexpanded == true) ? state?.cursor?.toString() : null
         Map<String, String> resourceUids = new LinkedHashMap<>()
         if (state?.resourceUids instanceof Map) {
             (state.resourceUids as Map).each { id, uid ->
@@ -167,7 +170,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         Set<String> seenTokens = new HashSet<>()
         int itemCount = 0
         for (int page = 0; page < maxPagesPerCalendar; page++) {
-            Map query = [singleEvents: 'true', maxResults: maxResultsPerPage.toString()]
+            Map query = [singleEvents: Boolean.toString(!unexpanded), maxResults: maxResultsPerPage.toString()]
             if (cursor) query.syncToken = cursor
             if (pageToken) query.pageToken = pageToken
             GatewayResponse response = sendReadWithRetry(eventsPath(calendar.id), query)
@@ -210,6 +213,8 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 }
                 Map nextState = new LinkedHashMap(state ?: [:])
                 nextState.cursor = nextSyncToken
+                if (unexpanded) nextState.googleUnexpanded = true
+                else nextState.remove('googleUnexpanded')
                 nextState.resourceUids = Collections.unmodifiableMap(resourceUids)
                 return [events: Collections.unmodifiableList(changed),
                         deleted: Collections.unmodifiableList(deleted),
