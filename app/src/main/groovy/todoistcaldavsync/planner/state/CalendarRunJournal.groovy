@@ -73,6 +73,8 @@ final class CalendarRunJournal implements AutoCloseable {
                     state.revisions[id] = [config: canonical, activatedAt: now.toString(),
                         terminal: null, skippedCount: 0, inFlight: null, pending: null,
                         predecessors: removedWork]
+                } else {
+                    state.revisions[id].predecessors = ((state.revisions[id].predecessors ?: []) + removedWork).unique()
                 }
             }
         }

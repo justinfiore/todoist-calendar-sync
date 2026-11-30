@@ -117,6 +117,41 @@ class CalendarRunJournalSpec extends Specification {
         edit << [[horizon: Duration.ofDays(9)], [name: 'renamed-run']]
     }
 
+    def 'restoring a historical revision still waits for unresolved renamed work'() {
+        given:
+        Instant first = Instant.parse('2027-03-07T10:00:00Z')
+        Instant later = Instant.parse('2027-03-14T09:00:00Z')
+        Map renamed = run + [name: 'renamed-run']
+        journal = new CalendarRunJournal(directory)
+        journal.activate([run], 'C123', first)
+        journal.admit([id()] as Set, first)
+        journal.edit { state ->
+            state.revisions[id()].terminal = '2027-03-07T05:00'
+            state.revisions[id()].inFlight = null
+        }
+        journal.activate([renamed], 'C123', first)
+        journal.admit([id(renamed)] as Set, first)
+
+        when:
+        journal.activate([run], 'C123', later)
+        journal.admit([id()] as Set, later)
+
+        then:
+        journal.snapshot().revisions[id()].terminal == '2027-03-07T05:00'
+        journal.snapshot().revisions[id()].inFlight == null
+        journal.snapshot().revisions[id()].pending.label == '2027-03-14T05:00'
+
+        when:
+        journal.edit { state ->
+            state.revisions[id(renamed)].terminal = '2027-03-07T05:00'
+            state.revisions[id(renamed)].inFlight = null
+        }
+        journal.admit([id()] as Set, later)
+
+        then:
+        journal.snapshot().revisions[id()].inFlight.occurrence.label == '2027-03-14T05:00'
+    }
+
     def 'a second owner is refused and close releases ownership without deleting state'() {
         given:
         journal = new CalendarRunJournal(directory)

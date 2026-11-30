@@ -124,11 +124,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     TodoistItemsPoller.POLL_INTERVAL.toMillis(), TimeUnit.MILLISECONDS)
             }
         } catch (Throwable failure) {
-            started.set(false)
-            scheduler.shutdownNow()
-            calendarTimer.shutdownNow()
-            try { surface.close() } catch (Throwable ignored) {}
-            calendarJournal?.close()
+            try { close() } catch (Throwable cleanupFailure) { failure.addSuppressed(cleanupFailure) }
             throw failure
         }
     }
@@ -1040,8 +1036,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private ConversationRecord latestForRun(String runName) {
         conversations.list().findAll { it.runName == runName }
-            .max { a, b -> (a.updatedAt <=> b.updatedAt) ?:
-                ((a.status != 'SUPERSEDED') <=> (b.status != 'SUPERSEDED')) }
+            .max { a, b -> ((a.status != 'SUPERSEDED') <=> (b.status != 'SUPERSEDED')) ?:
+                (a.updatedAt <=> b.updatedAt) }
     }
 
     private static Map validateOverrides(Plan plan, Map raw) {

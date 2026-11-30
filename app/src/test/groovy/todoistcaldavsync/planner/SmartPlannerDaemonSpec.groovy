@@ -1988,6 +1988,100 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon?.close()
     }
 
+    def 'delayed calendar publication remains current for named replan and manual supersession'() {
+        given:
+        File state = Files.createTempDirectory('calendar-current-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        def delegate = new InMemoryMessagingSurface()
+        MessagingSurface surface = [start: { handler -> delegate.start(handler) },
+            publishProposal: { Message message ->
+                now.set(now.get().plusSeconds(2))
+                delegate.publishProposal(message)
+            }, reply: { a, b, c, d -> delegate.reply(a, b, c, d) },
+            setWorkingStatus: { a, b, c, d -> }, clearWorkingStatus: { a, b -> },
+            isConnected: { true }, close: { delegate.close() }] as MessagingSurface
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        daemon.runNow('eight-day')
+        calendarCycle(daemon, scheduler)
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        def scheduled = store.list().find { it.runName == 'eight-day' && it.status == 'ACTIVE' }
+
+        when:
+        daemon.handleEvent(new MessagingEvent(eventId: 'delayed-replan', type: 'command', actorId: 'U1',
+            channelId: 'C123', threadTs: 'command.1', messageTs: 'command.2', text: 'replan eight-day'))
+
+        then:
+        delegate.replies.any { it.text?.contains('Replanned `eight-day`') }
+        store.find('C123', scheduled.threadTs).planId != scheduled.planId
+
+        when:
+        def manual = daemon.runNow('eight-day')
+        daemon.handleEvent(new MessagingEvent(eventId: 'delayed-stale-approval', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', threadTs: scheduled.threadTs, messageTs: '2000.1', text: 'approve'))
+
+        then:
+        store.list().findAll { it.runName == 'eight-day' && it.status == 'ACTIVE' }*.threadTs == [manual.threadTs]
+        store.find('C123', scheduled.threadTs).status == 'SUPERSEDED'
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'startup failure retains ownership until an already entered callback finishes'() {
+        given:
+        File state = Files.createTempDirectory('calendar-startup-callback-').toFile()
+        def now = new AtomicReference<>(initial)
+        def entered = new CountDownLatch(1)
+        def release = new CountDownLatch(1)
+        Thread callback
+        MessagingSurface surface = [start: { handler ->
+            callback = new Thread({ handler.accept(new MessagingEvent(eventId: 'startup-status', type: 'command',
+                actorId: 'U1', channelId: 'C123', threadTs: 'command.1', messageTs: 'command.2', text: 'status')) } as Runnable)
+            callback.start()
+            assert entered.await(5, TimeUnit.SECONDS)
+            throw new IllegalStateException('startup fails while a callback is sending')
+        }, reply: { a, b, c, d ->
+            entered.countDown()
+            assert release.await(10, TimeUnit.SECONDS)
+            new PublishedMessage(channelId: a, messageTs: '2000.1', threadTs: b)
+        }, setWorkingStatus: { a, b, c, d -> }, clearWorkingStatus: { a, b -> }, close: { }] as MessagingSurface
+        def parts = build(state, now, surface, null, null, null, new ManualScheduler(), null, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+
+        when:
+        daemon.start()
+
+        then:
+        thrown(IllegalStateException)
+        callback.alive
+
+        when:
+        new todoistcaldavsync.planner.state.CalendarRunJournal(parts[5].deliveriesDir)
+
+        then:
+        thrown(IllegalStateException)
+
+        when:
+        release.countDown()
+        callback.join(5000)
+
+        then:
+        !callback.alive
+        new spock.util.concurrent.PollingConditions(timeout: 5).eventually {
+            def probe = new todoistcaldavsync.planner.state.CalendarRunJournal(parts[5].deliveriesDir)
+            try { assert probe.snapshot().schemaVersion == 1 } finally { probe.close() }
+        }
+
+        cleanup:
+        release?.countDown()
+        callback?.join(5000)
+        daemon?.close()
+    }
+
     def 'calendar owner is obtained before provider startup and released on startup failure'() {
         given:
         File state = Files.createTempDirectory('calendar-owner-startup-').toFile()
