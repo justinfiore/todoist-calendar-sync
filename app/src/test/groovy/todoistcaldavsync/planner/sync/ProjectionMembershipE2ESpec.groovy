@@ -2130,6 +2130,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         thrown(RuntimeException)
         migration.status().stage == 'DELETION_APPROVED'
         mutations.size() == 1
+        MigrationState.readJson(migration.state.directory.resolve('state.json')).deletions.isEmpty()
+        MigrationState.readJson(migration.state.directory.resolve('deletions.json')).deletions.values().contains('unknown')
 
         when:
         migration.reconstruct()
@@ -2378,6 +2380,40 @@ class ProjectionMembershipE2ESpec extends Specification {
         where:
         damage << ['manifest drift', 'unauthorized actor', 'expired approval', 'missing backup', 'resource version drift',
             'account drift', 'routing drift', 'active sync', 'writer stop missing', 'undeclined manual edit']
+    }
+
+    def 'migration releases sync from verified calendar baselines without undoing newer Todoist edits'() {
+        given:
+        legacyEvents()
+        def migration = application(migrationRoot()).migration()
+        migration.inventory()
+        migration.approveDeletion(migrationApproval(migration))
+        migration.deleteApproved()
+        migration.reconstruct()
+        tasks.b.due.date = '2026-11-24T18:30:00Z'
+        Map event = events.values().find { it.id != 'appointment' }
+        String baselineVersion = event.etag
+        event.etag = '"human"'
+        int writes = mutations.size()
+        Map permission = migrationApproval(migration, 'release-sync')
+
+        when:
+        migration.release('sync', permission)
+
+        then:
+        thrown(IllegalStateException)
+        !migration.status().syncReleased
+
+        when:
+        event.etag = baselineVersion
+        Map result = migration.release('sync', permission)
+
+        then:
+        result.stage == 'VERIFIED'
+        result.syncReleased
+        mutations.size() == writes
+        tasks.b.due.date == '2026-11-24T18:30:00Z'
+        taskWrites.empty
     }
 
     def 'migration E2E withholds parity and rollback over newer human #edit'() {

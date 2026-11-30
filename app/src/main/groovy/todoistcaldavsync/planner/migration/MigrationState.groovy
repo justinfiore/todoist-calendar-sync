@@ -27,7 +27,28 @@ final class MigrationState {
             !(state.deletions instanceof Map) || !(state.created instanceof Map)) {
             throw new IllegalStateException('corrupt migration evidence; restore/reconcile, never reset')
         }
+        Path journalPath = directory.resolve('deletions.json')
+        if (Files.exists(journalPath, LinkOption.NOFOLLOW_LINKS)) {
+            Map journal = readJson(journalPath)
+            Set validKeys = state.manifest.candidates.collect { it.resource.destination + ':' + it.resource.id } as Set
+            if (journal.manifestHash != state.manifestHash || !(journal.deletions instanceof Map) ||
+                !journal.deletions.keySet().every { validKeys.contains(it) } ||
+                !journal.deletions.values().every { it in ['unknown', 'absent'] } ||
+                !state.deletions.every { key, value -> journal.deletions.containsKey(key) &&
+                    (value != 'absent' || journal.deletions[key] == 'absent') }) {
+                throw new IllegalStateException('invalid deletion journal; retain and reconcile evidence')
+            }
+            state.deletions = journal.deletions
+        }
         state
+    }
+
+    void recordDeletion(Map current, String identity, String outcome) {
+        if (!identity || !(outcome in ['unknown', 'absent'])) throw new IllegalArgumentException('invalid deletion outcome')
+        Map next = new LinkedHashMap(current.deletions as Map)
+        next[identity] = outcome
+        writeJson(directory.resolve('deletions.json'), [manifestHash: current.manifestHash, deletions: next])
+        current.deletions = next
     }
 
     void save(Map state) {

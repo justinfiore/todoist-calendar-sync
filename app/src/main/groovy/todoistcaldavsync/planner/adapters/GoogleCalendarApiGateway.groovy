@@ -29,8 +29,10 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.util.concurrent.ThreadLocalRandom
 import java.util.function.Function
 import java.util.function.Supplier
+import java.util.logging.Logger
 
 /**
  * Google Calendar v3 adapter behind the planner's provider-neutral calendar ports.
@@ -38,6 +40,7 @@ import java.util.function.Supplier
  * guarded again here even when composition also uses ManagedCalendarWriteGateway.
  */
 final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, CalendarChangeGateway, MigrationCalendarGateway {
+    private static final Logger LOG = Logger.getLogger(GoogleCalendarApiGateway.name)
     static final String DEFAULT_BASE_URL = 'https://www.googleapis.com/calendar/v3'
     static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(10)
     static final int DEFAULT_MAX_PAGES = 20
@@ -325,6 +328,56 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         }
     }
 
+    void verifyMigrationProjections(List<CalendarEvent> expected, List<CalendarEvent> absent = []) {
+        def uids = expected.collectEntries { [(it.uid): it] }
+        if (uids.size() != expected.size()) throw new IllegalStateException('duplicate projection baseline')
+        def byCalendar = (expected + absent).groupBy { requireManagedDestination(it.calendarName).id }
+        Set<String> seen = [] as Set
+        def mappings = calendars.unique(false) { it.id }
+        int completed = 0
+        LOG.info("Calendar parity: scanning ${mappings.size()} calendars for ${expected.size()} projections".toString())
+        mappings.each { CalendarMapping mapping ->
+            def byId = (byCalendar[mapping.id] ?: []).collectEntries { [(it.id): it] }
+            readAllPages(mapping, [showDeleted: 'false', fields:
+                'nextPageToken,items(id,iCalUID,status,extendedProperties/private/plannerUid,summary,description,start,end,transparency,updated,etag)']).each { Map row ->
+                if (row.status == 'cancelled') return
+                CalendarEvent exact = byId[row.id]
+                if (exact != null && absent.contains(exact)) throw new IllegalStateException('retired/cancelled resource blocks planning release')
+                Set<String> matches = ([row.iCalUID, managedUid(row)] as Set).findAll { uids.containsKey(it) } as Set<String>
+                if (exact != null) {
+                    ProjectionMetadata.requireUnchanged(exact, fromGoogleEvent(row, exact.calendarName, timezone))
+                    if (matches != ([exact.uid] as Set) || !seen.add(exact.uid)) throw new IllegalStateException('duplicate planner identity blocks migration parity')
+                } else if (matches || (calendars.any { it.id == mapping.id && managedCalendarNames.contains(it.name) } &&
+                    (ManagedEventIds.isPlannerUid(managedUid(row)) || ManagedEventIds.hasOwnershipMarker(row.description?.toString())))) {
+                    throw new IllegalStateException('unexplained planner projection/duplicate blocks migration parity')
+                }
+            }
+            completed++
+            LOG.info("Calendar parity: ${completed}/${mappings.size()} calendars scanned; ${seen.size()}/${expected.size()} projections verified".toString())
+        }
+        if (seen != uids.keySet()) throw new IllegalStateException('projection missing from live calendar parity')
+    }
+
+    @Override
+    void requireMigrationIdentitiesAbsent(List<Map> reviewed, Set<String> replacementUids) {
+        if (!reviewed && !replacementUids) return
+        Set<String> uids = reviewed*.uid as Set<String>
+        Map<String, Set<String>> idsByCalendar = reviewed.groupBy { it.destination }.collectEntries { destination, rows ->
+            [(requireManagedDestination(destination.toString()).id): rows*.id as Set<String>]
+        }
+        calendars.unique(false) { it.id }.each { CalendarMapping mapping ->
+            readAllPages(mapping, [showDeleted: 'false', fields: 'nextPageToken,items(id,iCalUID,status,extendedProperties/private/plannerUid)']).each { Map row ->
+                if (row.status == 'cancelled') return
+                if (idsByCalendar[mapping.id]?.contains(row.id) || uids.contains(row.iCalUID) || uids.contains(managedUid(row))) {
+                    throw new IllegalStateException('approved legacy deletion not verified absent; reconstruction/planning held')
+                }
+                if (replacementUids.contains(row.iCalUID) || replacementUids.contains(managedUid(row))) {
+                    throw new IllegalStateException('preexisting planner identity requires separate reconciliation')
+                }
+            }
+        }
+    }
+
     @Override
     Map readLegacyResource(String destination, String id) {
         CalendarMapping mapping = requireManagedDestination(destination)
@@ -578,12 +631,27 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
     }
 
     private GatewayResponse sendReadWithRetry(String path, Map query) {
-        GatewayResponse response
         for (int attempt = 1; attempt <= readAttempts; attempt++) {
-            response = send('GET', path, query, null, false)
-            if (!isRetryable(response.statusCode()) || attempt == readAttempts) return response
+            String problem
+            try {
+                GatewayResponse response = send('GET', path, query, null, false)
+                String reason = response.rateLimitReason()
+                if (attempt == readAttempts || !(response.statusCode() == 429 || response.statusCode() >= 500 || reason)) return response
+                problem = "HTTP ${response.statusCode()}${reason ? ' (' + reason + ')' : ''}"
+            } catch (GoogleCalendarGatewayException e) {
+                if (e.classification != 'TIMEOUT' || attempt == readAttempts) throw e
+                problem = 'timed out'
+            }
+            long delay = Math.min(30_000L, (1_000L << (attempt - 1)) + ThreadLocalRandom.current().nextLong(1_000L))
+            String readKind = path.endsWith('/events') ? 'event list' : 'event read'
+            LOG.warning("Google Calendar ${readKind} ${problem}; retry ${attempt + 1}/${readAttempts} in ${delay} ms".toString())
+            try {
+                Thread.sleep(delay)
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt()
+                throw new GoogleCalendarGatewayException('INTERRUPTED', 'Google Calendar read retry was interrupted', e)
+            }
         }
-        response
     }
 
     private GatewayResponse send(String method, String path, Map query, byte[] body, boolean mutation,
@@ -660,9 +728,10 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
 
     private void requireSuccess(GatewayResponse response, String operation) {
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            String classification = exceptionClassifier.apply(response.statusCode()) ?: 'HTTP_STATUS'
+            String reason = response.rateLimitReason()
+            String classification = reason ? 'RATE_LIMIT' : (exceptionClassifier.apply(response.statusCode()) ?: 'HTTP_STATUS')
             throw new GoogleCalendarGatewayException(classification,
-                "Google Calendar ${operation} failed with HTTP ${response.statusCode()}")
+                "Google Calendar ${operation} failed with HTTP ${response.statusCode()}${reason ? ' (' + reason + ')' : ''}")
         }
     }
 
@@ -773,7 +842,6 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
     private static String eventsPath(String calendarId) { "/calendars/${segment(calendarId)}/events" }
     private static String segment(String value) { URLEncoder.encode(value, StandardCharsets.UTF_8).replace('+', '%20') }
     private static String queryValue(String value) { URLEncoder.encode(value, StandardCharsets.UTF_8) }
-    private static boolean isRetryable(int status) { status == 429 || status >= 500 }
     private static int integerOption(Map options, String key, int defaultValue) {
         options[key] != null ? options[key] as int : defaultValue
     }
@@ -830,5 +898,18 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         GatewayResponse(int status, String content) { this.status = status; this.content = content }
         int statusCode() { status }
         String body() { content }
+
+        String rateLimitReason() {
+            if (!(status in [403, 429])) return null
+            try {
+                def errors = new JsonSlurper().parseText(content).error?.errors
+                if (errors instanceof List) {
+                    return errors.find { it instanceof Map && it.reason in ['rateLimitExceeded', 'userRateLimitExceeded'] }?.reason
+                }
+            } catch (RuntimeException ignored) {
+                // Error payloads are optional. An unknown 403 must not become retryable or count as absence.
+            }
+            null
+        }
     }
 }

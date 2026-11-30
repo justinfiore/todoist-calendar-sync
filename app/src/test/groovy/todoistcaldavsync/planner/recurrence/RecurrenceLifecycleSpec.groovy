@@ -277,6 +277,16 @@ class RecurrenceLifecycleSpec extends Specification {
         LifecycleSupport.fingerprint(drifted) != LifecycleSupport.fingerprint(original)
     }
 
+    def "recurring due supports Todoist GMT offset timezone without changing its tuple"() {
+        given:
+        def due = task([date: '2026-10-04T02:00:00Z', string: 'every day',
+            is_recurring: true, lang: 'en', timezone: 'GMT -5:00'], 0).todoistDue
+
+        expect:
+        due.localDate(ZoneId.of('America/New_York')).toString() == '2026-10-03'
+        due.syncTuple().timezone == 'GMT -5:00'
+    }
+
     def "marker codec preserves exact human prefix and canonical suffix without duplication"() {
         given:
         def codec = new LifecycleMarkerCodec()
@@ -295,6 +305,9 @@ class RecurrenceLifecycleSpec extends Specification {
         read.humanPrefix == human
         read.marker.completedCount == 1
         codec.read(codec.merge('', initialMarker)).status == MarkerStatus.VALID
+        codec.read('\n\n' + codec.merge('', initialMarker)).status == MarkerStatus.VALID
+        codec.read('human' + codec.merge('', initialMarker)).status == MarkerStatus.UNSAFE
+        codec.read(codec.merge('', initialMarker) + codec.merge('', initialMarker)).status == MarkerStatus.UNSAFE
         codec.read(encoded).marker.canonicalMap().keySet().toList() == [
             'schema_version', 'owner', 'task_id', 'completed_count', 'deadline_mode',
             'deadline_source', 'deadline_date', 'pending_legacy_source_date',
@@ -543,7 +556,7 @@ class RecurrenceLifecycleSpec extends Specification {
                     raw.labels = new ArrayList(mutation.labels)
                     labelWrites << new ArrayList(mutation.labels)
                 }
-                if (mutation.description != null) raw.description = mutation.description
+                if (mutation.description != null) raw.description = mutation.description.stripLeading()
                 new TodoistCommandResult(TodoistCommandState.COMMITTED, mutation.commandId)
             },
             fetchTask: { String ignored -> new LinkedHashMap(raw) }
