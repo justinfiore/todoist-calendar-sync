@@ -13,9 +13,11 @@ import java.nio.file.*
 import java.time.Duration
 import java.time.Instant
 import java.util.function.Supplier
+import java.util.logging.Logger
 
 /** Reviewed deletion-first handoff. This service has no Todoist mutation port or scheduler. */
 final class LegacyCalendarMigration {
+    private static final Logger LOG = Logger.getLogger(LegacyCalendarMigration.name)
     private final PlannerConfig config
     private final ProductionIntegrationConfig integration
     private final ApplicationStateStore store
@@ -168,12 +170,14 @@ final class LegacyCalendarMigration {
             verifyBackup(current)
             LegacyMigrationPermit permit = new LegacyMigrationPermit(state, current.manifestHash.toString(), 'delete', clock)
             // Preflight every surviving resource before the first dependent deletion.
+            LOG.info("Legacy purge preflight: ${current.manifest.candidates.size()} approved resources".toString())
             current.manifest.candidates.each { Map candidate ->
                 Map row = candidate.resource
                 Map live = legacy.readLegacyResource(row.destination.toString(), row.id.toString())
                 if (live == null && current.deletions[key(row)] in ['unknown', 'absent']) return
                 permit.requireUnchanged(row, live)
             }
+            LOG.info('Legacy purge preflight complete; reconciling the deletion journal')
             current.manifest.candidates.each { Map candidate ->
                 Map row = candidate.resource
                 String identity = key(row)
@@ -190,7 +194,7 @@ final class LegacyCalendarMigration {
                 }
                 state.recordDeletion(current, identity, 'absent')
             }
-            requireLegacyAbsent(current)
+            requireLegacyAbsent(current, true)
             current.stage = 'LEGACY_DELETED'; state.save(current)
             status()
         }
@@ -327,9 +331,9 @@ final class LegacyCalendarMigration {
         store.withMutationLock {
             Map current = requireState(['LEGACY_DELETED', 'RECONSTRUCTING'])
             requireHeldWriters(current.approval as Map)
-            requireLegacyAbsent(current)
             if (current.stage == 'LEGACY_DELETED') {
                 List<Map> fresh = todoist.fetchTasks()
+                LOG.info("Reconstruction preflight: evaluating routing for ${fresh.size()} tasks".toString())
                 current.reconstructionTasks = fresh
                 current.skipped = []
                 fresh.each { Map raw ->
@@ -339,18 +343,21 @@ final class LegacyCalendarMigration {
                         current.skipped << [taskId: task.id, reason: task.todoistDue == null ? 'unscheduled' :
                             (config.routing.includes(task) ? 'unroutable' : 'ineligible')]
                     } else {
-                        if (calendar.findEventByUid(event.uid) != null) throw new IllegalStateException('preexisting planner identity requires separate reconciliation')
                         event = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(event) +
                             [id: calendar.newProjectionResourceId(event.calendarName, event.uid)])
                         current.created[key([destination: event.calendarName, id: event.id])] =
                             [target: ProjectionMetadata.eventMap(event), outcome: 'pending', taskId: task.id]
                     }
                 }
+                requireLegacyAbsent(current, true, current.created.values().collect { it.target.uid } as Set<String>)
                 current.stage = 'RECONSTRUCTING'; state.save(current)
+            } else {
+                requireLegacyAbsent(current, true)
             }
             requireTasksUnchanged(current.reconstructionTasks as List<Map>)
+            LOG.info("Reconstruction: ${current.created.size()} targets, ${current.skipped.size()} skipped".toString())
+            int completed = 0
             current.created.each { String identity, Map row ->
-                requireLegacyAbsent(current)
                 requireHeldWriters(current.approval as Map)
                 requireTasksUnchanged(current.reconstructionTasks as List<Map>)
                 CalendarEvent target = ProjectionMetadata.eventFromMap(row.target as Map)
@@ -361,7 +368,6 @@ final class LegacyCalendarMigration {
                     ProjectionMetadata.requireUnchanged(live, calendar.findEventByUid(target.uid))
                 } else {
                     if (live != null) throw new IllegalStateException('unexpected reconstruction resource; preserve human edit')
-                    if (calendar.findEventByUid(target.uid) != null) throw new IllegalStateException('reconstruction identity collision')
                     row.outcome = 'unknown'; state.save(current)
                     live = calendar.createProjection(target)
                 }
@@ -369,7 +375,10 @@ final class LegacyCalendarMigration {
                     throw new IllegalStateException('reconstruction readback mismatch')
                 }
                 row.event = ProjectionMetadata.eventMap(live); row.outcome = 'verified'; state.save(current)
+                completed++
+                LOG.info("Reconstruction: ${completed}/${current.created.size()} targets verified".toString())
             }
+            requireLegacyAbsent(current, true)
             requireTasksUnchanged(current.reconstructionTasks as List<Map>)
             status()
         }
@@ -391,10 +400,19 @@ final class LegacyCalendarMigration {
     /** Release is permission, not a config/service toggle. Normal apply approval remains mandatory. */
     Map release(String authority, Map approval) {
         store.withMutationLock {
-            Map current = requireState(['VERIFIED'])
             if (!(authority in ['sync', 'planning'])) throw new IllegalArgumentException('release sync or planning separately')
+            boolean legacySync = authority == 'sync' && !dateMarkerUpgrade
+            Map current = requireState(legacySync ? ['RECONSTRUCTING', 'VERIFIED'] : ['VERIFIED'])
             requireApproval(current, approval, 'release-' + authority, current.manifestHash.toString())
-            parity(current)
+            if (legacySync && current.syncReleased != true) {
+                requireNoPendingOperations()
+                // Keep the verified calendar as the common baseline so sync sees newer Todoist edits.
+                parity(current, false)
+                store.commitProjections(current.created.values().collect { ProjectionMetadata.eventFromMap(it.event as Map) })
+                current.stage = 'VERIFIED'; current.verifiedAt = clock.get().toString()
+            } else {
+                parity(current)
+            }
             if (authority == 'sync') { current.syncReleased = true; current.syncReleaseApproval = approval }
             else {
                 if (current.syncReleased != true) throw new IllegalStateException('normal sync release must precede planning release')
@@ -507,7 +525,7 @@ final class LegacyCalendarMigration {
         }
     }
 
-    private void parity(Map current) {
+    private void parity(Map current, boolean requireUnchangedTodoist = true) {
         if (dateMarkerUpgrade) {
             requireNoPendingOperations()
             if (current.syncReleased == true) { verifySyncedParity(); return }
@@ -526,7 +544,7 @@ final class LegacyCalendarMigration {
         }
         requireLegacyAbsent(current)
         if (current.syncReleased == true) { verifySyncedParity(); return }
-        requireTasksUnchanged(current.reconstructionTasks as List<Map>)
+        if (requireUnchangedTodoist) requireTasksUnchanged(current.reconstructionTasks as List<Map>)
         Map expected = [:]
         (current.reconstructionTasks as List<Map>).each { Map raw ->
             CalendarEvent event = new RoutedProjections(config, calendar).fromTask(normalize(raw))
@@ -538,9 +556,15 @@ final class LegacyCalendarMigration {
             }
         }
         if (expected.keySet() != current.created.keySet()) throw new IllegalStateException('reconstruction coverage mismatch')
-        current.created.each { String identity, Map row ->
+        List<CalendarEvent> baselines = current.created.collect { String identity, Map row ->
             if (row.outcome != 'verified' || row.target != expected[identity]) throw new IllegalStateException('reconstruction incomplete')
-            CalendarEvent baseline = ProjectionMetadata.eventFromMap(row.event as Map)
+            ProjectionMetadata.eventFromMap(row.event as Map)
+        }
+        if (calendar instanceof GoogleCalendarApiGateway) {
+            calendar.verifyMigrationProjections(baselines)
+            return
+        }
+        baselines.each { CalendarEvent baseline ->
             ProjectionMetadata.requireUnchanged(baseline, calendar.readResource(baseline.calendarName, baseline.id))
             ProjectionMetadata.requireUnchanged(baseline, calendar.findEventByUid(baseline.uid))
         }
@@ -568,15 +592,14 @@ final class LegacyCalendarMigration {
         }
         Map records = store.loadProjections()
         Set<String> covered = [] as Set
+        List<CalendarEvent> active = [], absent = []
         records.each { String identity, Map record ->
             CalendarEvent baseline = ProjectionMetadata.eventFromMap(record.event as Map)
-            CalendarEvent live = calendar.readResource(baseline.calendarName, baseline.id)
             if (record.status in ['retired', 'cancelled']) {
-                if (live != null) throw new IllegalStateException('retired/cancelled resource blocks planning release')
+                absent << baseline
                 return
             }
-            ProjectionMetadata.requireUnchanged(baseline, live)
-            ProjectionMetadata.requireUnchanged(baseline, calendar.findEventByUid(baseline.uid))
+            active << baseline
             Map metadata = ProjectionMetadata.read(baseline).value
             if (metadata.routingFingerprint != config.routing.fingerprint) throw new IllegalStateException('synced routing mismatch')
             if (record.status == 'historical') return
@@ -590,6 +613,20 @@ final class LegacyCalendarMigration {
             }
         }
         if (covered != expected.keySet()) throw new IllegalStateException('fresh projection coverage incomplete')
+        if (calendar instanceof GoogleCalendarApiGateway) {
+            calendar.verifyMigrationProjections(active, absent)
+            requireTasksUnchanged(fresh)
+            return
+        }
+        absent.each { CalendarEvent baseline ->
+            if (calendar.readResource(baseline.calendarName, baseline.id) != null) {
+                throw new IllegalStateException('retired/cancelled resource blocks planning release')
+            }
+        }
+        active.each { CalendarEvent baseline ->
+            ProjectionMetadata.requireUnchanged(baseline, calendar.readResource(baseline.calendarName, baseline.id))
+            ProjectionMetadata.requireUnchanged(baseline, calendar.findEventByUid(baseline.uid))
+        }
         legacy.inventoryLegacyResources().each { Map row ->
             if (row?.event && (ManagedEventIds.isPlannerUid(row.event.uid?.toString()) ||
                 ManagedEventIds.hasOwnershipMarker(row.event.description?.toString())) &&
@@ -639,14 +676,14 @@ final class LegacyCalendarMigration {
         }) throw new IllegalStateException('pending operation blocks migration')
     }
 
-    private void requireLegacyAbsent(Map current) {
-        current.manifest.candidates.each { Map candidate ->
-            Map row = candidate.resource
-            if (current.deletions[key(row)] != 'absent' || legacy.readLegacyResource(row.destination.toString(), row.id.toString()) != null ||
-                calendar.findEventByUid(row.uid.toString()) != null) {
-                throw new IllegalStateException('approved legacy deletion not verified absent; reconstruction/planning held')
-            }
+    private void requireLegacyAbsent(Map current, boolean reportProgress = false, Set<String> replacementUids = Collections.emptySet()) {
+        List<Map> reviewed = current.manifest.candidates*.resource
+        if (!reviewed.every { current.deletions[key(it)] == 'absent' }) {
+            throw new IllegalStateException('approved legacy deletion not verified absent; reconstruction/planning held')
         }
+        if (reportProgress) LOG.info("Checking absence of ${reviewed.size()} reviewed legacy resources and ${replacementUids.size()} fresh replacement identities".toString())
+        legacy.requireMigrationIdentitiesAbsent(reviewed, replacementUids)
+        if (reportProgress) LOG.info("Legacy absence verified: ${reviewed.size()}/${reviewed.size()}".toString())
     }
 
     private void requireTasksUnchanged(List<Map> expected) {

@@ -338,6 +338,18 @@ final class CalDavHttpGateway implements ProjectionCalendarGateway, CalendarChan
     }
 
     @Override
+    void requireMigrationIdentitiesAbsent(List<Map> reviewed, Set<String> replacementUids) {
+        reviewed.each { Map row ->
+            if (readLegacyResource(row.destination.toString(), row.id.toString()) != null || findEventByUid(row.uid.toString()) != null) {
+                throw new IllegalStateException('approved legacy deletion not verified absent; reconstruction/planning held')
+            }
+        }
+        if (replacementUids.any { findEventByUid(it) != null }) {
+            throw new IllegalStateException('preexisting planner identity requires separate reconciliation')
+        }
+    }
+
+    @Override
     Map readLegacyResource(String destination, String id) {
         CalendarEndpoint endpoint = requireManagedDestination(destination)
         URI uri = URI.create(id)

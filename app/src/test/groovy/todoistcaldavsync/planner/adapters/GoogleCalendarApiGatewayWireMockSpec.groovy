@@ -294,6 +294,54 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         503    | 'SERVER_ERROR'
     }
 
+    def 'bulk legacy absence checks every page and detects a moved identity outside managed calendars'() {
+        given:
+        String output = '/calendar/v3/calendars/output-id/events'
+        String blockers = '/calendar/v3/calendars/blocker%2Fid/events'
+        server.stubFor(get(urlPathEqualTo(output)).willReturn(okJson(eventsResponse([
+            [id: 'old-id', iCalUID: 'legacy-uid', status: 'cancelled']]))))
+        server.stubFor(get(urlPathEqualTo(blockers)).withQueryParam('pageToken', absent())
+            .willReturn(okJson(eventsResponse([], 'next'))))
+        server.stubFor(get(urlPathEqualTo(blockers)).withQueryParam('pageToken', equalTo('next'))
+            .willReturn(okJson(eventsResponse([collision]))))
+
+        when:
+        gateway().requireMigrationIdentitiesAbsent([[destination: 'Output', id: 'old-id', uid: 'legacy-uid']], replacements as Set)
+
+        then:
+        def failure = thrown(IllegalStateException)
+        failure.message.contains(expected)
+        server.verify(3, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.+/events'))
+            .withQueryParam('showDeleted', equalTo('false')).withQueryParam('iCalUID', absent()))
+        noMutations()
+
+        where:
+        collision                                                                               | replacements   | expected
+        [id: 'new-id', iCalUID: 'legacy-uid']                                                    | []             | 'legacy deletion'
+        [id: 'new-id', iCalUID: 'other-uid', extendedProperties: [private: [plannerUid: 'next']]] | ['next']       | 'preexisting planner identity'
+    }
+
+    def 'batched projection parity rejects #problem without writes'() {
+        given:
+        def event = timed('projection', ManagedEventIds.uidForBlock('audit'), 'Scheduled work',
+            '2026-08-14T13:00:00Z', '2026-08-14T13:30:00Z')
+        def expected = GoogleCalendarApiGateway.fromGoogleEvent(event, 'Output', ZoneId.of('UTC'))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events'))
+            .willReturn(okJson(eventsResponse([]))))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/blocker%2Fid/events'))
+            .willReturn(okJson(eventsResponse(problem == 'wrong calendar' ? [event] : []))))
+
+        when:
+        gateway().verifyMigrationProjections([expected])
+
+        then:
+        thrown(IllegalStateException)
+        noMutations()
+
+        where:
+        problem << ['missing projection', 'wrong calendar']
+    }
+
     def 'legacy event read retries a rate-limit 403 but never treats a forbidden 403 as absence'() {
         given:
         String path = '/calendar/v3/calendars/output-id/events/deleted-event'
