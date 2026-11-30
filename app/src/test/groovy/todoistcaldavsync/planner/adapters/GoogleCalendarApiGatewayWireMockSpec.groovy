@@ -294,6 +294,47 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         503    | 'SERVER_ERROR'
     }
 
+    def 'legacy event read retries a rate-limit 403 but never treats a forbidden 403 as absence'() {
+        given:
+        String path = '/calendar/v3/calendars/output-id/events/deleted-event'
+        server.stubFor(get(urlPathEqualTo(path)).inScenario('recovering read')
+            .whenScenarioStateIs('Started').willSetStateTo('retry')
+            .willReturn(aResponse().withStatus(403).withBody('{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}')))
+        server.stubFor(get(urlPathEqualTo(path)).inScenario('recovering read').whenScenarioStateIs('retry')
+            .willReturn(aResponse().withStatus(410)))
+
+        expect:
+        gateway(readAttempts: 2).readLegacyResource('Output', 'deleted-event') == null
+        server.verify(2, getRequestedFor(urlPathEqualTo(path)))
+
+        when:
+        server.resetAll()
+        server.stubFor(get(urlPathEqualTo(path)).willReturn(aResponse().withStatus(403)
+            .withBody('{"error":{"errors":[{"reason":"forbidden"}]}}')))
+        gateway(readAttempts: 2).readLegacyResource('Output', 'deleted-event')
+
+        then:
+        def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        failure.classification == 'AUTHORIZATION'
+        server.verify(1, getRequestedFor(urlPathEqualTo(path)))
+        noMutations()
+    }
+
+    def 'a timed-out Google read can recover without replaying any writes'() {
+        given:
+        String path = '/calendar/v3/calendars/output-id/events/deleted-event'
+        server.stubFor(get(urlPathEqualTo(path)).inScenario('timeout')
+            .whenScenarioStateIs('Started').willSetStateTo('recovered')
+            .willReturn(aResponse().withStatus(410).withFixedDelay(1500)))
+        server.stubFor(get(urlPathEqualTo(path)).inScenario('timeout').whenScenarioStateIs('recovered')
+            .willReturn(aResponse().withStatus(410)))
+
+        expect:
+        gateway(timeout: Duration.ofMillis(500), readAttempts: 2).readLegacyResource('Output', 'deleted-event') == null
+        server.verify(2, getRequestedFor(urlPathEqualTo(path)))
+        noMutations()
+    }
+
     def "owned upsert creates on the managed calendar with Google event fields"() {
         given:
         String uid = ManagedEventIds.uidForBlock('block-create')
