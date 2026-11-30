@@ -78,7 +78,7 @@ Supported learning SHALL be allowed to favor adjacent or bundled placements base
 - **AND** reservation SHALL evaluate member timing and split fallback consistently with actual placement
 
 ### Requirement: Grouping evidence distinguishes explicit feedback and tentative separation
-Explicit human grouping or ungrouping feedback SHALL provide positive or negative evidence respectively, with fresh weight 1.0 for selected tasks and 0.5 for eligible similar-task patterns. A verified move out of a group positively attributed to the human SHALL provide tentative task-specific negative evidence of fresh weight 0.5 for the moved task and former group members, without generalization. Negative evidence SHALL discourage rather than prohibit grouping. Similarity matching criteria remain an open owner decision and SHALL be resolved before implementing generalized matching.
+Explicit human grouping or ungrouping feedback SHALL provide positive or negative evidence respectively, with fresh weight 1.0 for selected tasks and 0.5 for eligible similar-task patterns. A shared project OR a shared configured characteristic SHALL suffice for similarity, even when both fields are available. A verified move out of a group positively attributed to the human SHALL provide tentative task-specific negative evidence of fresh weight 0.5 for the moved task and former group members, without generalization. Negative evidence SHALL discourage rather than prohibit grouping.
 
 #### Scenario: Explicit feedback is not plan approval
 - **WHEN** an authorized human explicitly requests grouping or ungrouping identified tasks with collection enabled
@@ -102,6 +102,11 @@ Explicit human grouping or ungrouping feedback SHALL provide positive or negativ
 - **WHEN** distinct explicit actions contribute to both selected-task and eligible generalized patterns
 - **THEN** each fresh action SHALL contribute 1.0 and 0.5 respectively before decay
 - **AND** each directional pattern SHALL meet the decayed threshold independently without duplicate counting within that pattern
+
+#### Scenario: Either similarity match is sufficient
+- **WHEN** tasks share a project but not a configured characteristic, or share a configured characteristic but belong to different projects
+- **THEN** either match SHALL make the corresponding similar-task pattern eligible for generalized grouping feedback
+- **AND** sharing both SHALL NOT count the same action twice in a pattern or give the tasks a shared project identity
 
 ### Requirement: Supported learning can outweigh soft preferences but not timing rules
 Sufficiently supported learning SHALL be allowed to outweigh configured energy and focus preferences, rather than only break ties. Learning alone SHALL NOT relax an explicit timing category. Deadline-driven timing exceptions SHALL remain available under the separate timing policy.
