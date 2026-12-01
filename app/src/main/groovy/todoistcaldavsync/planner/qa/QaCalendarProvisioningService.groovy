@@ -9,6 +9,8 @@ import todoistcaldavsync.planner.oauth.GoogleOAuthCredentialService
 import todoistcaldavsync.planner.oauth.GoogleOAuthScopes
 import todoistcaldavsync.planner.oauth.GoogleOAuthStoreIsolation
 import todoistcaldavsync.planner.oauth.PrivateFileGoogleOAuthTokenStore
+import todoistcaldavsync.planner.observability.HttpDispatchObserver
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.net.URI
 import java.net.URLEncoder
@@ -150,8 +152,20 @@ final class QaCalendarProvisioningService {
     }
 
     private Map request(String method, String path, Map query, Map body) {
-        String token = tokenSupplier.get()?.trim()
-        if (!token) throw new IllegalStateException('QA Google OAuth credential is unavailable')
+        String token
+        try { token = tokenSupplier.get()?.trim() }
+        catch (Exception e) {
+            HttpDispatchObserver.notePreDispatch('google_calendar')
+            throw new IllegalStateException('QA Google OAuth credential is unavailable')
+        }
+        if (!token) {
+            HttpDispatchObserver.notePreDispatch('google_calendar')
+            throw new IllegalStateException('QA Google OAuth credential is unavailable')
+        }
+        boolean opened = RunDiagnostics.current() == null
+        RunDiagnostics.Scope scope = opened ? RunDiagnostics.shared().open(kind: 'qa_provisioning', trigger: 'operator') : RunDiagnostics.current()
+        HttpDispatchObserver observer = HttpDispatchObserver.begin('google_calendar',
+            method == 'POST' && path == 'calendars' ? 'calendar_create' : 'calendar_list', 'none', false)
         String suffix = query.collect { key, value ->
             URLEncoder.encode(key.toString(), StandardCharsets.UTF_8) + '=' +
                 URLEncoder.encode(value.toString(), StandardCharsets.UTF_8)
@@ -164,14 +178,19 @@ final class QaCalendarProvisioningService {
             .method(method, HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(body), StandardCharsets.UTF_8))
         try {
             def response = client.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+            observer?.headers(response.statusCode(), response.headers(), null)
             if (response.body().length > MAX_RESPONSE_BYTES) throw new IllegalStateException('Google Calendar response exceeded the size bound')
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                observer?.failure(response.statusCode(), 'http_status')
                 throw new IllegalStateException("Google Calendar QA operation failed with HTTP ${response.statusCode()}")
             }
+            observer?.success(response.statusCode())
             def parsed = response.body().length ? new JsonSlurper().parse(response.body()) : [:]
             if (!(parsed instanceof Map)) throw malformed()
+            if (opened) scope.finishWork(false)
             parsed as Map
         } catch (InterruptedException e) {
+            if (opened) scope.end('interrupted', 'interrupted', scope.phase)
             Thread.currentThread().interrupt()
             throw new IllegalStateException('Google Calendar QA operation was interrupted')
         } catch (IllegalStateException e) {

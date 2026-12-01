@@ -16,6 +16,7 @@ import todoistcaldavsync.planner.ai.XaiDeviceOAuthAdapter
 import todoistcaldavsync.planner.ai.*
 import todoistcaldavsync.planner.apply.PlanApplier
 import todoistcaldavsync.planner.migration.LegacyCalendarMigration
+import todoistcaldavsync.planner.observability.RunDiagnostics
 import todoistcaldavsync.planner.migration.MigrationState
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.*
@@ -252,9 +253,21 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
 
     /** Deterministic preview with conversation-scoped, non-persisted planning overrides. */
     Plan preview(Instant rangeStart, Instant rangeEnd, String previousPlanId, Map overrides) {
-        List<Task> tasks = applyTemporaryOverrides(normalizedEligibleTasks(), overrides ?: [:])
-        List<CalendarEvent> events = calendarRead.fetchEvents(rangeStart, rangeEnd)
+        RunDiagnostics.Scope scope = RunDiagnostics.current()
+        List<Task> tasks = inPhase(scope, 'todoist_input_read') {
+            applyTemporaryOverrides(normalizedEligibleTasks(), overrides ?: [:])
+        }
+        List<CalendarEvent> events = inPhase(scope, 'calendar_input_read') {
+            calendarRead.fetchEvents(rangeStart, rangeEnd)
+        }
         propose(tasks, events, rangeStart, rangeEnd, previousPlanId, overrides ?: [:], clock.get(), [])
+    }
+
+    private static <T> T inPhase(RunDiagnostics.Scope scope, String phase, Closure<T> action) {
+        if (scope == null) return action.call()
+        T value = null
+        scope.phase(phase) { value = action.call() }
+        value
     }
 
     private Plan propose(List<Task> tasks, List<CalendarEvent> events, Instant rangeStart, Instant rangeEnd,
@@ -268,8 +281,10 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         Map routed = null
         List<Task> proposalTasks = tasks
         if (plannerConfig.routing != null) {
-            List<Task> inventory = todoistRead.fetchTasks().collect {
-                Task.fromTodoistMap(it, plannerConfig.durationResolver, plannerConfig.manualLabel, plannerConfig.timezone)
+            List<Task> inventory = inPhase(RunDiagnostics.current(), 'todoist_input_read') {
+                todoistRead.fetchTasks().collect {
+                    Task.fromTodoistMap(it, plannerConfig.durationResolver, plannerConfig.manualLabel, plannerConfig.timezone)
+                }
             }
             Set<String> requested = tasks*.id as Set
             tasks = applyTemporaryOverrides(inventory.findAll {
@@ -283,19 +298,23 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             classified = routed.events as List<CalendarEvent>
             previous = routed.previous as Plan
         }
-        def availability = new AvailabilityCalculator(plannerConfig).calculate(rangeStart, rangeEnd, classified)
+        RunDiagnostics.Scope scope = RunDiagnostics.current()
+        def availability = inPhase(scope, 'availability_weather') {
+            def calculated = new AvailabilityCalculator(plannerConfig).calculate(rangeStart, rangeEnd, classified)
+            calculated
+        }
         WeatherForecast forecast = null
         if (plannerConfig.weather.enabled) {
             try {
-                forecast = weatherGateway().fetchForecast(rangeStart, rangeEnd)
+                forecast = inPhase(scope, 'availability_weather') { weatherGateway().fetchForecast(rangeStart, rangeEnd) }
             } catch (OpenMeteoWeatherGateway.WeatherGatewayException ignored) {
-                // Represent provider unavailability as missing forecast data so the
-                // deterministic evaluator applies the configured fallback policy.
                 forecast = null
             }
         }
-        Plan plan = new DeterministicScheduler(plannerConfig).propose(
-            tasks, availability.slots, rangeStart, rangeEnd, now, previous, frozen, forecast)
+        Plan plan = inPhase(scope, 'plan_build') {
+            new DeterministicScheduler(plannerConfig).propose(
+                tasks, availability.slots, rangeStart, rangeEnd, now, previous, frozen, forecast)
+        }
         if (routed != null || explanations) {
             List<ScheduledBlock> retained = routed?.retained ?: []
             List<PlanChange> kept = retained.collectMany { ScheduledBlock block ->
@@ -321,7 +340,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             plan = builder.build()
             if (routed != null) plan = builder.humanDiff(PlanDiffFormatter.toMarkdown(plan, plannerConfig.timezone)).build()
         }
-        planStore.save(plan)
+        inPhase(RunDiagnostics.current(), 'plan_persist') { planStore.save(plan) }
         return plan
     }
 

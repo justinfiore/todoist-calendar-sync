@@ -2,6 +2,8 @@ package todoistcaldavsync.planner.adapters
 
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import todoistcaldavsync.planner.observability.HttpDispatchObserver
+import todoistcaldavsync.planner.observability.RunDiagnostics
 import todoistcaldavsync.planner.recurrence.TodoistDue
 
 import java.net.URI
@@ -66,11 +68,11 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
 
     @Override
     List<Map> fetchTasks() {
-        List<Map> tasks = fetchCollection('/tasks')
+        List<Map> tasks = fetchCollection('/tasks', 'tasks_list')
         if (!includeProjectNames || tasks.isEmpty()) {
             return immutableCopies(tasks)
         }
-        Map<String, String> projects = fetchCollection('/projects').collectEntries { Map p ->
+        Map<String, String> projects = fetchCollection('/projects', 'projects_list').collectEntries { Map p ->
             p.id != null ? [(p.id.toString()): (p.name ?: '').toString()] : [:]
         }
         return immutableCopies(tasks.collect { Map task ->
@@ -84,7 +86,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
 
     @Override
     Map fetchAccountIdentity() {
-        GatewayResponse response = sendReadWithRetry('/user', null)
+        GatewayResponse response = sendReadWithRetry('/user', null, 'account_get')
         requireSuccess(response, 'read authenticated Todoist identity')
         def parsed = parseJson(response.body(), 'user')
         if (!(parsed instanceof Map) || !parsed.id || !parsed.email) {
@@ -96,7 +98,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
     @Override
     Map fetchTask(String taskId) {
         if (!taskId) throw new IllegalArgumentException('taskId is required')
-        GatewayResponse response = sendReadWithRetry("/tasks/${segment(taskId)}", null)
+        GatewayResponse response = sendReadWithRetry("/tasks/${segment(taskId)}", null, 'task_get')
         if (response.statusCode() == 404) return null
         requireSuccess(response, 'read task')
         Object parsed = parseJson(response.body(), 'task')
@@ -155,7 +157,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         }
         // Intentionally exactly one allowed field. Do not add deadline here.
         byte[] body = JsonOutput.toJson([due_datetime: dueDateTimeIso]).getBytes(StandardCharsets.UTF_8)
-        GatewayResponse response = send('POST', "/tasks/${segment(taskId)}", null, body)
+        GatewayResponse response = send('POST', "/tasks/${segment(taskId)}", null, body, 'task_due_update')
         requireSuccess(response, 'update task due')
     }
 
@@ -199,46 +201,62 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
             response = sendSyncForm([commands: JsonOutput.toJson([command])], true)
         } catch (TodoistGatewayException e) {
             if (e.classification == 'AMBIGUOUS_WRITE') {
+                RunDiagnostics.current()?.noteCommand('ambiguous')
                 return new TodoistCommandResult(TodoistCommandState.AMBIGUOUS, commandId)
             }
             throw e
         }
         if (!(response.sync_status instanceof Map) || !response.sync_status.containsKey(commandId)) {
+            RunDiagnostics.current()?.noteCommand('ambiguous')
             return new TodoistCommandResult(TodoistCommandState.AMBIGUOUS, commandId)
         }
         Object status = response.sync_status[commandId]
         if (status == 'ok') {
             if (response.sync_token) lastSyncToken = response.sync_token.toString()
+            RunDiagnostics.current()?.noteCommand('committed')
             return new TodoistCommandResult(TodoistCommandState.COMMITTED, commandId)
         }
         String code = status instanceof Map ? (status.error_code ?: status.error)?.toString() : 'rejected'
+        RunDiagnostics.current()?.noteCommand('rejected')
         new TodoistCommandResult(TodoistCommandState.REJECTED, commandId, code)
     }
 
     private Map sendSyncForm(Map<String, String> fields, boolean mutation) {
         String form = fields.collect { k, v -> "${queryValue(k)}=${queryValue(v)}" }.join('&')
-        String token = resolveToken()
-        URI uri = resolve('/sync', null)
+        String token
+        HttpDispatchObserver observer = null
         try {
+            token = resolveToken()
+            observer = HttpDispatchObserver.begin('todoist', mutation ? 'item_update' : 'items_sync', 'none', false)
+            URI uri = resolve('/sync', null)
             HttpRequest request = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header('Authorization', "Bearer ${token}")
                 .header('Accept', 'application/json')
                 .header('Content-Type', 'application/x-www-form-urlencoded')
                 .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8)).build()
             HttpResponse<InputStream> raw = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            observer.headers(raw.statusCode(), raw.headers(), null)
             String body = readBounded(raw.body())
             if (raw.statusCode() < 200 || raw.statusCode() >= 300) {
+                observer.failure(raw.statusCode(), HttpDispatchObserver.classifyStatus(raw.statusCode(),
+                    raw.statusCode() == 429 ? 'http_429' : null))
                 throw new TodoistGatewayException('HTTP_STATUS',
                     "Todoist Sync failed with HTTP ${raw.statusCode()}", null, raw.statusCode())
             }
             Object parsed = parseJson(body, 'Sync')
-            if (!(parsed instanceof Map)) throw new TodoistGatewayException('SCHEMA', 'Todoist Sync response must be an object')
+            if (!(parsed instanceof Map)) {
+                observer.processing(raw.statusCode())
+                throw new TodoistGatewayException('SCHEMA', 'Todoist Sync response must be an object')
+            }
+            observer.success(raw.statusCode())
             parsed as Map
         } catch (InterruptedException e) {
+            observer?.transport(e)
             Thread.currentThread().interrupt()
             throw new TodoistGatewayException(mutation ? 'AMBIGUOUS_WRITE' : 'INTERRUPTED', 'Todoist Sync interrupted', e)
         } catch (TodoistGatewayException e) { throw e }
         catch (Exception e) {
+            observer?.transport(e)
             throw new TodoistGatewayException(mutation ? 'AMBIGUOUS_WRITE' : 'TRANSPORT', 'Todoist Sync failed', e)
         } finally { token = null }
     }
@@ -252,13 +270,13 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         try { UUID.fromString(value); true } catch (Exception ignored) { false }
     }
 
-    private List<Map> fetchCollection(String path) {
+    private List<Map> fetchCollection(String path, String operation = 'tasks_list') {
         List<Map> rows = []
         String cursor = null
         Set<String> seen = new HashSet<>()
         for (int page = 0; page < maxPages; page++) {
             String query = "limit=${DEFAULT_PAGE_SIZE}" + (cursor ? "&cursor=${queryValue(cursor)}" : '')
-            GatewayResponse response = sendReadWithRetry(path, query)
+            GatewayResponse response = sendReadWithRetry(path, query, operation, cursor ? 'continuation' : 'initial')
             requireSuccess(response, "read ${path}")
             def parsed
             try {
@@ -297,19 +315,30 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         throw new TodoistGatewayException('PAGINATION', "Todoist ${path} exceeded max_pages=${maxPages}")
     }
 
-    private GatewayResponse sendReadWithRetry(String path, String query) {
+    private GatewayResponse sendReadWithRetry(String path, String query, String operation = 'tasks_list',
+                                              String pageKind = 'none') {
         GatewayResponse last
+        String logical = UUID.randomUUID().toString()
         for (int attempt = 1; attempt <= 3; attempt++) {
-            last = send('GET', path, query, null)
-            if (!(last.statusCode() == 429 || last.statusCode() >= 500) || attempt == 3) return last
+            last = send('GET', path, query, null, operation, pageKind, attempt > 1, logical)
+            if (!(last.statusCode() == 429 || last.statusCode() >= 500) || attempt == 3) {
+                if (attempt == 3 && last.statusCode() == 429) last.observer?.exhausted()
+                return last
+            }
+            last.observer?.backoff('http', 0L, 0L)
         }
         return last
     }
 
-    private GatewayResponse send(String method, String path, String query, byte[] body) {
-        String token = resolveToken()
-        URI uri = resolve(path, query)
+    private GatewayResponse send(String method, String path, String query, byte[] body,
+                                 String operation = null, String pageKind = 'none', boolean retry = false,
+                                 String logical = null) {
+        String token
+        HttpDispatchObserver observer = null
         try {
+            token = resolveToken()
+            observer = HttpDispatchObserver.begin('todoist', operation ?: operationFor(path), pageKind, retry, logical)
+            URI uri = resolve(path, query)
             def builder = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header('Authorization', "Bearer ${token}")
                 .header('Accept', 'application/json')
@@ -320,23 +349,40 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
                 builder.method(method, HttpRequest.BodyPublishers.noBody())
             }
             HttpResponse<InputStream> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
-            return new GatewayResponse(response.statusCode(), readBounded(response.body()))
+            observer.headers(response.statusCode(), response.headers(), null)
+            GatewayResponse gateway = new GatewayResponse(response.statusCode(), readBounded(response.body()), observer)
+            if (response.statusCode() >= 200 && response.statusCode() < 300) observer.success(response.statusCode())
+            else observer.failure(response.statusCode(), HttpDispatchObserver.classifyStatus(response.statusCode(),
+                response.statusCode() == 429 ? 'http_429' : null))
+            return gateway
         } catch (InterruptedException e) {
+            observer?.transport(e)
             Thread.currentThread().interrupt()
             throw new TodoistGatewayException(isMutation(method) ? 'AMBIGUOUS_WRITE' : 'INTERRUPTED',
                 "Todoist ${method} request interrupted", e)
         } catch (TodoistGatewayException e) {
+            if (e.classification == 'CONTENT') observer?.processing(0)
             if (isMutation(method) && e.classification == 'CONTENT') {
                 throw new TodoistGatewayException('AMBIGUOUS_WRITE',
                     "Todoist ${method} response could not be consumed after the mutation was sent", e)
             }
             throw e
         } catch (Exception e) {
+            if (e instanceof TodoistGatewayException && e.classification == 'AUTHENTICATION') {
+                HttpDispatchObserver.notePreDispatch('todoist')
+            } else observer?.transport(e)
             throw new TodoistGatewayException(isMutation(method) ? 'AMBIGUOUS_WRITE' : 'TRANSPORT',
                 "Todoist ${method} request failed", e)
         } finally {
             token = null
         }
+    }
+
+    private static String operationFor(String path) {
+        if (path?.startsWith('/projects')) return 'projects_list'
+        if (path == '/user') return 'account_get'
+        if (path ==~ /\/tasks\/.+/) return 'task_get'
+        'tasks_list'
     }
 
     private String readBounded(InputStream input) {
@@ -363,9 +409,13 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
     private String resolveToken() {
         String token
         try { token = secretResolver.apply(tokenEnv) } catch (Exception e) {
+            HttpDispatchObserver.notePreDispatch('todoist')
             throw new TodoistGatewayException('AUTHENTICATION', 'Todoist credential could not be resolved', e)
         }
-        if (!token?.trim()) throw new TodoistGatewayException('AUTHENTICATION', 'Todoist credential is unavailable')
+        if (!token?.trim()) {
+            HttpDispatchObserver.notePreDispatch('todoist')
+            throw new TodoistGatewayException('AUTHENTICATION', 'Todoist credential is unavailable')
+        }
         token.trim()
     }
 
@@ -410,7 +460,10 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
     private static final class GatewayResponse {
         final int status
         final String content
-        GatewayResponse(int status, String content) { this.status = status; this.content = content }
+        final HttpDispatchObserver observer
+        GatewayResponse(int status, String content, HttpDispatchObserver observer = null) {
+            this.status = status; this.content = content; this.observer = observer
+        }
         int statusCode() { status }
         String body() { content }
     }

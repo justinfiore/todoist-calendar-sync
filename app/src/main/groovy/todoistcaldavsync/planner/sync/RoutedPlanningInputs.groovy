@@ -5,6 +5,7 @@ import todoistcaldavsync.planner.adapters.ProjectionCalendarGateway
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.state.ApplicationStateStore
+import todoistcaldavsync.planner.observability.RunDiagnostics
 import todoistcaldavsync.planner.state.PlanStore
 
 import java.time.Instant
@@ -56,7 +57,9 @@ final class RoutedPlanningInputs {
             CalendarEvent baseline = ProjectionMetadata.eventFromMap(record.event as Map)
             if (!reads.any { it.id == baseline.id && it.calendarName == baseline.calendarName }) {
                 if (!(calendar instanceof ProjectionCalendarGateway)) throw new IllegalStateException('exact routed reads required')
-                CalendarEvent live = (calendar as ProjectionCalendarGateway).readResource(baseline.calendarName, baseline.id)
+                CalendarEvent live = inPhase('projection_exact_reads') {
+                    (calendar as ProjectionCalendarGateway).readResource(baseline.calendarName, baseline.id)
+                }
                 if (live == null) throw new IllegalStateException('missing current projection; reconcile cancellation before planning')
                 reads << live
             }
@@ -71,7 +74,11 @@ final class RoutedPlanningInputs {
             ProjectionMetadata metadata = ProjectionMetadata.read(event)
             String key = ApplicationStateStore.projectionKey(event)
             if (owned.containsKey(key)) throw new IllegalStateException('duplicate routed resource in planning inputs')
-            ProjectionMetadata.requireUnchanged(event, calendar.findEventByUid(event.uid))
+            RunDiagnostics.Scope verification = RunDiagnostics.current()
+            verification?.setTotal((verification.snapshot(false).total ?: reads.size()) as Integer)
+            CalendarEvent verified = inPhase('projection_verification') { calendar.findEventByUid(event.uid) }
+            ProjectionMetadata.requireUnchanged(event, verified)
+            verification?.markChecked()
             if (metadata.value.historical) {
                 if (metadata.isDateMarker() && event.transparent) return
                 blockers << event
@@ -168,6 +175,14 @@ final class RoutedPlanningInputs {
                 },
                 projections: owned.keySet().toSorted().collect { ProjectionMetadata.eventMap(owned[it]) },
                 projectionState: records]]
+    }
+
+    private static <T> T inPhase(String phase, Closure<T> action) {
+        RunDiagnostics.Scope scope = RunDiagnostics.current()
+        if (scope == null) return action.call()
+        T value = null
+        scope.phase(phase) { value = action.call() }
+        value
     }
 
     private static ScheduledBlock block(String id, List<Map> members, Map<String, Task> tasks, String title, boolean frozen) {

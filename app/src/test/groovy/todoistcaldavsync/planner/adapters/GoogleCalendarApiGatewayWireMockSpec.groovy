@@ -6,6 +6,7 @@ import spock.lang.Specification
 import todoistcaldavsync.planner.CalendarProviderConfig
 import todoistcaldavsync.planner.domain.CalendarEvent
 import todoistcaldavsync.planner.domain.ManagedEventIds
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.nio.file.Path
 import java.time.Duration
@@ -634,6 +635,47 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         malformed.classification == 'AMBIGUOUS_WRITE'
         malformed.cause.classification == 'MALFORMED_RESPONSE'
         server.verify(1, postRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events')))
+    }
+
+    def "recognized rate limits are distinct from unknown 403, timeout, transport and exhausted content"() {
+        given:
+        RunDiagnostics diagnostics = new RunDiagnostics(timer: false, buildRevision: 'fixture')
+        RunDiagnostics.Scope scope = diagnostics.open(kind: 'proposal', trigger: 'manual', workId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events'))
+            .inScenario('quota').whenScenarioStateIs(com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED)
+            .willSetStateTo('forbidden')
+            .willReturn(aResponse().withStatus(403).withBody('{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events'))
+            .inScenario('quota').whenScenarioStateIs('forbidden')
+            .willReturn(aResponse().withStatus(403).withBody('{"error":{"errors":[{"reason":"notACalendarUser"}]}}')))
+
+        when:
+        gateway(readAttempts: 1).fetchEvents(Instant.parse('2026-08-14T00:00:00Z'), Instant.parse('2026-08-15T00:00:00Z'))
+        then:
+        thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        when:
+        gateway(readAttempts: 1).fetchEvents(Instant.parse('2026-08-14T00:00:00Z'), Instant.parse('2026-08-15T00:00:00Z'))
+        then:
+        thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        scope.snapshot(false).providers.google_calendar.rate_limit_responses == 1
+        scope.snapshot(false).providers.google_calendar.http_attempts == 2
+        scope.snapshot(false).providers.google_calendar.rate_limit_reasons.rateLimitExceeded == 1
+
+        when: 'a read times out rather than transporting a response'
+        server.resetAll()
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events'))
+            .willReturn(aResponse().withStatus(200).withFixedDelay(400).withBody('{"items":[]}')))
+        gateway(timeout: Duration.ofMillis(40), readAttempts: 1).fetchEvents(
+            Instant.parse('2026-08-14T00:00:00Z'), Instant.parse('2026-08-15T00:00:00Z'))
+
+        then:
+        def timeout = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        timeout.classification == 'TIMEOUT'
+        scope.snapshot(false).providers.google_calendar.timeouts == 1
+
+        cleanup:
+        scope?.end('failed', 'rate_limit')
+        diagnostics.shutdown()
     }
 
     def "an interrupted dispatched mutation is ambiguous and is not replayed"() {

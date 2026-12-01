@@ -9,6 +9,7 @@ import todoistcaldavsync.planner.messaging.*
 import todoistcaldavsync.planner.recurrence.TodoistItemsPoller
 import todoistcaldavsync.planner.state.ConversationRecord
 import todoistcaldavsync.planner.state.ConversationStore
+import todoistcaldavsync.planner.observability.RunDiagnostics
 import todoistcaldavsync.planner.state.CalendarRunJournal
 import todoistcaldavsync.planner.state.DeliveryLedger
 
@@ -188,6 +189,13 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 uncertainAttempt: revision.inFlight.uncertainAttempt, deliveryKey: revision.inFlight.deliveryKey]] }
         if(runtimeStatus.ai!=null)copy.ai=new LinkedHashMap(runtimeStatus.ai)
         ['sync', 'todoist-items', 'calendar'].each { if (runtimeStatus[it] != null) copy[it] = new LinkedHashMap(runtimeStatus[it]) }
+        Map live = RunDiagnostics.shared().liveSnapshot()
+        if (live) copy.diagnostics = live.collect { id, row ->
+            [run_id: row.run_id, phase: row.phase, elapsed_ms: row.elapsed_ms, checked: row.checked,
+             total: row.total, coverage: row.coverage,
+             google_in_flight: row.providers?.google_calendar?.in_flight ?: 0,
+             todoist_in_flight: row.providers?.todoist?.in_flight ?: 0]
+        }
         copy.authorities = [forwardSync: config.sync.enabled == true,
             reverseSync: config.sync.enabled == true && orchestrator.plannerConfig.calendarWritebackEnabled,
             lifecycle: orchestrator.plannerConfig.recurrence.enabled, planningRuns: config.planningRuns().size(),
@@ -701,6 +709,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     private ConversationRecord planAndPublish(Map run, ConversationRecord previous, Map overrides, boolean threaded) {
+        withScope('proposal', 'scheduled', previous == null ? 1 : 1) {
         Instant startedAt = clock.get()
         String name = run.name.toString()
         if (conversations.list().any { it.runName == name && it.status == 'PUBLISHING_DEADLINE_REVISION' }) {
@@ -710,12 +719,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Duration horizon = overrideHorizon(run.horizon as Duration, overrides)
         // Reverse synchronization is a daemon lifecycle operation, deliberately separate from
         // standalone preview/capacity. Adopted Due is therefore visible to this planning read.
-        orchestrator.pollCalendarWriteback(startedAt, startedAt.plus(horizon))
+        inPhase(RunDiagnostics.current(), 'pre_plan_reconciliation') {
+            orchestrator.pollCalendarWriteback(startedAt, startedAt.plus(horizon))
+        }
         Plan plan = orchestrator.preview(startedAt, startedAt.plus(horizon), previous?.planId, overrides)
         Proposal proposal = Proposal.fromPlan(plan)
-        Message rendered = renderer().renderProposal(plan, startedAt)
+        Message rendered = inPhase(RunDiagnostics.current(), 'render') { renderer().renderProposal(plan, startedAt) }
             .withDeliveryKey("daemon:${name}:${proposal.id}", [planningRun: name, horizon: horizon.toString()])
-        PublishedMessage published = surface.publishProposal(rendered)
+        PublishedMessage published = inPhase(RunDiagnostics.current(), 'publish') { surface.publishProposal(rendered) }
         if (!published.delivered()) throw new IllegalStateException(published.error ?: 'proposal delivery failed')
         Map publishedOverrides = new LinkedHashMap(overrides ?: [:])
         if (rendered.metadata?.deadlineRisks) publishedOverrides.deadlineRisks = rendered.metadata.deadlineRisks
@@ -735,6 +746,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             proposalId: proposal.id, threadTs: published.threadTs,
             nextRunAt: run.interval ? clock.get().plus(run.interval as Duration).toString() : null]
         record
+        }
     }
 
     private boolean calendarWorkPending(String name) {
@@ -786,7 +798,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (!guard.compareAndSet(false, true)) return // Calendar duplicates never queue manual work.
             try {
                 scheduler.schedule({
-                    try { synchronized (mutationLock) { executeCalendarWork(id.toString()) } }
+                    try { synchronized (mutationLock) { withScope('proposal', 'calendar', 1) { executeCalendarWork(id.toString()) } } }
                     finally {
                         guard.set(false)
                         Map configured = config.planningRuns().find { it.name == name }
@@ -811,10 +823,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 calendarJournal.edit { state -> state.revisions[id].inFlight.putAll(
                     [state: 'PREPARING', startedAt: now.toString()]) }
                 ConversationRecord previous = latestForRun(name)
-                orchestrator.pollCalendarWriteback(now, now.plus(horizon))
+                inPhase(RunDiagnostics.current(), 'pre_plan_reconciliation') {
+                    orchestrator.pollCalendarWriteback(now, now.plus(horizon))
+                }
                 Plan plan = orchestrator.preview(now, now.plus(horizon), previous?.planId, [:])
                 Proposal proposal = Proposal.fromPlan(plan)
-                Map message = renderer().renderProposal(plan, now).withDeliveryKey(work.deliveryKey.toString(),
+                Map message = inPhase(RunDiagnostics.current(), 'render') {
+                    renderer().renderProposal(plan, now)
+                }.withDeliveryKey(work.deliveryKey.toString(),
                     [planningRun: name, horizon: horizon.toString()]).toMap()
                 message.destination = revision.config.destination
                 Map overrides = [deadlineRisks: message.metadata.deadlineRisks ?: []]
@@ -837,7 +853,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 current.attempt = (current.attempt as int) + 1
                 current.remove('retryAt')
             }
-            PublishedMessage receipt = surface.publishScheduledProposal(Message.fromMap(work.message as Map))
+            PublishedMessage receipt = inPhase(RunDiagnostics.current(), 'publish') {
+                surface.publishScheduledProposal(Message.fromMap(work.message as Map))
+            }
             if (receipt == null || !receipt.delivered()) throw new IllegalStateException(receipt?.error ?: 'Calendar proposal delivery failed')
             // Slack persists its receipt before returning. Retain it here too for provider-neutral recovery.
             calendarJournal.edit { state -> state.revisions[id].inFlight.receipt =
@@ -974,9 +992,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     /** Independent cadence; no proposal or Slack delivery is generated by this operation. */
     Map syncNow() {
-        synchronized (mutationLock) {
-            Instant now = clock.get()
-            orchestrator.syncSchedules(now, now.plus(Duration.ofDays(90)))
+        withScope('sync', 'scheduled', 1) {
+            synchronized (mutationLock) {
+                Instant now = clock.get()
+                orchestrator.syncSchedules(now, now.plus(Duration.ofDays(90)))
+            }
         }
     }
 
@@ -1007,7 +1027,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private void safeItemsPoll() {
         try {
             def result
-            synchronized (mutationLock) { result = orchestrator.pollTodoistItems() }
+            synchronized (mutationLock) { result = withScope('lifecycle', 'items_poll', 1) { orchestrator.pollTodoistItems() } }
             runtimeStatus['todoist-items'] = [state: result.status.toUpperCase(Locale.ROOT),
                 completedAt: clock.get().toString(), processed: result.processed,
                 nextRunAt: clock.get().plus(TodoistItemsPoller.POLL_INTERVAL).toString()]
@@ -1136,8 +1156,37 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Map authorities = statusSnapshot().authorities
         String authority = "Authorities: forward sync `${authorities.forwardSync}`, reverse sync `${authorities.reverseSync}`, lifecycle `${authorities.lifecycle}`, plan mode `${authorities.planMode}`."
         String sync = "Sync: `${runtimeStatus['sync']?.state ?: 'DISABLED'}`; last success `${runtimeStatus['sync']?.lastSuccessAt ?: 'never'}`; next `${runtimeStatus['sync']?.nextRunAt ?: 'not scheduled'}`."
-        ([header, authority, sync] + (runs ?: ['No planning runs configured.'])).join('\n')
+        String diagnostics = ''
+        Map live = RunDiagnostics.shared().liveSnapshot()
+        if (live) {
+            diagnostics = live.values().collect { row ->
+                "Progress: phase `${row.phase ?: 'waiting'}` checked `${row.checked}/${row.total ?: 'unknown'}` elapsed `${row.elapsed_ms} ms`."
+            }.join('\n')
+        }
+        ([header, authority, sync, diagnostics] + (runs ?: ['No planning runs configured.'])).findAll { it }.join('\n')
     }
+
+    private static <T> T inPhase(RunDiagnostics.Scope scope, String phase, Closure<T> action) {
+        if (scope == null) return action.call()
+        T value = null
+        scope.phase(phase) { value = action.call() }
+        value
+    }
+
+    private <T> T withScope(String kind, String trigger, int attempt, Closure<T> action) {
+        RunDiagnostics.Scope scope = RunDiagnostics.shared().open(kind: kind, trigger: trigger, attempt: attempt)
+        try {
+            T value = action.call()
+            scope.finishWork(false)
+            value
+        } catch (Throwable failure) {
+            scope.end('failed', 'unknown', scope.phase)
+            scope.finishWork(true)
+            throw failure
+        }
+    }
+
+
 
     private static String safeError(Throwable t) {
         String message = t?.message?.replaceAll(/[\r\n]+/, ' ') ?: t?.class?.simpleName ?: 'unknown error'
