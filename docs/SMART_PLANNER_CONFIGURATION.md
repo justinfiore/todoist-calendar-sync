@@ -550,6 +550,34 @@ authorization is the exact `planner.integration.feedback.allowed_actors` allowli
 all. AI is disabled unless explicitly enabled and remains a bounded interpretation/temporary-override
 side service with no direct mutation port. See `SLACK_INTEGRATION.md` and the other feature guides.
 
+## Live progress and provider accounting
+
+SmartPlanner emits a sanitized diagnostic stream alongside existing journal states. `PREPARING`, `PREPARED`, and `PUBLISHING` remain the recovery authority. Diagnostics are a separate live snapshot: current phase, checked/total projection work, elapsed milliseconds, and in-flight Google Calendar or Todoist attempts. Status and logs never include task, calendar, or account identities, request URLs, headers, bodies, or raw exception text.
+
+Counts are application HTTP dispatches, not provider quota units or confirmed server receipt. A recorded Retry-After hint is not a claim that the adapter honored it. Wall elapsed time includes network and lock waits and is not CPU time. Summed request time is labeled nonadditive to wall time. Comparisons require matching schema, build, horizon, outcome, and enabled-stage coverage. Elapsed-per-request is undefined when the request count is zero or unknown.
+
+Example success report:
+
+```text
+attempt_summary run-1 work work-1 attempt 1
+outcome success elapsed 26m 54.208 s coverage measured
+retry_pending=false work_terminal=false
+Google Calendar: 240 HTTP attempts (240 successful, 0 failed); summed request time: 48.000 s (nonadditive to wall time); rate limits: 0; actual backoff: 0.000 s
+Todoist: 4 HTTP attempts (4 successful, 0 failed); summed request time: 1.200 s (nonadditive to wall time); rate limits: 0; actual backoff: 0.000 s
+same_snapshot=true schema=1
+```
+
+Example retry-pending report:
+
+```text
+attempt_summary run-2 work work-1 attempt 1
+outcome failed elapsed 7m 24.000 s coverage partial failed_phase projection_verification failure rate_limit
+retry_pending=true work_terminal=false
+Google Calendar: 252 HTTP attempts (240 successful, 12 failed); summed request time: 48.000 s (nonadditive to wall time); rate limits: 12; actual backoff: 7.000 s
+Todoist: 0 HTTP attempts (0 successful, 0 failed); summed request time: 0.000 s (nonadditive to wall time); rate limits: 0; actual backoff: 0.000 s
+same_snapshot=true schema=1
+```
+
 ## Operations
 
 All operations use `TodoistCalDavSync`/the installed `todoist-caldav-sync` launcher:

@@ -56,6 +56,44 @@ class ProductionHttpGatewaysWireMockSpec extends Specification {
         !server.findAll(postRequestedFor(urlEqualTo('/api/v1/tasks/t1')))[0].bodyAsString.contains('deadline')
     }
 
+    def "page-two retry accounts for three logical requests, two continuations, four attempts and one retry"() {
+        given:
+        server.stubFor(get(urlPathEqualTo('/api/v1/tasks')).withQueryParam('cursor', absent())
+            .willReturn(okJson('{"results":[{"id":"1","content":"A"}],"next_cursor":"page-2"}')))
+        server.stubFor(get(urlPathEqualTo('/api/v1/tasks')).withQueryParam('cursor', equalTo('page-2'))
+            .inScenario('page-two').whenScenarioStateIs(com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED)
+            .willSetStateTo('retried')
+            .willReturn(aResponse().withStatus(429).withHeader('Retry-After', '9').withBody('{}')))
+        server.stubFor(get(urlPathEqualTo('/api/v1/tasks')).withQueryParam('cursor', equalTo('page-2'))
+            .inScenario('page-two').whenScenarioStateIs('retried')
+            .willReturn(okJson('{"results":[{"id":"2","content":"B"}],"next_cursor":"page-3"}')))
+        server.stubFor(get(urlPathEqualTo('/api/v1/tasks')).withQueryParam('cursor', equalTo('page-3'))
+            .willReturn(okJson('{"results":[{"id":"3","content":"C"}]}')))
+        server.stubFor(get(urlPathEqualTo('/api/v1/projects')).willReturn(okJson('[]')))
+        def diagnostics = new todoistcaldavsync.planner.observability.RunDiagnostics(timer: false)
+        def scope = diagnostics.open(kind: 'proposal', trigger: 'manual', workId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+
+        when:
+        def tasks = new TodoistRestGateway(baseUrl: "http://localhost:${server.port()}/api/v1",
+            allowInsecureHttp: true, tokenOverride: 'secret-token', includeProjectNames: false).fetchTasks()
+
+        then:
+        tasks*.id == ['1', '2', '3']
+        server.findAll(getRequestedFor(urlPathEqualTo('/api/v1/tasks'))).size() == 4
+        scope.snapshot(false).providers.todoist.logical_requests == 3
+        scope.snapshot(false).providers.todoist.continuation_requests == 2
+        scope.snapshot(false).providers.todoist.http_attempts == 4
+        scope.snapshot(false).providers.todoist.retry_attempts == 1
+        scope.snapshot(false).providers.todoist.rate_limit_responses == 1
+        scope.snapshot(false).providers.todoist.backoff_elapsed_ms == 0
+        scope.snapshot(false).providers.todoist.retry_after.delta == 1
+        scope.snapshot(false).providers.todoist.backoff_scheduled_ms == 0
+
+        cleanup:
+        scope?.end('success')
+        diagnostics.shutdown()
+    }
+
     def "Todoist transient reads retry boundedly while writes and deadline refusal are not retried"() {
         given:
         server.stubFor(get(urlEqualTo('/api/v1/tasks?limit=200')).inScenario('retry')
