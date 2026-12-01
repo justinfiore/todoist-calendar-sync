@@ -17,6 +17,9 @@ Slack Socket Mode acknowledges queue admission promptly, but its single callback
 - Preserve serialized conflicting writes, exact approval-required semantics and live stale-source validation at apply. Bound input-capture retries; retain per-run reservations and exact publication recovery so unlocked work cannot reactivate an obsolete conversation.
 - Include a daemon-wide contention audit covering locks/hold scopes, worker queues, scheduler saturation, synchronous provider/AI/credential I/O, retries, recovery and shutdown. Prioritize the above fixes; defer resource-keyed writers, lifecycle batching and provider/storage redesign with explicit safety rationale and unmeasured limits.
 - Extend existing `RunDiagnostics` JSON with lock wait/acquire/refusal/release events, captured owner and work correlation, separate monotonic wait/hold durations, and live held/waiting-lock snapshots. Cover material daemon, application-writer, local-store, credential and lifecycle ownership without weakening those locks. Bound diagnostic overhead, expose incomplete/dropped coverage, and keep sink I/O out of critical sections.
+- Keep ordinary revision preparation process-local until inputs are prepared and the exact predecessor is revalidated; persist its publishing barrier only before sending. Retryable pre-send contention must not strand a conversation, while Deadline's post-write barrier and uncertain-send safety remain intact.
+- Retry retained recovery payloads through a bounded, coalesced drain on work completion, with duplicate-admission protection and backed-off retries, so queue rejection does not require another publication or restart.
+- Apply bounded nonblocking diagnostic dispatch to existing run/phase/progress/request/retry/summary emissions and human output as well as lock records; isolate heartbeat scheduling from sink I/O so existing logging cannot defeat fail-fast admission or timely unlock.
 
 ## Capabilities
 
