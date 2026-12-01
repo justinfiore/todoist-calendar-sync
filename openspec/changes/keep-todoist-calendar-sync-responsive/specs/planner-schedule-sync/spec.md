@@ -68,3 +68,28 @@ A proposal SHALL remain informational until existing mode and exact approval che
 - **WHEN** sync, lifecycle, Deadline feedback, safe apply or approved apply target overlapping state
 - **THEN** their conflicting writes SHALL remain serialized with existing pending/unknown-outcome recovery barriers
 - **AND** neither proposal generation nor publication SHALL grant application authority
+
+### Requirement: Lock lifecycle is observable in correlated JSON
+Enabled diagnostics SHALL extend the existing run-diagnostics JSON with versioned wait/acquisition/refusal/release records and bounded live ownership snapshots for the material lock boundaries enumerated in design decision 7. Records SHALL identify the lock family and opaque lock instance, attempt/acquisition, process, captured owner thread, fixed operation and available run/work/attempt/phase. Wait and hold durations SHALL be separate monotonic measurements at actual lock boundaries, not log-drain time. Release records SHALL retain the original owner/acquisition identity and measured hold duration; unknown identity or incomplete intervals SHALL be explicit. Normal diagnostics SHALL expose this without requiring provider-request debug logging.
+
+#### Scenario: A writer waits and later releases
+- **WHEN** one operation holds a material lock while a second waits, then the first releases and the second acquires
+- **THEN** JSON SHALL distinguish the owners and their acquisition intervals, report wait separately from hold, and correlate each successful release with its acquisition and original owner
+- **AND** a healthy diagnostic heartbeat SHALL expose the current holder and waiter with elapsed durations before release, without acquiring the observed application lock
+
+#### Scenario: Refusal, failure and nested ownership
+- **WHEN** an immediate attempt is refused, a wait fails or is interrupted, or a guarded body throws within nested/reentrant ownership
+- **THEN** refused/failed attempts SHALL NOT fabricate acquired or released ownership
+- **AND** successful releases SHALL still be reported after body failure; reentrant depth SHALL distinguish inner release from the end of the outer hold
+- **AND** release failure SHALL NOT be reported as successful unlock, and overlapping nested holds SHALL NOT be presented as additive run elapsed time
+
+#### Scenario: Ownership outlives a run or emitter thread
+- **WHEN** startup acquires a process-lifetime journal lease, or a diagnostic worker emits a release for a holder on another thread
+- **THEN** captured ownership SHALL remain attributable independently of the emitter, and the lease SHALL remain visible on process heartbeats even without an active run until actual release
+- **AND** external file-lock owners SHALL be unknown unless observed, and a process restart or lost release SHALL yield incomplete evidence rather than a synthetic complete hold
+
+#### Scenario: Logging is slow, unavailable or incomplete
+- **WHEN** diagnostic output stalls or throws, or bounded event/registry capacity is exceeded
+- **THEN** application unlock, fail-fast admission and write outcomes SHALL NOT wait for or depend on diagnostic delivery
+- **AND** dropped/overflow/sink-failure counters and incomplete lock coverage SHALL be recorded in bounded diagnostic state, not silently treated as complete evidence
+- **AND** snapshots and event payloads SHALL contain no secrets, raw paths, task/provider/account identifiers or Slack content; existing run-summary consumers SHALL retain compatible field semantics
