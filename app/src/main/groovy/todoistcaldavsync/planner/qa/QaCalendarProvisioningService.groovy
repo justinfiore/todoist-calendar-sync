@@ -176,6 +176,7 @@ final class QaCalendarProvisioningService {
         if (body == null) builder.GET()
         else builder.header('Content-Type', 'application/json; charset=UTF-8')
             .method(method, HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(body), StandardCharsets.UTF_8))
+        boolean failed = true
         try {
             def response = client.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
             observer?.headers(response.statusCode(), response.headers(), null)
@@ -187,6 +188,7 @@ final class QaCalendarProvisioningService {
             observer?.success(response.statusCode())
             def parsed = response.body().length ? new JsonSlurper().parse(response.body()) : [:]
             if (!(parsed instanceof Map)) throw malformed()
+            failed = false
             parsed as Map
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt()
@@ -196,7 +198,7 @@ final class QaCalendarProvisioningService {
         } catch (Exception e) {
             throw new IllegalStateException('Google Calendar QA operation failed')
         } finally {
-            if (opened && !scope.closed) scope.end(scope.outcome == 'running' ? 'success' : scope.outcome, scope.failureClass, scope.phase)
+            if (opened && !scope.closed) scope.end(failed || scope.outcome != 'running' ? 'failed' : 'success', scope.failureClass, scope.phase)
         }
     }
 

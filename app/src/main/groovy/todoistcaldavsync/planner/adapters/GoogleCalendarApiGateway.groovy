@@ -669,8 +669,9 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         for (int attempt = 1; attempt <= readAttempts; attempt++) {
             String problem
             HttpDispatchObserver observer = null
+            boolean willRetryTimeout = attempt < readAttempts
             try {
-                GatewayResponse response = send('GET', path, query, null, false, [:], operation, pageKind, attempt > 1, logical)
+                GatewayResponse response = send('GET', path, query, null, false, [:], operation, pageKind, attempt > 1, logical, willRetryTimeout)
                 observer = response.observer
                 String reason = response.rateLimitReason()
                 boolean terminal = attempt == readAttempts || !(response.statusCode() == 429 || response.statusCode() >= 500 || reason)
@@ -703,7 +704,8 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
 
     private GatewayResponse send(String method, String path, Map query, byte[] body, boolean mutation,
                                  Map<String, String> headers = [:], String operation = null,
-                                 String pageKind = 'none', boolean retry = false, String logical = null) {
+                                 String pageKind = 'none', boolean retry = false, String logical = null,
+                                 boolean deferTimeout = false) {
         String token
         HttpDispatchObserver observer = null
         try {
@@ -752,7 +754,8 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             if (mutation && e.classification in ['CONTENT_LIMIT', 'MALFORMED_RESPONSE']) throw ambiguous(e)
             throw e
         } catch (Exception e) {
-            observer?.transport(e)
+            boolean retryableTimeout = deferTimeout && e instanceof HttpTimeoutException
+            if (!retryableTimeout) observer?.transport(e)
             if (mutation) throw ambiguous(e)
             String classification = e instanceof HttpTimeoutException ? 'TIMEOUT' : 'TRANSPORT'
             throw new GoogleCalendarGatewayException(classification, 'Google Calendar request failed', e)
