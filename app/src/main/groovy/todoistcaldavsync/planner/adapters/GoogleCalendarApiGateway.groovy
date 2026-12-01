@@ -673,7 +673,8 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 GatewayResponse response = send('GET', path, query, null, false, [:], operation, pageKind, attempt > 1, logical)
                 observer = response.observer
                 String reason = response.rateLimitReason()
-                if (attempt == readAttempts || !(response.statusCode() == 429 || response.statusCode() >= 500 || reason)) {
+                boolean terminal = attempt == readAttempts || !(response.statusCode() == 429 || response.statusCode() >= 500 || reason)
+                if (terminal) {
                     if (attempt == readAttempts && (response.statusCode() == 429 || reason)) observer?.exhausted()
                     if (response.statusCode() >= 200 && response.statusCode() < 300) observer?.success(response.statusCode())
                     else observer?.failure(response.statusCode(), HttpDispatchObserver.classifyStatus(response.statusCode(), reason))

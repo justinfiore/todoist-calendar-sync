@@ -321,13 +321,15 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         String logical = UUID.randomUUID().toString()
         for (int attempt = 1; attempt <= 3; attempt++) {
             last = send('GET', path, query, null, operation, pageKind, attempt > 1, logical)
-            if (!(last.statusCode() == 429 || last.statusCode() >= 500) || attempt == 3) {
+            boolean terminal = !(last.statusCode() == 429 || last.statusCode() >= 500) || attempt == 3
+            if (terminal) {
                 if (attempt == 3 && last.statusCode() == 429) last.observer?.exhausted()
+                if (last.statusCode() >= 200 && last.statusCode() < 300) last.observer?.success(last.statusCode())
+                else last.observer?.failure(last.statusCode(), last.statusCode() == 429 ? 'rate_limit' : 'http_status')
                 return last
             }
             last.observer?.backoff('http', 0L, 0L)
         }
-        last?.observer?.failure(last.statusCode(), 'http_status')
         return last
     }
 

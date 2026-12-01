@@ -645,7 +645,11 @@ final class RunDiagnostics {
                 if (request.exhausted) totals.exhausted.incrementAndGet()
             }
             requests.remove(request.token)
-            seenLogical.removeAll { token -> !requests.containsKey(token) && seenLogical.size() > 64 }
+            while (seenLogical.size() > 64) {
+                String stale = seenLogical.find { token -> !requests.containsKey(token) }
+                if (stale == null) break
+                seenLogical.remove(stale)
+            }
         }
     }
 

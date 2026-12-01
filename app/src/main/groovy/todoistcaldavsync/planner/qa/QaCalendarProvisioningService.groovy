@@ -187,17 +187,16 @@ final class QaCalendarProvisioningService {
             observer?.success(response.statusCode())
             def parsed = response.body().length ? new JsonSlurper().parse(response.body()) : [:]
             if (!(parsed instanceof Map)) throw malformed()
-            if (opened) scope.finishWork(false)
             parsed as Map
         } catch (InterruptedException e) {
-            if (opened) scope.end('interrupted', 'interrupted', scope.phase)
             Thread.currentThread().interrupt()
             throw new IllegalStateException('Google Calendar QA operation was interrupted')
         } catch (IllegalStateException e) {
-            if (opened) scope.end('failed', 'http_status', null)
             throw e
         } catch (Exception e) {
             throw new IllegalStateException('Google Calendar QA operation failed')
+        } finally {
+            if (opened && RunDiagnostics.current()?.is(scope)) scope.end(scope.outcome == 'running' ? 'failed' : scope.outcome, 'unknown', scope.phase)
         }
     }
 
