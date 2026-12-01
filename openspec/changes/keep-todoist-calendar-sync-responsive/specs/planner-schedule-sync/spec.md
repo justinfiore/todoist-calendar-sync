@@ -25,15 +25,27 @@ With routed sync enabled, slow proposal input gathering, computation and Slack d
 - **THEN** that event SHALL NOT retain proposal writer coordination or occupy the independent sync execution path
 
 ### Requirement: Proposal capture uses current verified sync state without forced catch-up
-Routed proposals SHALL NOT require an additional full sync cycle before each generation. They SHALL bind a consistent captured local baseline and verified provider inputs; unresolved journal operations, uncommitted projection state or conflicting input evidence SHALL still withhold unsafe proposals. Capture races SHALL use bounded retries or a retryable outcome, not hold writer coordination across remote reads.
+Routed proposals SHALL NOT require an additional full sync cycle before each generation. They SHALL bind a consistent captured local baseline and verified provider inputs; unresolved journal operations, uncommitted projection state or conflicting input evidence SHALL still withhold unsafe proposals. Initial capture and post-gather validation SHALL attempt daemon mutation ownership immediately, then the fail-fast application writer lease, without waiting for either owner or retaining outer writer coordination. Pre-capture proposal reservation SHALL NOT introduce a blocking daemon acquisition. Writer-busy refusal SHALL terminate the attempt retryably without spinning, sleeping or immediate reacquisition; baseline-change races MAY retry once through the same immediate admission protocol. Remote reads SHALL NOT retain writer coordination. Local storage latency is outside this writer-admission guarantee.
 
 #### Scenario: Current baseline is sufficient
 - **WHEN** no unsafe operation or inconsistent source is present and independent sync has a verified baseline
 - **THEN** proposal preparation SHALL proceed without invoking pre-plan writeback or waiting for the next full sync cycle
 
+#### Scenario: Either writer owner is busy at initial capture
+- **WHEN** another thread holds daemon mutation ownership with the application lease free, or another writer holds the application lease with daemon ownership free, and a routed proposal is requested
+- **THEN** the preparation attempt SHALL return retryable before that owner is released, including when entry requires proposal reservation
+- **AND** the attempt SHALL release any acquired ownership and process-local reservation without gathering provider inputs or publishing a proposal
+- **AND** existing durable occurrence, confirmation and publication recovery barriers SHALL remain safe and recoverable; scheduled retry SHALL use coalesced backoff rather than an immediate reacquisition loop
+
+#### Scenario: Either writer owner is busy at post-gather validation
+- **WHEN** remote inputs have been gathered and another thread independently holds either daemon mutation ownership or the application writer lease before validation
+- **THEN** validation SHALL return retryable before that owner is released and discard the gathered inputs
+- **AND** the attempt SHALL release any acquired ownership and process-local reservation without further provider gathering or proposal publication, preserving durable recovery barriers
+- **AND** writer-busy refusal SHALL NOT trigger the immediate baseline-change retry; a later uncontended attempt MAY prepare a new capture
+
 #### Scenario: Sync changes baseline during capture
 - **WHEN** a sync mutation changes the captured baseline while remote proposal inputs are being gathered
-- **THEN** the mixed capture SHALL be discarded and retried a bounded number of times or reported retryable
+- **THEN** the mixed capture SHALL be discarded and retried at most once through immediate writer admission or reported retryable
 - **AND** sync SHALL NOT wait for the remote gather to finish
 
 #### Scenario: Pending operation or one-sided drift
