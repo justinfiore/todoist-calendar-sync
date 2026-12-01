@@ -290,10 +290,14 @@ final class RunDiagnostics {
             out.append('\n')
         }
         Map waits = summary.waits instanceof Map ? summary.waits as Map : [:]
-        out.append('waits queue ').append(formatDuration(waits.queue_ms as Long))
-        out.append(' lock ').append(formatDuration(waits.lock_ms as Long))
-        out.append(' http_backoff ').append(formatDuration(waits.http_backoff_ms as Long))
-        out.append(' application_retry ').append(formatDuration(waits.application_retry_ms as Long))
+        Long queue = (waits.queue_ms ?: waits.queue_wait) as Long
+        Long lock = (waits.lock_ms ?: waits.lock_wait) as Long
+        Long backoff = (waits.http_backoff_ms ?: waits.http_backoff) as Long
+        Long application = (waits.application_retry_ms ?: waits.application_retry_wait ?: waits.application_retry_scheduled_ms) as Long
+        out.append('waits queue ').append(formatDuration(queue))
+        out.append(' lock ').append(formatDuration(lock))
+        out.append(' http_backoff ').append(formatDuration(backoff))
+        out.append(' application_retry ').append(formatDuration(application))
         out.append(' unattributed ').append(formatDuration(waits.unattributed_ms as Long))
         out.append('\n')
         Collection providerRows = summary.providers instanceof Map ? ((Map) summary.providers).values() :
