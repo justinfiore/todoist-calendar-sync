@@ -196,7 +196,7 @@ final class QaCalendarProvisioningService {
         } catch (Exception e) {
             throw new IllegalStateException('Google Calendar QA operation failed')
         } finally {
-            if (opened && RunDiagnostics.current()?.is(scope)) scope.end(scope.outcome == 'running' ? 'failed' : scope.outcome, 'unknown', scope.phase)
+            if (opened && !scope.closed) scope.end(scope.outcome == 'running' ? 'success' : scope.outcome, scope.failureClass, scope.phase)
         }
     }
 

@@ -358,6 +358,8 @@ final class RunDiagnostics {
         private volatile String outcome = 'running'
         private volatile String failedPhase = null
         private volatile String failureClass = null
+        String getFailureClass() { failureClass }
+        boolean isClosed() { closed.get() }
         private volatile String coverage = 'measured'
         private volatile boolean interrupted = false
         private volatile Long closedElapsed = null

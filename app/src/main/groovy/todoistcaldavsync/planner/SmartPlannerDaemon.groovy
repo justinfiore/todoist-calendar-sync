@@ -798,7 +798,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (!guard.compareAndSet(false, true)) return // Calendar duplicates never queue manual work.
             try {
                 scheduler.schedule({
-                    try { synchronized (mutationLock) { withScope('proposal', 'calendar', 1) { executeCalendarWork(id.toString()) } } }
+                    try { synchronized (mutationLock) {
+                        boolean[] retryPending = [false]
+                        withScope('proposal', 'calendar', 1, { executeCalendarWork(id.toString(), retryPending) }, retryPending)
+                    } }
                     finally {
                         guard.set(false)
                         Map configured = config.planningRuns().find { it.name == name }
@@ -809,7 +812,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
     }
 
-    private void executeCalendarWork(String id) {
+    private void executeCalendarWork(String id, boolean[] retryPending = null) {
         Map revision = calendarJournal.snapshot().revisions[id] as Map
         Map work = revision.inFlight as Map
         String name = revision.config.name.toString()
@@ -865,6 +868,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (isFatalRequiredProviderAuth(failure)) {
                 runtimeStatus[name] = [state: 'FATAL_REQUIRED_PROVIDER_AUTH', error: safeError(failure)]
                 requestFatalShutdown(failure)
+                if (retryPending != null) retryPending[0] = false
                 return
             }
             Map retained = calendarJournal.snapshot().revisions[id].inFlight as Map
@@ -887,6 +891,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     receiptId: outcome?.id, status: outcome?.status ?: 'UNCONFIRMED']
             }
             runtimeStatus[name] = [state: 'RETRYING', error: safeError(failure)]
+            if (retryPending != null) retryPending[0] = true
         }
     }
 
@@ -1173,11 +1178,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
         value
     }
 
-    private <T> T withScope(String kind, String trigger, int attempt, Closure<T> action) {
+    private <T> T withScope(String kind, String trigger, int attempt, Closure<T> action, boolean[] retryPending = null) {
         RunDiagnostics.Scope scope = RunDiagnostics.shared().open(kind: kind, trigger: trigger, attempt: attempt)
         try {
             T value = action.call()
-            scope.finishWork(false)
+            scope.finishWork(retryPending != null && retryPending[0])
             value
         } catch (Throwable failure) {
             scope.end('failed', 'unknown', scope.phase)
