@@ -24,6 +24,12 @@ With routed sync enabled, slow proposal input gathering, computation and Slack d
 - **WHEN** confirmed proposal recovery releases a retained feedback event that stalls in inference
 - **THEN** that event SHALL NOT retain proposal writer coordination or occupy the independent sync execution path
 
+#### Scenario: Recovery dispatch is initially full
+- **WHEN** retained feedback cannot enter the bounded work lane because it is full, and capacity subsequently becomes available
+- **THEN** one coalesced recovery drain SHALL retry admission on work completion and eventually execute eligible retained events without another publication or restart
+- **AND** recovery SHALL preserve retained order, claim only on execution and prevent duplicate queued/executing copies, including duplicates arriving through live intake
+- **AND** retryable recovery SHALL use bounded backoff rather than spin, and shutdown SHALL preserve unadmitted durable payloads
+
 ### Requirement: Proposal capture uses current verified sync state without forced catch-up
 Routed proposals SHALL NOT require an additional full sync cycle before each generation. They SHALL bind a consistent captured local baseline and verified provider inputs; unresolved journal operations, uncommitted projection state or conflicting input evidence SHALL still withhold unsafe proposals. Initial capture and post-gather validation SHALL attempt daemon mutation ownership immediately, then the fail-fast application writer lease, without waiting for either owner or retaining outer writer coordination. Pre-capture proposal reservation SHALL NOT introduce a blocking daemon acquisition. Writer-busy refusal SHALL terminate the attempt retryably without spinning, sleeping or immediate reacquisition; baseline-change races MAY retry once through the same immediate admission protocol. Remote reads SHALL NOT retain writer coordination. Local storage latency is outside this writer-admission guarantee.
 
@@ -52,6 +58,13 @@ Routed proposals SHALL NOT require an additional full sync cycle before each gen
 - **WHEN** current evidence includes an ambiguous operation, uncommitted projection membership or provider drift that existing validation cannot safely interpret
 - **THEN** proposal preparation SHALL fail closed and leave independent sync/reconciliation able to progress
 - **AND** removing pre-plan catch-up SHALL NOT fabricate a common baseline or suppress a conflict
+
+#### Scenario: Ordinary revision preparation is refused before publication
+- **WHEN** an ordinary deterministic or confirmed-AI revision reserves preparation and capture or validation returns retryable before any successor send
+- **THEN** the preparation reservation SHALL be released without persisting `PUBLISHING_REVISION` or changing the predecessor's `ACTIVE` state
+- **AND** a later authorized request SHALL be able to prepare again after contention clears
+- **AND** immediately before publication the exact predecessor SHALL be revalidated as still active and unchanged, then the publishing barrier SHALL be persisted before sending; intervening approval or terminal transition SHALL discard the obsolete successor
+- **AND** Deadline's already-established post-write receipt/barrier and fail-closed behavior after any publishing barrier SHALL NOT be weakened or rolled back on assumed nondelivery
 
 ### Requirement: Intervening edits invalidate proposal application
 A proposal SHALL remain informational until existing mode and exact approval checks permit application. Under serialized writer coordination, application SHALL revalidate its bound live task, occurrence, routing, projection and policy source before dependent writes. An edit after capture SHALL NOT be overwritten merely because proposal delivery or approval happened later.
@@ -93,3 +106,9 @@ Enabled diagnostics SHALL extend the existing run-diagnostics JSON with versione
 - **THEN** application unlock, fail-fast admission and write outcomes SHALL NOT wait for or depend on diagnostic delivery
 - **AND** dropped/overflow/sink-failure counters and incomplete lock coverage SHALL be recorded in bounded diagnostic state, not silently treated as complete evidence
 - **AND** snapshots and event payloads SHALL contain no secrets, raw paths, task/provider/account identifiers or Slack content; existing run-summary consumers SHALL retain compatible field semantics
+
+#### Scenario: Existing diagnostic emission reaches a stalled sink
+- **WHEN** a normal proposal opens its diagnostic scope before writer admission, or guarded work emits existing run/phase/request/retry/summary JSON or human output, while the sink is stalled
+- **THEN** bounded non-waiting dispatch SHALL isolate those existing emissions as well as new lock events, so writer-busy refusal and actual unlock SHALL complete before the sink is released
+- **AND** the heartbeat scheduler SHALL continue bounded snapshot production and non-waiting admission or explicit loss accounting without sink I/O; delivery through the stalled sink is not guaranteed
+- **AND** asynchronous output SHALL preserve captured identity, observation timestamps and existing field semantics, while local scope/summary state SHALL remain usable independently of delivery
