@@ -194,6 +194,7 @@ final class QaCalendarProvisioningService {
             Thread.currentThread().interrupt()
             throw new IllegalStateException('Google Calendar QA operation was interrupted')
         } catch (IllegalStateException e) {
+            if (opened) scope.end('failed', 'http_status', null)
             throw e
         } catch (Exception e) {
             throw new IllegalStateException('Google Calendar QA operation failed')

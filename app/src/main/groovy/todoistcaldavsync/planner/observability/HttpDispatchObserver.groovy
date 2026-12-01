@@ -119,8 +119,8 @@ final class HttpDispatchObserver {
     static String rateLimitReason(int status, String body) {
         if (status == 429) return 'http_429'
         if (status != 403 || !body) return null
-        if (body.contains('userRateLimitExceeded')) return 'userRateLimitExceeded'
-        if (body.contains('rateLimitExceeded')) return 'rateLimitExceeded'
+        if (body.contains('"userRateLimitExceeded"')) return 'userRateLimitExceeded'
+        if (body.contains('"rateLimitExceeded"')) return 'rateLimitExceeded'
         null
     }
 

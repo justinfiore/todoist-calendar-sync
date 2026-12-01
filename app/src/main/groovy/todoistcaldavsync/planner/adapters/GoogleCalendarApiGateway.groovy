@@ -675,6 +675,8 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 String reason = response.rateLimitReason()
                 if (attempt == readAttempts || !(response.statusCode() == 429 || response.statusCode() >= 500 || reason)) {
                     if (attempt == readAttempts && (response.statusCode() == 429 || reason)) observer?.exhausted()
+                    if (response.statusCode() >= 200 && response.statusCode() < 300) observer?.success(response.statusCode())
+                    else observer?.failure(response.statusCode(), HttpDispatchObserver.classifyStatus(response.statusCode(), reason))
                     return response
                 }
                 problem = "HTTP ${response.statusCode()}${reason ? ' (' + reason + ')' : ''}"
@@ -685,22 +687,17 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             long delay = Math.min(30_000L, (1_000L << (attempt - 1)) + ThreadLocalRandom.current().nextLong(1_000L))
             String readKind = path.endsWith('/events') ? 'event list' : 'event read'
             LOG.warning("Google Calendar ${readKind} ${problem}; retry ${attempt + 1}/${readAttempts} in ${delay} ms".toString())
-            long slept = sleepMeasured(delay)
-            observer?.backoff('http', delay, slept)
-            if (Thread.currentThread().isInterrupted()) {
-                throw new GoogleCalendarGatewayException('INTERRUPTED', 'Google Calendar read retry was interrupted')
+            long started = System.nanoTime()
+            try {
+                Thread.sleep(delay)
+                observer?.backoff('http', delay, Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)))
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt()
+                observer?.backoff('http', delay, Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)))
+                observer?.transport(e)
+                throw new GoogleCalendarGatewayException('INTERRUPTED', 'Google Calendar read retry was interrupted', e)
             }
         }
-    }
-
-    private static long sleepMeasured(long delay) {
-        long started = System.nanoTime()
-        try {
-            Thread.sleep(delay)
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt()
-        }
-        Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
     }
 
     private GatewayResponse send(String method, String path, Map query, byte[] body, boolean mutation,
@@ -734,12 +731,15 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 builder.method(method, HttpRequest.BodyPublishers.noBody())
             }
             HttpResponse<InputStream> raw = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
-            String content = readBounded(raw.body(), observer, raw.statusCode(), raw.headers())
+            String content = readBounded(raw.body())
             GatewayResponse response = new GatewayResponse(raw.statusCode(), content, observer)
             String reason = response.rateLimitReason()
-            if (reason) observer?.headers(raw.statusCode(), raw.headers(), content)
-            if (raw.statusCode() >= 200 && raw.statusCode() < 300) observer?.success(raw.statusCode())
-            else observer?.failure(raw.statusCode(), HttpDispatchObserver.classifyStatus(raw.statusCode(), reason))
+            observer?.headers(raw.statusCode(), raw.headers(), reason ? content : null)
+            boolean retryable = !mutation && (raw.statusCode() == 429 || raw.statusCode() >= 500 || reason)
+            if (!retryable) {
+                if (raw.statusCode() >= 200 && raw.statusCode() < 300) observer?.success(raw.statusCode())
+                else observer?.failure(raw.statusCode(), HttpDispatchObserver.classifyStatus(raw.statusCode(), reason))
+            }
             return response
         } catch (InterruptedException e) {
             observer?.transport(e)
@@ -769,9 +769,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         path?.endsWith('/events') ? 'events_range_list' : 'event_get'
     }
 
-    private String readBounded(InputStream input, HttpDispatchObserver observer = null, int status = 0,
-                               java.net.http.HttpHeaders headers = null) {
-        observer?.headers(status, headers, null)
+    private String readBounded(InputStream input) {
         if (input == null) return ''
         input.withCloseable { InputStream stream ->
             ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(maxResponseBytes, 8192L))

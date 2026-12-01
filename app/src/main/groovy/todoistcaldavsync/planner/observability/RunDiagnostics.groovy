@@ -296,7 +296,9 @@ final class RunDiagnostics {
         out.append(' application_retry ').append(formatDuration(waits.application_retry_ms as Long))
         out.append(' unattributed ').append(formatDuration(waits.unattributed_ms as Long))
         out.append('\n')
-        (summary.providers instanceof List ? summary.providers : []).each { Map provider ->
+        Collection providerRows = summary.providers instanceof Map ? ((Map) summary.providers).values() :
+            (summary.providers instanceof Collection ? summary.providers as Collection : [])
+        providerRows.each { provider ->
             String label = provider.provider == 'google_calendar' ? 'Google Calendar' :
                 provider.provider == 'todoist' ? 'Todoist' : provider.provider
             out.append(label).append(': ').append(provider.http_attempts).append(' HTTP attempts (')
@@ -624,8 +626,8 @@ final class RunDiagnostics {
             if (failure) totals.failures.merge(failure, 1L, Long::sum)
             if (status != null) totals.statuses.merge(status.toString(), 1L, Long::sum)
             if (request.rateLimits.get() > 0) {
-                long logicalElapsed = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(owner.nanoClock.getAsLong() - request.openedNanos))
-                Long recovery = request.firstQuotaNanos == null ? null :
+                long logicalElapsed = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(owner.nanoClock.getAsLong() - request.firstDispatchNanos))
+                Long recovery = request.firstQuotaNanos <= 0L ? null :
                     Math.max(0L, TimeUnit.NANOSECONDS.toMillis(owner.nanoClock.getAsLong() - request.firstQuotaNanos))
                 Map episode = [
                     event: 'retry_recovery', schema_version: SCHEMA_VERSION, logical_token: request.token,
@@ -643,7 +645,7 @@ final class RunDiagnostics {
                 if (request.exhausted) totals.exhausted.incrementAndGet()
             }
             requests.remove(request.token)
-            if (seenLogical.size() > 256) seenLogical.clear()
+            seenLogical.removeAll { token -> !requests.containsKey(token) && seenLogical.size() > 64 }
         }
     }
 
@@ -671,11 +673,11 @@ final class RunDiagnostics {
         void status(int code, String reason = null) {
             totals.statuses.merge(code.toString(), 0L, Long::sum)
             boolean recognized = code == 429 || reason in RATE_LIMIT_REASONS
-            if (recognized && request.rateLimits.get() >= ordinal) return
+            if (recognized && request.rateLimits.get() > 0 && request.terminal != null) return
             if (recognized) {
                 totals.rateLimits.incrementAndGet()
                 request.rateLimits.incrementAndGet()
-                if (request.firstQuotaNanos == 0L) request.firstQuotaNanos = scope.owner.nanoClock.getAsLong()
+                if (request.firstQuotaNanos < 0L) request.firstQuotaNanos = scope.owner.nanoClock.getAsLong()
                 String bucket = code == 429 ? 'http_429' : reason
                 if (RATE_LIMIT_REASONS.contains(bucket)) totals.rateReasons.merge(bucket, 1L, Long::sum)
             }
@@ -834,7 +836,8 @@ final class RunDiagnostics {
         final AtomicLong requestTime = new AtomicLong()
         final AtomicLong scheduledBackoff = new AtomicLong()
         final AtomicLong elapsedBackoff = new AtomicLong()
-        volatile long firstQuotaNanos = 0L
+        volatile long firstDispatchNanos
+        volatile long firstQuotaNanos = -1L
         volatile Long lastHintMs = null
         volatile boolean exhausted = false
         volatile boolean closed = false
@@ -846,6 +849,7 @@ final class RunDiagnostics {
             this.operation = operation
             this.pageKind = pageKind
             this.openedNanos = openedNanos
+            this.firstDispatchNanos = openedNanos
         }
     }
 

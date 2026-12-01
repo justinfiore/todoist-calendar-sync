@@ -327,6 +327,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
             }
             last.observer?.backoff('http', 0L, 0L)
         }
+        last?.observer?.failure(last.statusCode(), 'http_status')
         return last
     }
 
@@ -349,11 +350,15 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
                 builder.method(method, HttpRequest.BodyPublishers.noBody())
             }
             HttpResponse<InputStream> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
-            observer.headers(response.statusCode(), response.headers(), null)
-            GatewayResponse gateway = new GatewayResponse(response.statusCode(), readBounded(response.body()), observer)
-            if (response.statusCode() >= 200 && response.statusCode() < 300) observer.success(response.statusCode())
-            else observer.failure(response.statusCode(), HttpDispatchObserver.classifyStatus(response.statusCode(),
-                response.statusCode() == 429 ? 'http_429' : null))
+            String content = readBounded(response.body())
+            observer.headers(response.statusCode(), response.headers(), response.statusCode() == 429 ? '{"reason":"http_429"}' : null)
+            GatewayResponse gateway = new GatewayResponse(response.statusCode(), content, observer)
+            boolean retryableRead = method == 'GET' && (response.statusCode() == 429 || response.statusCode() >= 500)
+            if (!retryableRead) {
+                if (response.statusCode() >= 200 && response.statusCode() < 300) observer.success(response.statusCode())
+                else observer.failure(response.statusCode(), HttpDispatchObserver.classifyStatus(response.statusCode(),
+                    response.statusCode() == 429 ? 'http_429' : null))
+            }
             return gateway
         } catch (InterruptedException e) {
             observer?.transport(e)
