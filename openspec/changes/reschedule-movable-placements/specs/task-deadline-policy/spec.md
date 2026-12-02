@@ -23,13 +23,18 @@ The scheduler SHALL reject completion after an effective hard Deadline and give 
 - **THEN** the planner SHALL propose moving the ordinary placement and SHALL schedule the hard task on time
 
 #### Scenario: An unprotected hand-moved time blocks a hard deadline
-- **WHEN** `keep_manual_moves` is false and an optimizer-eligible hand-moved placement is neither explicitly frozen nor inside the configured freeze window, and occupies the only interval in which a hard task can finish on time
+- **WHEN** `keep_manual_moves` is false and an optimizer-eligible hand-moved placement is neither explicitly frozen nor inside the configured freeze window, and moving it from the only interval usable by a waiting hard task permits both tasks to be scheduled within their hard constraints
 - **THEN** the planner SHALL propose moving that placement and SHALL schedule the hard task on time, subject to the existing approval policy for applying moves
 
 #### Scenario: Squatters' rights do not override needed hard capacity
-- **WHEN** an unprotected hand-moved incumbent's interval is needed to complete otherwise feasible hard work on time
+- **WHEN** all hard commitments can be completed on time only by moving an unprotected hand-moved incumbent out of its current interval
 - **THEN** hard-capacity protection SHALL take precedence over the incumbent's soft retention preference
 - **AND** the incumbent SHALL remain eligible for a proposed move rather than being treated as a hard blocker
+
+#### Scenario: Equally ranked hard commitments cannot both fit
+- **WHEN** an unprotected hand-moved incumbent and a competing hard task have the same Todoist priority, effective deadline date, and hard classification, and insufficient capacity exists to complete both before their deadline even if the incumbent moves
+- **THEN** the incumbent SHALL retain its feasible current interval and the competing task SHALL be reported at risk
+- **AND** capacity-pressure differences or task ordering SHALL NOT evict the incumbent in this exact tie
 
 #### Scenario: Manual-labeled capacity remains unavailable even to hard work
 - **WHEN** a task carrying the configured manual label occupies the only interval in which another task can meet a hard deadline

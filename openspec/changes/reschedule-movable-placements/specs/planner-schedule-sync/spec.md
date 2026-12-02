@@ -23,7 +23,7 @@ An approved plan SHALL bind task schedule, native/effective durations, recurrenc
 
 #### Scenario: Ordinary current time is not a lock
 - **WHEN** an optimizer-eligible planner-owned task has a current time the user did not move by hand and that time is outside the freeze window
-- **THEN** a new proposal MAY move it to resolve a conflict or meet a deadline, and approving the proposal SHALL be what authorizes the move
+- **THEN** a new proposal MAY move it to resolve a conflict or meet a deadline; application SHALL remain subject to the configured approval window and operating-mode policy
 
 #### Scenario: Hand-move protection is disabled
 - **WHEN** `keep_manual_moves` is false and an optimizer-eligible detected hand-moved placement is neither explicitly frozen nor inside the configured freeze window
@@ -56,16 +56,24 @@ A task carrying the label configured by `planner.tasks.manual_label` (default `m
 - **THEN** the planner SHALL NOT automatically place it or invent an interval to block
 
 ### Requirement: Movable hand-moved placements have squatters' rights against equal-ranked work
-For an optimizer-eligible hand-moved placement outside the freeze window and not explicitly frozen, with `keep_manual_moves` false, the scheduler SHALL prefer keeping its current feasible interval over assigning that interval to competing work of equal Todoist priority and equal deadline urgency under the existing policy, including hard/soft classification and capacity pressure. Stable task IDs and incidental placement bonuses SHALL NOT defeat this preference. The incumbent SHALL remain movable, not a hard blocker: higher-priority or more deadline-urgent work MAY displace it, and feasibility and hard-deadline capacity constraints SHALL take precedence. This preference SHALL apply only to retaining the current interval, not to arbitrary alternative intervals.
+For an optimizer-eligible hand-moved placement outside the freeze window and not explicitly frozen, with `keep_manual_moves` false, the scheduler SHALL retain its current feasible interval against a competitor with the same Todoist priority, effective deadline date, and hard/soft classification; two absent deadlines SHALL also match. Capacity-pressure differences, stable task IDs, and incidental placement bonuses SHALL NOT defeat this exact tie. At equal priority, a sooner deadline with no weaker classification, or a harder deadline with no later date, SHALL outrank the incumbent. Other importance trade-offs SHALL use the existing priority-weight plus deadline-urgency scoring components and deadline policy, excluding incidental placement bonuses and movement costs; equal importance scores SHALL favor the incumbent. The incumbent SHALL remain movable, not a hard blocker. Feasibility and preservation of otherwise feasible completion of all hard commitments SHALL take precedence; when equally ranked hard tasks cannot both fit, the incumbent SHALL win and the other SHALL be reported at risk. This preference SHALL apply only to retaining the current interval, not to arbitrary alternative intervals. Application SHALL remain subject to its independent approval and operating-mode policy.
 
 #### Scenario: Equal-ranked newcomer cannot evict a feasible incumbent
-- **WHEN** a hand-moved incumbent and an earlier-sorting newcomer compete for the incumbent's feasible current interval, their Todoist priority and deadline urgency are equal, and `keep_manual_moves` is false with neither placement frozen
+- **WHEN** a hand-moved incumbent and an earlier-sorting newcomer compete for the incumbent's feasible current interval, their Todoist priority, effective deadline date, and hard/soft classification match, `keep_manual_moves` is false with neither placement frozen, and moving the incumbent is not needed to preserve otherwise feasible completion of all hard commitments
 - **THEN** the incumbent SHALL retain that interval and the newcomer SHALL use another feasible interval or remain unscheduled if none exists
 - **AND** task ordering or incidental batching or context bonuses SHALL NOT reverse that result
 
-#### Scenario: More important or urgent work may displace the incumbent
-- **WHEN** a higher-priority or more deadline-urgent task needs an unprotected hand-moved incumbent's interval
-- **THEN** the scheduler MAY propose moving the incumbent, subject to the existing approval policy for application
+#### Scenario: An earlier deadline wins at equal priority and classification
+- **WHEN** an equal-priority competitor with the same hard/soft classification needs an unprotected hand-moved incumbent's interval and has an earlier effective deadline
+- **THEN** the competitor SHALL outrank the incumbent for that interval and the planner MAY propose moving the incumbent
+
+#### Scenario: A harder deadline wins at equal priority and date
+- **WHEN** an equal-priority competitor needs an unprotected hand-moved incumbent's interval, both have the same effective deadline date, and the competitor's deadline is hard while the incumbent's is soft
+- **THEN** the competitor SHALL outrank the incumbent for that interval and the planner MAY propose moving the incumbent
+
+#### Scenario: Mixed importance comparisons use existing scoring
+- **WHEN** competing work has higher Todoist priority but a later deadline, or an earlier soft deadline competes with a later hard deadline
+- **THEN** the existing priority-weight plus deadline-urgency score SHALL determine which task outranks the other, with an equal importance score favoring the incumbent rather than an incidental placement bonus or task ID
 
 #### Scenario: Squatters' rights cannot preserve a conflict
 - **WHEN** a hand-moved incumbent's current interval conflicts with a hard blocker or another current placement
