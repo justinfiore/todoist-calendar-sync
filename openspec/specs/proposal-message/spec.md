@@ -20,6 +20,13 @@ A proposal that carries deadline-risk rows SHALL render them under a heading tha
 - **WHEN** a proposal has two deadline-risk rows
 - **THEN** the table SHALL appear under a heading naming the count, and each row SHALL include its reason
 
+### Requirement: Proposals omit the unscheduled task list
+A proposal message SHALL NOT include an Unscheduled section or enumerate tasks merely because they were not scheduled. Unscheduled tasks that meet the deadline-risk policy SHALL remain in the deadline-risk table.
+
+#### Scenario: Unscheduled tasks include deadline risks and ordinary backlog
+- **WHEN** a plan contains both an unscheduled task at deadline risk and an unscheduled task without a deadline
+- **THEN** the proposal SHALL include the at-risk task in the deadline-risk table, SHALL NOT list the ordinary backlog task, and SHALL NOT include an Unscheduled section
+
 ### Requirement: Proposed changes come before the schedule
 A proposal message SHALL list what would change before it lists the schedule. Each change SHALL name the task by title, link the task, and give the current time and the proposed time when both exist.
 

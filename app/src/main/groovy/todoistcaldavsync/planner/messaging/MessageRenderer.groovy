@@ -224,9 +224,6 @@ class MessageRenderer {
             sections.addAll(deadlineRiskSections(risks))
         }
         sections << changesSection(plan, proposed, tasks)
-        sections << MessageSections.text("Unscheduled: ${unsched.size()}", unsched.collect { UnscheduledTask u ->
-            ['- ', taskSpan(u.task.id, u.task.content), ": ${u.reason}${u.code ? " [${u.code}]" : ''}".toString()]
-        })
         sections << MessageSections.text(
             placed ? "Proposed schedule: ${countOf(placed.size(), 'placement')}" : 'Proposed schedule: no new or moved placements',
             placed.collect { ScheduledBlock b ->

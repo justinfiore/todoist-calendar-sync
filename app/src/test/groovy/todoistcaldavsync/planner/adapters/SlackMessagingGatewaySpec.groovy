@@ -259,6 +259,8 @@ class SlackMessagingGatewaySpec extends Specification {
         posts.drop(1).every { it.thread_ts == '5000.1' }
         posts.every { it.text.length() <= SlackMessagingGateway.SLACK_TEXT_LIMIT }
         !text.contains('omitted')
+        !text.contains('Unscheduled:')
+        !text.contains('no slot before the Deadline')
 
         and: 'the risk table is captioned with its count, continued with its header, and has a reason in every row'
         tables.size() > 1

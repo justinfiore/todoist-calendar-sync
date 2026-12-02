@@ -361,6 +361,27 @@ class MessageRendererSpec extends Specification {
         msg.body.contains('1 elevate to P2')
     }
 
+    def "proposals omit unscheduled backlog but keep unscheduled deadline risks"() {
+        given:
+        def original = proposalPlan()
+        def backlog = task('8006', 'Sort old photos')
+        def plan = Plan.builder().id(original.id).version(original.version).createdAt(now).mode(original.mode)
+            .tasks(original.tasks + backlog).scheduledBlocks(original.scheduledBlocks).changes(original.changes)
+            .unscheduled(original.unscheduled + new UnscheduledTask(backlog, 'no room in this window', 'no_capacity', [:]))
+            .build()
+
+        when:
+        def msg = proposalRenderer().renderProposal(plan, now, 'eight-day', Duration.ofDays(8))
+
+        then:
+        !msg.body.contains('Unscheduled:')
+        !msg.body.contains('Sort old photos')
+        !msg.body.contains('no weather-safe slot is available')
+        !msg.metadata.sections.any { it.heading?.startsWith('Unscheduled') }
+        msg.metadata.sections.find { it.kind == 'table' }.rows*.getAt(1)*.text == ['Write report', 'Paint the Deck']
+        msg.metadata.unscheduled == 2
+    }
+
     def "one task at risk is counted in the singular"() {
         given:
         def one = proposalPlan()
