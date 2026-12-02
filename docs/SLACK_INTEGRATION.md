@@ -170,6 +170,18 @@ thread while retaining the exact previous/current plan and proposal identities. 
 root messages, bot messages, unauthorized actors, duplicate Slack events, and stale/unknown threads
 cannot apply changes.
 
+A proposal message begins with the planning run and the window it was built for, as dates in the
+messaging timezone. It then shows, in this order: the Deadline-risk table, the proposed changes with
+each task's current and proposed time, unscheduled tasks, the placements the proposal sets, and the
+approval commands. Every task is named by its title as a link to the Todoist task. Placements already
+on the calendar that the proposal does not change are given as a count, not listed.
+
+A proposal that exceeds one Slack message (3,000 characters of text) continues as replies in the
+message's own thread, in order, and the first message says so. Nothing is cut: a section that does not
+fit in the room left moves whole to the next reply, and a table or list longer than one message
+continues with its heading and column header repeated and only whole rows in each reply. A retry
+after a failed reply resumes with that reply and does not post the channel message again.
+
 Manual `plan` and thread `replan` do not consume or move calendar occurrences. Fresh same-run
 publication queues behind an in-progress scheduled publication's automatic retries. Scheduling alone
 never approves or applies a proposal; independently enabled sync, writeback or lifecycle features may

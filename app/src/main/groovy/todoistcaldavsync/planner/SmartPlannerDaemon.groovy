@@ -621,10 +621,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
             Duration horizon = overrideHorizon(run.horizon as Duration, conversation.overrides)
             Plan plan = orchestrator.preview(now, now.plus(horizon), conversation.planId, conversation.overrides)
             Proposal proposal = Proposal.fromPlan(plan)
-            Message rendered = renderer().renderProposal(plan, now)
+            Message rendered = renderer().renderProposal(plan, now, conversation.runName, horizon, null,
+                conversation.iteration + 1)
             Map message = rendered.toMap()
-            message.body = "*Revised proposal — iteration ${conversation.iteration + 1}*\n" +
-                "For Deadline changes, begin your reply with `proposal ${proposal.id}` on its own line, followed by your numbered instructions.\n${rendered.body}"
             message.destination = event.channelId
             message.idempotencyKey = "replan:${event.eventId}:${proposal.id}"
             message.metadata = new LinkedHashMap(rendered.metadata ?: [:])
@@ -684,13 +683,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Duration horizon = overrideHorizon(run.horizon as Duration, overrides)
         Plan plan = confirmedPlan ?: orchestrator.preview(now, now.plus(horizon), prior.planId, overrides)
         Proposal proposal = Proposal.fromPlan(plan)
-        Message message = renderer().renderProposal(plan, now)
+        Message message = renderer().renderProposal(plan, now, prior.runName, horizon, null, prior.iteration + 1)
         // Fail closed before exposing a new human-visible identity. If delivery or
         // final persistence fails, the old plan is no longer approvable.
         conversations.save(prior.withStatus('PUBLISHING_REVISION', now))
         Map revised = message.toMap()
-        revised.body = "*Revised proposal — iteration ${prior.iteration + 1}*\n" +
-            "For Deadline changes, begin your reply with `proposal ${proposal.id}` on its own line, followed by your numbered instructions.\n${message.body}"
         revised.destination = event.channelId
         revised.idempotencyKey = "replan:${event.eventId}:${proposal.id}"
         revised.metadata = new LinkedHashMap(message.metadata ?: [:])
@@ -724,7 +721,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
         Plan plan = orchestrator.preview(startedAt, startedAt.plus(horizon), previous?.planId, overrides)
         Proposal proposal = Proposal.fromPlan(plan)
-        Message rendered = inPhase(RunDiagnostics.current(), 'render') { renderer().renderProposal(plan, startedAt) }
+        Message rendered = inPhase(RunDiagnostics.current(), 'render') { renderer().renderProposal(plan, startedAt, name, horizon) }
             .withDeliveryKey("daemon:${name}:${proposal.id}", [planningRun: name, horizon: horizon.toString()])
         PublishedMessage published = inPhase(RunDiagnostics.current(), 'publish') { surface.publishProposal(rendered) }
         if (!published.delivered()) throw new IllegalStateException(published.error ?: 'proposal delivery failed')
@@ -832,7 +829,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 Plan plan = orchestrator.preview(now, now.plus(horizon), previous?.planId, [:])
                 Proposal proposal = Proposal.fromPlan(plan)
                 Map message = inPhase(RunDiagnostics.current(), 'render') {
-                    renderer().renderProposal(plan, now)
+                    renderer().renderProposal(plan, now, name, horizon)
                 }.withDeliveryKey(work.deliveryKey.toString(),
                     [planningRun: name, horizon: horizon.toString()]).toMap()
                 message.destination = revision.config.destination

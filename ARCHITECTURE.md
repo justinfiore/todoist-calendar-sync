@@ -500,6 +500,8 @@ Before provider send, the delivery ledger atomically claims the idempotency key.
 - Runtime guide: `docs/SLACK_INTEGRATION.md`
 - Main surface: `planner/messaging/SlackSocketModeMessagingSurface.groovy`
 - One-shot outbound adapter: `planner/adapters/SlackMessagingGateway.groovy`
+- Continuation of a long message in its thread: `planner/adapters/SlackMessagePages.groovy`, over the
+  sections a message declares in `planner/messaging/MessageSections.groovy`
 - Daemon command/feedback logic: `planner/SmartPlannerDaemon.groovy`
 - Rendering and scheduled intents: `planner/messaging/MessageRenderer.groovy` and `MessagingService.groovy`
 

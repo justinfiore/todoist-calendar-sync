@@ -8,6 +8,7 @@ import todoistcaldavsync.planner.domain.Proposal
 import todoistcaldavsync.planner.domain.ScheduledBlock
 import todoistcaldavsync.planner.domain.Task
 import todoistcaldavsync.planner.domain.UnscheduledTask
+import todoistcaldavsync.planner.recurrence.LifecycleSupport
 import todoistcaldavsync.planner.scheduling.DeadlinePolicy
 
 import java.nio.charset.StandardCharsets
@@ -37,6 +38,18 @@ class MessageRenderer {
         DateTimeFormatter.ofPattern('EEE MMM d').withLocale(Locale.US)
     private static final DateTimeFormatter HUMAN_DATETIME =
         DateTimeFormatter.ofPattern('EEE MMM d, yyyy h:mm a').withLocale(Locale.US)
+    private static final DateTimeFormatter WINDOW_DATE =
+        DateTimeFormatter.ofPattern('EEE MMM d, yyyy').withLocale(Locale.US)
+
+    private static final String CHANGE_SAFE = 'safe'
+    private static final String CHANGE_APPROVAL = 'approval'
+    private static final String CHANGE_PROTECTED = 'protected'
+    private static final String CHANGE_WEATHER = 'weather'
+    private static final Map<String, String> CHANGE_LABELS = [
+        (CHANGE_SAFE): 'safe (apply-safe eligible)', (CHANGE_APPROVAL): 'approval required',
+        (CHANGE_PROTECTED): 'frozen/manual (protected)', (CHANGE_WEATHER): 'weather-driven']
+    private static final Map<String, String> CHANGE_TAGS = [
+        (CHANGE_APPROVAL): 'approval-required', (CHANGE_PROTECTED): 'protected', (CHANGE_WEATHER): 'weather']
 
     private final ZoneId zone
     private final String destination
@@ -173,9 +186,190 @@ class MessageRenderer {
         return !deadlineDay.isAfter(windowEnd)
     }
 
-    Message renderProposal(Plan plan, Instant now, DeliveryContext delivery = null) {
+    /**
+     * Proposal of the planning run {@code runName} for the window that starts at {@code now} and
+     * lasts {@code horizon}. It leads with the run and window, then what needs a decision and what
+     * would change. Placements the proposal leaves alone are counted, not listed. The message
+     * carries its sections in metadata so an adapter can continue a long proposal at section
+     * boundaries; the body is their plain text.
+     *
+     * @param revisionIteration iteration number when this proposal revises an earlier one in its thread
+     */
+    Message renderProposal(Plan plan, Instant now, String runName, Duration horizon,
+                           DeliveryContext delivery = null, Integer revisionIteration = null) {
         requireNow(now)
-        renderSummary(plan, KIND_PROPOSAL, 'proposal', null, now, delivery)
+        if (plan == null) {
+            throw new IllegalArgumentException('plan is required')
+        }
+        Proposal proposal = Proposal.fromPlan(plan)
+        String hash = proposal.planHash
+        Map<String, Task> tasks = (plan.tasks ?: []).collectEntries { [(it.id): it] }
+        List<PlanChange> proposed = (plan.changes ?: []).findAll { !isKeep(it) }
+        Set<String> changedIds = proposed*.taskId.findAll { it } as Set
+        Set<String> keptIds = (plan.changes ?: []).findAll { isKeep(it) }*.taskId as Set
+        // Only a placement every member of which is kept is known to be unchanged.
+        def (List<ScheduledBlock> unchanged, List<ScheduledBlock> placed) =
+            plan.scheduledBlocks.toSorted { a, b -> a.start <=> b.start }.split { ScheduledBlock b ->
+                b.taskIds.every { keptIds.contains(it) && !changedIds.contains(it) }
+            }
+        List<UnscheduledTask> unsched = plan.unscheduled ?: []
+        DeadlineRiskInventory risks = deadlineRisks(plan, now)
+
+        List<String> revision = revisionIteration == null ? [] : [
+            "Revised proposal — iteration ${revisionIteration}".toString(),
+            "For Deadline changes, begin your reply with `proposal ${proposal.id}` on its own line, followed by your numbered instructions.".toString()
+        ]
+        List<Map> sections = [MessageSections.text(runLine(runName, now, horizon), revision)]
+        if (risks != null) {
+            sections.addAll(deadlineRiskSections(risks))
+        }
+        sections << changesSection(plan, proposed, tasks)
+        sections << MessageSections.text(
+            placed ? "Proposed schedule: ${countOf(placed.size(), 'placement')}" : 'Proposed schedule: no new or moved placements',
+            placed.collect { ScheduledBlock b ->
+                List entry = ["- ${fmtRange(b.start, b.end)} — ".toString()]
+                entry.addAll(blockSpans(b, tasks))
+                if (b.frozen) entry << ' [frozen]'
+                if (b.focusBlock) entry << ' [focus]'
+                entry
+            })
+        if (unchanged) {
+            sections << MessageSections.text('Already on the calendar, not part of this proposal:',
+                ["- ${countOf(unchanged.size(), 'placement')}, not listed here".toString()])
+        }
+        List<String> notes = noteLines(plan)
+        if (notes) {
+            sections << MessageSections.text('Notes:', notes)
+        }
+        sections << MessageSections.text(null, identityLines(plan, proposal, hash, now))
+        sections << MessageSections.text('Structured actions:', actionLines(proposal, hash))
+
+        LocalDate windowStart = horizon != null ? now.atZone(zone).toLocalDate() : null
+        LocalDate windowEnd = horizon != null ? now.plus(horizon).atZone(zone).toLocalDate() : null
+        return Message.builder()
+            .kind(KIND_PROPOSAL)
+            .subject("Proposal ${proposal.id}")
+            .body(MessageSections.plainText(sections))
+            .destination(destination)
+            .planId(plan.id)
+            .planVersion(plan.version)
+            .planHash(hash)
+            .proposalId(proposal.id)
+            .idempotencyKey(deliveryIdempotencyKey(plan, KIND_PROPOSAL, destination, horizon, delivery, null))
+            .createdAt(now)
+            .metadata([
+                (MessageSections.KEY): sections,
+                planningRun  : runName,
+                horizon      : horizon?.toString(),
+                horizonDays  : horizon != null ? horizon.toDays() : null,
+                rangeStart   : windowStart?.toString(),
+                rangeEnd     : windowEnd?.toString(),
+                zone         : zone.id,
+                blockCount   : plan.scheduledBlocks.size(),
+                unscheduled  : unsched.size(),
+                generatedAt  : now.toString(),
+                planCreatedAt: plan.createdAt?.toString(),
+                contentKey   : contentIdentityKey(plan, KIND_PROPOSAL, destination, horizonLabel(horizon)),
+                scheduleId   : delivery?.scheduleId ?: ScheduleOccurrence.MANUAL_SCHEDULE_ID,
+                occurrenceKey: delivery?.occurrenceKey ?: ScheduleOccurrence.MANUAL_OCCURRENCE,
+                deadlineRisks: risks?.rows?.collect { it.toMap(zone) + [policyIdentity: risks.policyIdentity] } ?: [],
+                deadlinePolicyIdentity: risks?.policyIdentity
+            ])
+            .build()
+    }
+
+    /** First line of a proposal. A run or window that was not supplied is named as missing. */
+    private String runLine(String runName, Instant start, Duration horizon) {
+        String run = runName?.trim() ? "Planning run ${runName.trim()}" : 'Planning run not recorded'
+        String window = horizon == null ? 'window not recorded'
+            : "${WINDOW_DATE.format(start.atZone(zone))} – ${WINDOW_DATE.format(start.plus(horizon).atZone(zone))} (${zone.id})"
+        "${run} · ${window}"
+    }
+
+    /** Row numbers are the inventory's; they are stored with the proposal and never renumbered here. */
+    private List<Map> deadlineRiskSections(DeadlineRiskInventory risks) {
+        if (!risks.rows) {
+            return [MessageSections.text('Deadline risk: none',
+                ['No in-window Deadline is unscheduled or finishing late in this proposal.'])]
+        }
+        List<List> rows = risks.rows.collect { DeadlineRiskInventory.Row row ->
+            String conflict = row.classification.conflict ? " (${row.classification.conflict})" : ''
+            [row.number.toString(),
+             taskSpan(row.task.id, row.task.content),
+             bounded(row.task.projectName ?: row.task.projectId ?: 'no project', 60),
+             row.deadlineDate?.toString() ?: 'none',
+             row.classification.modeLabel(),
+             row.displayPriority(),
+             "${row.reason}${conflict}".toString()]
+        }
+        int count = rows.size()
+        [MessageSections.table('deadline-risk',
+            "Deadline risk: ${count} ${count == 1 ? 'task needs' : 'tasks need'} a decision",
+            ['#', 'Task', 'Project', 'Deadline', 'Policy', 'Priority', 'Reason'], rows),
+         MessageSections.text(null, [
+             'A warning describes this proposal. It is not proof that no feasible plan exists.',
+             'Reply in this thread to change a Deadline or raise priority, for example:',
+             '1 elevate to P2', 'change deadline to Dec 5 for 2', '3 push back two weeks'])]
+    }
+
+    private Map changesSection(Plan plan, List<PlanChange> proposed, Map<String, Task> tasks) {
+        if (!proposed) {
+            return MessageSections.text('Proposed changes: none', [])
+        }
+        Map<String, Integer> counts = [:]
+        List entries = proposed.collect { PlanChange c ->
+            String category = changeCategory(plan, c)
+            counts[category] = (counts[category] ?: 0) + 1
+            String current = fmtWhen(c.previousStart, c.previousEnd)
+            String next = fmtWhen(c.newStart, c.newEnd)
+            String times = current && next ? "now ${current} → proposed ${next}"
+                : next ? "proposed ${next}" : current ? "now ${current}" : 'no time'
+            String tag = CHANGE_TAGS[category] ? " [${CHANGE_TAGS[category]}]" : ''
+            ['- ', taskSpan(c.taskId, tasks[c.taskId]?.content ?: singleTaskBlockTitle(plan, c.taskId)),
+             " — ${c.type ?: 'change'}: ${times}${c.reason ? ' — ' + c.reason : ''}${tag}".toString()]
+        }
+        String breakdown = CHANGE_LABELS.findAll { counts[it.key] }.collect { "${counts[it.key]} ${it.value}" }.join(', ')
+        MessageSections.text("Proposed changes: ${proposed.size()} — ${breakdown}", entries)
+    }
+
+    /** A block is named by its title; each member task is the link. */
+    private List blockSpans(ScheduledBlock b, Map<String, Task> tasks) {
+        if (b.taskIds.size() == 1) {
+            return [taskSpan(b.taskIds[0], b.title)]
+        }
+        List spans = ["${b.title}: ".toString()]
+        b.taskIds.eachWithIndex { String id, int index ->
+            if (index > 0) spans << ', '
+            spans << taskSpan(id, tasks[id]?.content)
+        }
+        spans
+    }
+
+    private static String singleTaskBlockTitle(Plan plan, String taskId) {
+        plan.scheduledBlocks.find { it.taskIds == [taskId] }?.title
+    }
+
+    /** The task's title as a link to the task. The task id is never the visible label. */
+    private static Map taskSpan(String taskId, String title) {
+        String url = null
+        try {
+            url = taskId ? LifecycleSupport.taskLink(taskId) : null
+        } catch (IllegalArgumentException ignored) {
+            // An id that cannot form a safe link is shown by title only.
+        }
+        MessageSections.link(bounded(title?.trim() ?: 'Untitled task', 120), url)
+    }
+
+    private static String bounded(String text, int max) {
+        text.length() <= max ? text : text.substring(0, max - 1) + '…'
+    }
+
+    private static String countOf(int count, String noun) {
+        "${count} ${noun}${count == 1 ? '' : 's'}"
+    }
+
+    private static boolean isKeep(PlanChange change) {
+        change.type == 'keep' || change.type == 'kept'
     }
 
     private static void requireNow(Instant now) {
@@ -208,10 +402,8 @@ class MessageRenderer {
             sb << "Today's feasible plan\n"
         } else if (kind == KIND_WEEKLY) {
             sb << "Weekly plan summary\n"
-        } else if (kind == KIND_MEDIUM) {
-            sb << "Medium-horizon plan summary\n"
         } else {
-            sb << "Plan proposal\n"
+            sb << "Medium-horizon plan summary\n"
         }
 
         long capacityMinutes = sumBlockMinutes(blocks)
@@ -258,9 +450,6 @@ class MessageRenderer {
         }
 
         DeadlineRiskInventory risks = deadlineRisks(plan, now)
-        if (kind == KIND_PROPOSAL && risks != null) {
-            appendDeadlineRisks(sb, risks)
-        }
         appendProposalFooter(sb, plan, proposal, hash, now)
 
         String subject
@@ -268,10 +457,8 @@ class MessageRenderer {
             subject = "Daily plan — ${today.format(DateTimeFormatter.ofPattern('EEE MMM d').withLocale(Locale.US))}"
         } else if (kind == KIND_WEEKLY) {
             subject = "Weekly plan summary"
-        } else if (kind == KIND_MEDIUM) {
-            subject = "Medium-horizon plan summary"
         } else {
-            subject = "Proposal ${proposal.id}"
+            subject = "Medium-horizon plan summary"
         }
 
         String contentKey = contentIdentityKey(plan, kind, destination, horizonLabel(horizon))
@@ -312,23 +499,6 @@ class MessageRenderer {
         DeadlineRiskInventory.derive(plan, deadlinePolicy, now, horizonEnd)
     }
 
-    private void appendDeadlineRisks(StringBuilder sb, DeadlineRiskInventory risks) {
-        sb << "\nDeadline risk:\n"
-        if (!risks.rows) {
-            sb << "- No in-window Deadline is unscheduled or finishing late in this proposal.\n"
-            return
-        }
-        sb << "A warning describes this proposal. It is not proof that no feasible plan exists.\n"
-        risks.rows.each { DeadlineRiskInventory.Row row ->
-            String project = row.task.projectName ?: row.task.projectId ?: 'no project'
-            String conflict = row.classification.conflict ? " (${row.classification.conflict})" : ''
-            sb << "${row.number}. ${row.task.content} <${row.taskUrl()}> | ${project} | "
-            sb << "${row.deadlineDate} | ${row.classification.modeLabel()} | ${row.displayPriority()} | ${row.reason}${conflict}\n"
-        }
-        sb << "Reply in this thread to change a Deadline or raise priority, for example:\n"
-        sb << "1 elevate to P2\nchange deadline to Dec 5 for 2\n3 push back two weeks\n"
-    }
-
     private void appendChangesSection(StringBuilder sb, Plan plan) {
         List<PlanChange> changes = plan.changes ?: []
         List<PlanChange> safe = []
@@ -336,22 +506,12 @@ class MessageRenderer {
         List<PlanChange> frozenOrManual = []
         List<PlanChange> weatherDriven = []
         changes.each { PlanChange c ->
-            boolean ar = c.metadata?.approvalRequired == true || c.metadata?.approvalRequired == 'true'
-            boolean weather = c.metadata?.weather != null ||
-                (c.reason ?: '').toLowerCase(Locale.ROOT).contains('weather')
-            // Infer frozen/manual from matching blocks
-            boolean protectedChange = false
-            if (c.taskId) {
-                def block = plan.scheduledBlocks.find { it.taskIds?.contains(c.taskId) }
-                if (block?.frozen || block?.manualOverride) {
-                    protectedChange = true
-                }
-            }
-            if (protectedChange) {
+            String category = changeCategory(plan, c)
+            if (category == CHANGE_PROTECTED) {
                 frozenOrManual << c
-            } else if (ar) {
+            } else if (category == CHANGE_APPROVAL) {
                 approvalRequired << c
-            } else if (weather) {
+            } else if (category == CHANGE_WEATHER) {
                 weatherDriven << c
             } else {
                 safe << c
@@ -373,6 +533,24 @@ class MessageRenderer {
         sb << '\n'
     }
 
+    /** Safe versus approval-required distinction shared by summaries and proposals. */
+    private static String changeCategory(Plan plan, PlanChange c) {
+        // Infer frozen/manual from matching blocks
+        if (c.taskId) {
+            def block = plan.scheduledBlocks.find { it.taskIds?.contains(c.taskId) }
+            if (block?.frozen || block?.manualOverride) {
+                return CHANGE_PROTECTED
+            }
+        }
+        if (c.metadata?.approvalRequired == true || c.metadata?.approvalRequired == 'true') {
+            return CHANGE_APPROVAL
+        }
+        if (c.metadata?.weather != null || (c.reason ?: '').toLowerCase(Locale.ROOT).contains('weather')) {
+            return CHANGE_WEATHER
+        }
+        return CHANGE_SAFE
+    }
+
     private String formatChange(PlanChange c) {
         String t = c.type ?: 'change'
         String task = c.taskId ?: '?'
@@ -383,36 +561,39 @@ class MessageRenderer {
 
     private void appendNotes(StringBuilder sb, Plan plan) {
         sb << "Notes:\n"
-        boolean any = false
+        List<String> notes = noteLines(plan)
+        if (!notes) {
+            sb << "- _(none)_\n"
+        }
+        notes.each { sb << it << '\n' }
+        sb << '\n'
+    }
+
+    /** Capacity / weather notes from metrics + explanations. */
+    private static List<String> noteLines(Plan plan) {
+        List<String> notes = []
         if (plan.metrics) {
             def cap = plan.metrics.availableCapacityMinutes ?: plan.metrics.capacityMinutes
             if (cap != null) {
-                sb << "- Capacity metric: ${formatDurationMinutes(cap as long)}\n"
-                any = true
+                notes << "- Capacity metric: ${formatDurationMinutes(cap as long)}".toString()
             }
             def weatherTs = plan.metrics.forecastRetrievedAt ?: plan.metrics.weatherRetrievedAt
             if (weatherTs != null) {
-                sb << "- Forecast retrieved: ${weatherTs}\n"
-                any = true
+                notes << "- Forecast retrieved: ${weatherTs}".toString()
             }
             def issued = plan.metrics.forecastIssuedAt ?: plan.metrics.weatherIssuedAt
             if (issued != null) {
-                sb << "- Forecast issued: ${issued}\n"
-                any = true
+                notes << "- Forecast issued: ${issued}".toString()
             }
         }
         plan.explanations?.each { ex ->
             if (ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('weather') ||
                 ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('capacity') ||
                 ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('risk')) {
-                sb << "- [${ex.code}] ${ex.message}\n"
-                any = true
+                notes << "- [${ex.code}] ${ex.message}".toString()
             }
         }
-        if (!any) {
-            sb << "- _(none)_\n"
-        }
-        sb << '\n'
+        notes
     }
 
     private void appendAggregation(StringBuilder sb, Plan plan, LocalDate start, LocalDate end) {
@@ -442,21 +623,32 @@ class MessageRenderer {
 
     private void appendProposalFooter(StringBuilder sb, Plan plan, Proposal proposal, String hash, Instant now) {
         sb << "---\n"
-        sb << "Proposal: ${proposal.id}\n"
-        sb << "Plan id: ${plan.id}\n"
-        sb << "Plan version: ${plan.version}\n"
-        sb << "Plan hash: ${hash}\n"
-        sb << "Mode: ${plan.mode}\n"
-        sb << "Plan generated: ${plan.createdAt} (ISO) / ${fmtHuman(plan.createdAt)}\n"
-        sb << "Message generated: ${now} (ISO) / ${fmtHuman(now)}\n"
-        if (plan.metrics?.forecastRetrievedAt) {
-            sb << "Forecast timestamp: ${plan.metrics.forecastRetrievedAt}\n"
-        }
+        identityLines(plan, proposal, hash, now).each { sb << it << '\n' }
         sb << "\nStructured actions:\n"
+        actionLines(proposal, hash).each { sb << it << '\n' }
+    }
+
+    private List<String> identityLines(Plan plan, Proposal proposal, String hash, Instant now) {
+        List<String> lines = [
+            "Proposal: ${proposal.id}".toString(),
+            "Plan id: ${plan.id}".toString(),
+            "Plan version: ${plan.version}".toString(),
+            "Plan hash: ${hash}".toString(),
+            "Mode: ${plan.mode}".toString(),
+            "Plan generated: ${plan.createdAt} (ISO) / ${fmtHuman(plan.createdAt)}".toString(),
+            "Message generated: ${now} (ISO) / ${fmtHuman(now)}".toString()
+        ]
+        if (plan.metrics?.forecastRetrievedAt) {
+            lines << "Forecast timestamp: ${plan.metrics.forecastRetrievedAt}".toString()
+        }
+        lines
+    }
+
+    private static List<String> actionLines(Proposal proposal, String hash) {
         String hp = hash.length() >= 12 ? hash.substring(0, 12) : hash
-        sb << "- approve ${proposal.id} ${hp}\n"
-        sb << "- reject ${proposal.id} ${hp} <reason>\n"
-        sb << "- apply-safe ${proposal.id} ${hp}\n"
+        ["- approve ${proposal.id} ${hp}".toString(),
+         "- reject ${proposal.id} ${hp} <reason>".toString(),
+         "- apply-safe ${proposal.id} ${hp}".toString()]
     }
 
     static boolean isRisk(UnscheduledTask u) {
@@ -600,6 +792,15 @@ class MessageRenderer {
             return ''
         }
         return HUMAN_DATETIME.format(instant.atZone(zone))
+    }
+
+    /** Day and time of a placement; a placement without a known end shows its start only. */
+    private String fmtWhen(Instant start, Instant end) {
+        if (start == null) {
+            return ''
+        }
+        end != null ? fmtRange(start, end)
+            : "${HUMAN_DATE.format(start.atZone(zone))} ${HUMAN_TIME.format(start.atZone(zone))}"
     }
 
     private String fmtRange(Instant start, Instant end) {

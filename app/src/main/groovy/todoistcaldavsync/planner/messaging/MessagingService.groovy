@@ -212,7 +212,8 @@ class MessagingService {
             case MessageRenderer.KIND_MEDIUM:
                 return [renderer.renderMediumHorizonSummary(plan, now, h, ctx)]
             case MessageRenderer.KIND_PROPOSAL:
-                return [renderer.renderProposal(plan, now, ctx)]
+                // A stored plan delivered by kind has no planning run; the message says so.
+                return [renderer.renderProposal(plan, now, null, null, ctx)]
             case MessageRenderer.KIND_RISK:
                 // Empty list when no qualifying risks — callers must not send or ledger.
                 return renderer.renderCapacityRiskAlerts(plan, now, ctx)

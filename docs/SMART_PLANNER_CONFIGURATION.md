@@ -657,7 +657,8 @@ keeps that elevated urgency.
 Proposal warnings use the warning window, not the urgency window. A task is at risk when the selected
 plan leaves it unscheduled or finishing after Deadline. An unscheduled task whose Deadline is after
 the proposal horizon is marked unverified, not impossible. Slack shows those rows in a native table
-with a proposal-specific number, linked task, project, Deadline, hard/soft mode, and P1–P4 priority.
+under a heading that names how many tasks need a decision, with a proposal-specific number, linked
+task, project, Deadline, hard/soft mode, P1–P4 priority, and the reason the row is there.
 Numbers stay bound to that proposal and thread. A numbered reply may change only the requested native
 Deadline or priority after the configured interpreter returns a complete action set. Any unresolved
 instruction asks in the same thread and writes nothing. A fully resolved authorized reply is the write

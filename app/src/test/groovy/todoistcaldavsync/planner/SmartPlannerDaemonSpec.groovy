@@ -1601,6 +1601,76 @@ class SmartPlannerDaemonSpec extends Specification {
         void close() { delegate.close() }
     }
 
+    def 'a long proposal is delivered page by page and a retry resumes after the last delivered page'() {
+        given: 'a proposal of three Slack messages whose first reply is refused once'
+        File state = Files.createTempDirectory('paged-proposal-').toFile()
+        List<Map> posts = []
+        boolean refuseReply = true
+        Closure transport = { SlackMessagingGateway.HttpCall call ->
+            Map payload = new JsonSlurper().parseText(call.body) as Map
+            if (payload.thread_ts && refuseReply) {
+                refuseReply = false
+                return new SlackMessagingGateway.HttpResult(500, 'unavailable')
+            }
+            posts << payload
+            new SlackMessagingGateway.HttpResult(200, JsonOutput.toJson([ok: true, channel: 'C123', ts: "5000.${posts.size()}"]))
+        }
+        def ledger = new todoistcaldavsync.planner.state.DeliveryLedger(state.toPath().resolve('deliveries'))
+        def surface = new SlackSocketModeMessagingSurface([channel: 'C123'], null, null, null, ledger)
+        // The clock stands still within one attempt: page receipts must stay distinct without help from time.
+        def attemptAt = new AtomicReference<>(initial)
+        surface.@outbound = new SlackMessagingGateway(mode: 'chat_api', destination: 'C123',
+            botTokenOverride: 'fixture', transport: transport, clock: { attemptAt.get() })
+        surface.@connected = true
+        String body = (1..12).collect { int p -> (1..10).collect { "paragraph ${p} line ${it} " + ('x' * 40) }.join('\n') }.join('\n\n')
+        Message proposal = Message.builder().kind('proposal').subject('Proposal prop1').body(body)
+            .destination('C123').planId('p1').planVersion(1).planHash('a' * 64).proposalId('prop1')
+            .idempotencyKey(key).createdAt(initial).build()
+        Closure<PublishedMessage> publish = {
+            scheduled ? surface.publishScheduledProposal(proposal) : surface.publishProposal(proposal)
+        }
+
+        when:
+        def interrupted = publish()
+
+        then: 'the channel message went out, but the proposal is not delivered'
+        !interrupted.delivered()
+        posts.size() == 1
+        ledger.findDelivered(key) == null
+        ledger.findLatest(key).status == 'FAILED'
+        ledger.findLatest(key).errorMessage.startsWith('page 2 of 3')
+
+        when:
+        attemptAt.set(initial.plusSeconds(5))
+        def resumed = publish()
+
+        then: 'the channel message is not posted again and the replies join its thread'
+        resumed.delivered()
+        resumed.messageTs == '5000.1'
+        resumed.threadTs == '5000.1'
+        posts.size() == 3
+        !posts[0].containsKey('thread_ts')
+        posts.drop(1)*.thread_ts == ['5000.1', '5000.1']
+        posts*.text.join('\n\n').replace('\n\nThis proposal continues in the thread.', '') == body
+        ledger.findDelivered(key).providerMessageId == '5000.1'
+
+        when:
+        def again = publish()
+
+        then: 'a delivered proposal is never posted twice'
+        again.delivered()
+        again.threadTs == '5000.1'
+        posts.size() == 3
+
+        cleanup:
+        surface?.close()
+
+        where:
+        scheduled | key
+        false     | 'daemon:eight-day:prop-plan-20270307T100000Z-v1-aaaaaaaaaaaa'
+        true      | 'calendar:eight-day:2027-03-07T05:00-05:00[America/New_York]'
+    }
+
     def 'uncertain accepted Slack parent is retried exactly and only confirmed selected thread authorizes feedback'() {
         given:
         File state = Files.createTempDirectory('calendar-duplicate-').toFile()
