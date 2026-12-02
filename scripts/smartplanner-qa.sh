@@ -36,6 +36,7 @@ EOF
       --tests 'todoistcaldavsync.planner.adapters.Todoist*Spec' \
       --tests 'todoistcaldavsync.planner.adapters.OpenMeteoWeatherGatewaySpec' \
       --tests 'todoistcaldavsync.planner.adapters.SlackMessagingGatewaySpec' \
+      --tests 'todoistcaldavsync.planner.adapters.SlackMessagePagesSpec' \
       --tests 'todoistcaldavsync.planner.scheduling.*Spec' \
       --tests 'todoistcaldavsync.planner.messaging.*Spec' \
       --tests 'todoistcaldavsync.TodoistCalDavSyncQaProvisioningSpec' \

@@ -4,6 +4,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import todoistcaldavsync.planner.domain.DeliveryReceipt
 import todoistcaldavsync.planner.domain.Message
+import todoistcaldavsync.planner.messaging.MessageSections
 import todoistcaldavsync.planner.util.RetryAfter
 
 import java.io.ByteArrayOutputStream
@@ -29,8 +30,8 @@ class SlackMessagingGateway implements MessagingWriteGateway {
     static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(10)
     static final long DEFAULT_MAX_REQUEST_BYTES = 32_768L
     static final long DEFAULT_MAX_RESPONSE_BYTES = 65_536L
+    /** Ceiling for one Slack message's text; what exceeds it continues in the next message. */
     static final int SLACK_TEXT_LIMIT = 3000
-    static final int SLACK_SECTION_TEXT_LIMIT = 3000
     /** Webhook mode: only hooks.slack.com. chat_api: only slack.com with /api/ path. */
     static final String WEBHOOK_HOST = 'hooks.slack.com'
     static final String CHAT_API_HOST = 'slack.com'
@@ -150,6 +151,11 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         return { (Instant) raw.call() } as Supplier
     }
 
+    /**
+     * Posts the message. One that exceeds a Slack message is posted as its pages in order: in
+     * chat_api mode the later pages are replies in the first page's thread; a webhook cannot
+     * thread, so they follow as separate messages. The receipt is DELIVERED only when every page was.
+     */
     @Override
     DeliveryReceipt send(Message message) {
         if (message == null) {
@@ -157,6 +163,51 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         }
         Instant attempted = clock.get()
         String dest = message.destination ?: destination ?: channelId
+        List<Message> pages
+        try {
+            pages = SlackMessagePages.split(message, SLACK_TEXT_LIMIT, mode == MODE_CHAT_API)
+        } catch (IllegalArgumentException e) {
+            return failedReceipt(message, dest, attempted, 'CONTENT', scrub(e.message))
+        }
+        if (pages.size() == 1) {
+            return sendPage(message, dest, attempted)
+        }
+        DeliveryReceipt first = null
+        for (int index = 0; index < pages.size(); index++) {
+            Message page = SlackMessagePages.inThread(pages[index], first)
+            DeliveryReceipt sent = sendPage(page, dest, index == 0 ? attempted : clock.get())
+            if (sent.status != 'DELIVERED') {
+                return failedReceipt(message, dest, attempted, sent.errorClassification,
+                    "page ${index + 1} of ${pages.size()}: ${sent.errorMessage}",
+                    new LinkedHashMap(sent.metadata) + [deliveredPages: index, pages: pages.size()])
+            }
+            first = first ?: sent
+        }
+        return wholeReceipt(message, first, pages.size())
+    }
+
+    /** The receipt of a paged message: the first page's Slack identity under the message's own key. */
+    static DeliveryReceipt wholeReceipt(Message message, DeliveryReceipt first, int pages) {
+        DeliveryReceipt.builder()
+            .id("${first.id}-whole")
+            .idempotencyKey(message.idempotencyKey)
+            .kind(first.kind)
+            .destination(first.destination)
+            .planId(first.planId)
+            .planVersion(first.planVersion)
+            .planHash(first.planHash)
+            .proposalId(first.proposalId)
+            .status('DELIVERED')
+            .providerMessageId(first.providerMessageId)
+            .threadId(first.threadId)
+            .channelId(first.channelId)
+            .attemptedAt(first.attemptedAt)
+            .completedAt(first.completedAt)
+            .metadata(new LinkedHashMap(first.metadata) + [pages: pages])
+            .build()
+    }
+
+    private DeliveryReceipt sendPage(Message message, String dest, Instant attempted) {
         try {
             String payload = buildPayload(message, dest)
             enforceRequestSize(payload)
@@ -196,13 +247,14 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         }
     }
 
+    /** The Slack payload of one message that fits; {@link #send} pages a longer one first. */
     String buildPayload(Message message, String dest) {
-        String text = escapeMrkdwn(message.body ?: '')
-        text = truncateWithOmitted(text, SLACK_TEXT_LIMIT)
+        List<Map> sections = MessageSections.of(message)
+        String text = SlackMessagePages.mrkdwn(sections)
         if (mode == MODE_WEBHOOK) {
             Map payload = [
                 text  : text,
-                blocks: buildBlocks(message, text)
+                blocks: buildBlocks(message, sections)
             ]
             if (message.subject) {
                 payload.username = truncateWithOmitted(escapeMrkdwn(message.subject), 80)
@@ -212,7 +264,7 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         Map payload = [
             channel: dest ?: channelId,
             text   : text,
-            blocks : buildBlocks(message, text),
+            blocks : buildBlocks(message, sections),
             mrkdwn : true
         ]
         if (message.metadata?.threadTs) {
@@ -221,50 +273,7 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         return JsonOutput.toJson(payload)
     }
 
-    /**
-     * Native table blocks for proposal Deadline risk. Chunked at 20 rows so a provider
-     * limit cannot drop a warning. Text fallback in the message body carries the same numbers.
-     */
-    private List deadlineRiskTables(Message message) {
-        def rows = message.metadata?.deadlineRisks
-        if (!(rows instanceof List) || rows.isEmpty()) return []
-        List tables = []
-        rows.collate(20).eachWithIndex { List chunk, int page ->
-            List tableRows = [[
-                [type: 'raw_text', text: '#'],
-                [type: 'raw_text', text: 'Task'],
-                [type: 'raw_text', text: 'Project'],
-                [type: 'raw_text', text: 'Deadline'],
-                [type: 'raw_text', text: 'Policy'],
-                [type: 'raw_text', text: 'Priority']
-            ]]
-            chunk.each { Map row ->
-                String title = (row.content ?: row.taskId ?: '').toString()
-                if (title.length() > 120) title = title.substring(0, 117) + '...'
-                String url = row.url?.toString()
-                Map taskCell = url
-                    ? [type: 'rich_text', elements: [[type: 'rich_text_section', elements: [[
-                        type: 'link', url: url, text: title]]]]]
-                    : [type: 'raw_text', text: title]
-                tableRows << [
-                    [type: 'raw_text', text: row.number?.toString() ?: ''],
-                    taskCell,
-                    [type: 'raw_text', text: (row.projectName ?: row.projectId ?: '').toString()],
-                    [type: 'raw_text', text: (row.deadlineDate ?: '').toString()],
-                    [type: 'raw_text', text: (row.mode ?: '').toString()],
-                    [type: 'raw_text', text: (row.priority ?: '').toString()]
-                ]
-            }
-            tables << [
-                type: 'table',
-                block_id: "deadline-risk-${message.proposalId ?: 'proposal'}-${page}",
-                rows: tableRows
-            ]
-        }
-        return tables
-    }
-
-    private List buildBlocks(Message message, String text) {
+    private List buildBlocks(Message message, List<Map> sections) {
         List blocks = []
         if (message.subject) {
             String header = truncateWithOmitted(escapeMrkdwn(message.subject), 150)
@@ -273,35 +282,8 @@ class SlackMessagingGateway implements MessagingWriteGateway {
                 text: [type: 'plain_text', text: header, emoji: true]
             ]
         }
-        blocks.addAll(deadlineRiskTables(message))
-        String remaining = text
-        int parts = 0
-        while (remaining != null && remaining.length() > 0 && parts < 40) {
-            String chunk
-            if (remaining.length() <= SLACK_SECTION_TEXT_LIMIT) {
-                chunk = remaining
-                remaining = ''
-            } else {
-                int cut = remaining.lastIndexOf('\n', SLACK_SECTION_TEXT_LIMIT)
-                if (cut < SLACK_SECTION_TEXT_LIMIT / 2) {
-                    cut = SLACK_SECTION_TEXT_LIMIT
-                }
-                chunk = remaining.substring(0, cut)
-                remaining = remaining.substring(cut)
-            }
-            blocks << [
-                type: 'section',
-                text: [type: 'mrkdwn', text: chunk]
-            ]
-            parts++
-        }
-        if (remaining && remaining.length() > 0) {
-            int omitted = remaining.length()
-            blocks << [
-                type    : 'context',
-                elements: [[type: 'mrkdwn', text: "_…(${omitted} chars omitted)_"]]
-            ]
-        }
+        Map page = message.metadata?.page instanceof Map ? message.metadata.page as Map : null
+        blocks.addAll(SlackMessagePages.blocks(sections, "${message.proposalId ?: 'message'}-${page?.index ?: 1}"))
         List metaBits = []
         if (message.planId) {
             metaBits << "plan=${escapeAndBoundMeta(message.planId)}"
@@ -324,6 +306,9 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         }
         if (message.metadata?.threadTs) {
             metaBits << "thread=${escapeAndBoundMeta(message.metadata.threadTs.toString())}"
+        }
+        if (page != null) {
+            metaBits << "part=${escapeAndBoundMeta("${page.index}/${page.count}")}"
         }
         if (metaBits) {
             String metaText = truncateWithOmitted(metaBits.join(' · '), 2000)
@@ -565,7 +550,9 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         if (safe.length() > 40) {
             safe = safe.substring(0, 40)
         }
-        return "dlv-${safe}-${attempted.toEpochMilli()}"
+        // Pages of one message share the shortened key and may share the instant.
+        String page = message.metadata?.page instanceof Map ? "-p${message.metadata.page.index}" : ''
+        return "dlv-${safe}${page}-${attempted.toEpochMilli()}"
     }
 
     static String escapeMrkdwn(String raw) {

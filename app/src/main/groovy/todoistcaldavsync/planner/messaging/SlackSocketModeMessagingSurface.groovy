@@ -10,6 +10,7 @@ import com.slack.api.socket_mode.SocketModeClient.Backend
 import com.slack.api.bolt.socket_mode.SocketModeApp
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import todoistcaldavsync.planner.adapters.SlackMessagePages
 import todoistcaldavsync.planner.adapters.SlackMessagingGateway
 import todoistcaldavsync.planner.domain.DeliveryReceipt
 import todoistcaldavsync.planner.domain.Message
@@ -130,15 +131,14 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
     @Override
     PublishedMessage publishProposal(Message message) {
         requireConnected()
-        DeliveryReceipt receipt = durableSend(message)
-        return fromReceipt(receipt)
+        return fromReceipt(publish(message))
     }
 
     @Override
     PublishedMessage publishScheduledProposal(Message message) {
         requireConnected()
         if (deliveryLedger == null) throw new IllegalStateException('Calendar publication requires a durable delivery ledger')
-        fromReceipt(durableSend(message, true))
+        fromReceipt(publish(message, true))
     }
 
     @Override
@@ -153,7 +153,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             .createdAt(Instant.now())
             .metadata([threadTs: threadTs])
             .build()
-        return fromReceipt(durableSend(message))
+        return fromReceipt(publish(message))
     }
 
     @Override
@@ -238,8 +238,43 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         Response.builder().statusCode(503).body('SmartPlanner callback queue is full; retry this event.').build()
     }
 
-    private DeliveryReceipt durableSend(Message message, boolean calendarPublication = false) {
-        if (deliveryLedger == null) return outbound.send(message)
+    /**
+     * Delivers the message. One that exceeds a Slack message goes out page by page, the later
+     * pages as replies in the first page's thread. Each page has its own ledger entry, so a retry
+     * resumes after the last delivered page instead of reposting the channel message, and the
+     * message's own key is DELIVERED only once every page is.
+     */
+    private DeliveryReceipt publish(Message message, boolean calendarPublication = false) {
+        // Without a ledger there is nothing to resume from; the gateway posts the pages itself.
+        List<Message> pages = deliveryLedger == null ? [message]
+            : SlackMessagePages.split(message, SlackMessagingGateway.SLACK_TEXT_LIMIT)
+        if (pages.size() == 1) return durableSend(message, calendarPublication) { outbound.send(message) }
+        durableSend(message, calendarPublication) {
+            DeliveryReceipt first = null
+            for (Message unsent : pages) {
+                Message page = SlackMessagePages.inThread(unsent, first)
+                DeliveryReceipt sent = durableSend(page, calendarPublication) { outbound.send(page) }
+                if (sent.status != 'DELIVERED') return pageFailure(message, page, sent)
+                first = first ?: sent
+            }
+            SlackMessagingGateway.wholeReceipt(message, first, pages.size())
+        }
+    }
+
+    private static DeliveryReceipt pageFailure(Message message, Message page, DeliveryReceipt sent) {
+        DeliveryReceipt.builder().id("failed-${UUID.randomUUID()}").idempotencyKey(message.idempotencyKey)
+            .kind(message.kind).destination(message.destination).planId(message.planId)
+            .planVersion(message.planVersion).planHash(message.planHash).proposalId(message.proposalId)
+            .status('FAILED').attemptedAt(sent.attemptedAt ?: Instant.now()).completedAt(Instant.now())
+            // A page whose outcome is unknown leaves the whole message unknown, not retryable.
+            .errorClassification(sent.status == 'UNKNOWN' ? 'UNKNOWN' : (sent.errorClassification ?: 'PROVIDER'))
+            .errorMessage("page ${page.metadata.page.index} of ${page.metadata.page.count}: ${sent.errorMessage ?: 'Slack delivery failed'}")
+            .metadata([transport: 'slack_socket_mode', failedPageKey: page.idempotencyKey]).build()
+    }
+
+    private DeliveryReceipt durableSend(Message message, boolean calendarPublication,
+                                        Closure<DeliveryReceipt> deliver) {
+        if (deliveryLedger == null) return deliver.call()
         Instant attempted = Instant.now()
         Map metadata = [transport: 'slack_socket_mode']
         if (calendarPublication) metadata.payloadHash = message.payloadHash()
@@ -256,7 +291,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             throw new SlackSurfaceException("Delivery ${message.idempotencyKey} is not safely resendable: ${claim.reason}")
         }
         try {
-            DeliveryReceipt result = outbound.send(message)
+            DeliveryReceipt result = deliver.call()
             if (result.status == 'DELIVERED') {
                 try {
                     return deliveryLedger.recordDelivered(result)
