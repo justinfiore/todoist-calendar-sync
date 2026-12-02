@@ -48,17 +48,6 @@ When a proposal exceeds one Slack message, the channel message SHALL contain onl
 - **WHEN** the run line, the risk table, and the changes together exceed one message
 - **THEN** the channel message SHALL end on a whole section and SHALL say the proposal continues in the thread, and the following replies SHALL carry the remaining sections in order
 
-### Requirement: The proposed schedule is a calendar image
-The proposed schedule SHALL be delivered as calendar images, one image per week of the planning window, posted in the proposal thread. A window of one week SHALL produce one image. A window covering more than one week SHALL produce one image per week, in order, each labeled with its week. The text of the message SHALL NOT list the schedule entry by entry. Placements the proposal does not change SHALL remain a count and SHALL NOT be drawn as proposed changes.
-
-#### Scenario: An eight-day window crosses two weeks
-- **WHEN** a proposal's window runs from a Sunday through the following Monday
-- **THEN** the thread SHALL receive two calendar images, the first labeled with the first week and the second labeled with the following week, and the message text SHALL NOT list the scheduled entries
-
-#### Scenario: A window fits in one week
-- **WHEN** a proposal's window falls within a single week
-- **THEN** the thread SHALL receive exactly one calendar image for that week
-
 ### Requirement: A table is never split mid-row
 A table that fits in the remaining room of a message SHALL stay there whole. A table that does not fit SHALL move whole to the next message when it fits in one message, and SHALL otherwise continue across messages with its header repeated and only whole rows in each. A row SHALL NOT be cut.
 

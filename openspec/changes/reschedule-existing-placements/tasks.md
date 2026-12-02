@@ -20,8 +20,6 @@
 - [ ] 3.4 Collapse placements the proposal does not change to a count under a heading that says they are already on the calendar and not part of the proposal. Verify the message does not print one line per such placement and does not call them manual.
 - [ ] 3.5 Post a proposal that exceeds one Slack message as the channel message plus replies in its thread, in order, with the channel message saying the proposal continues in the thread. Verify that nothing is dropped, that no message ends mid-entry, and that the existing truncation tests are updated to expect continuation rather than an omitted-character notice.
 - [ ] 3.6 Keep a table whole in one message, or continue it with its header repeated and only whole rows in each message. Verify that a table which fits only in the next message moves there whole, and that a table longer than one message repeats its header and omits no row.
-- [ ] 3.7 Render the proposed schedule as one calendar image per week of the planning window and upload each image to the proposal thread, in order, labeled with its week. Verify that a window within one week produces one image, that an eight-day window starting on Sunday produces two labeled images, and that the message text does not list the scheduled entries.
-- [ ] 3.8 Add `files:write` to the Slack app manifest and document the reinstall. Verify the manifest grants it, and that a proposal whose upload is rejected for a missing scope still posts its text and says the calendar image could not be attached.
 
 ## 4. End to end
 
