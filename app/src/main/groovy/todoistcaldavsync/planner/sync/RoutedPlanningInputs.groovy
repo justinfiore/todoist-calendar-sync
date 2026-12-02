@@ -42,10 +42,12 @@ final class RoutedPlanningInputs {
 
     Map prepare(List<Task> inventory, List<CalendarEvent> events, Instant start, Instant end, Instant now,
                 Set<String> frozenIds = [] as Set, Set<String> planningIds = null) {
-        if (store.loadSyncOperations().values().any {
+        Map operations = store.loadSyncOperations()
+        if (operations.values().any {
             it.status != 'verified' || !store.syncProjectionsCommitted(it.id.toString())
         }) throw new IllegalStateException('pending routed operation blocks planning; reconcile first')
         Map records = store.loadProjections()
+        Map mappings = store.loadMappings()
         Map<String, Task> tasks = inventory.collectEntries { [(it.id): it] }
         Map<String, CalendarEvent> owned = [:]
         List<CalendarEvent> blockers = []
@@ -116,7 +118,7 @@ final class RoutedPlanningInputs {
             if (replaceable) {
                 current << block(event.uid, metadata.value.members as List, tasks, event.title,
                     metadata.value.members.any { frozenIds.contains(it.taskId) } ||
-                        (!event.start.isBefore(start) && !event.start.isAfter(now.plus(config.stability.freezeWithin))))
+                        inFreezeWindow(event.start, now), handMoved(event, operations, mappings))
             } else if (!event.allDay && metadata.value.members.any {
                 config.planningEligible(tasks[it.taskId]) && (planningIds == null || planningIds.contains(it.taskId))
             }) {
@@ -147,12 +149,11 @@ final class RoutedPlanningInputs {
             if (!task.allDayDue) {
                 Map member = [taskId: task.id, start: task.dueTime.toString(), end: task.dueTime.plus(task.effectiveDuration).toString()]
                 current << block('current-' + task.id, [member], tasks, task.content, frozenIds.contains(task.id) ||
-                    (!task.dueTime.isBefore(start) && !task.dueTime.isAfter(now.plus(config.stability.freezeWithin))))
+                    inFreezeWindow(task.dueTime, now))
             }
         }
         List<ScheduledBlock> retained = current.findAll { ScheduledBlock block ->
-            block.frozen || config.stability.keepManualMoves ||
-                (!block.start.isBefore(start) && !block.start.isAfter(now.plus(config.stability.freezeWithin)))
+            block.frozen || (block.manualOverride && config.stability.keepManualMoves)
         }
         Set<String> retainedIds = retained.collectMany { it.taskIds } as Set
         retained.each { ScheduledBlock block ->
@@ -185,13 +186,37 @@ final class RoutedPlanningInputs {
         value
     }
 
-    private static ScheduledBlock block(String id, List<Map> members, Map<String, Task> tasks, String title, boolean frozen) {
+    private boolean inFreezeWindow(Instant start, Instant now) {
+        !config.stability.freezeWithin.isZero() && !start.isBefore(now) &&
+            !start.isAfter(now.plus(config.stability.freezeWithin))
+    }
+
+    private static boolean handMoved(CalendarEvent event, Map operations, Map mappings) {
+        // Reverse reconciliation advances the projection baseline, not the planner-written time.
+        // Compare the same resource lifetime, never a proposal or a different occurrence's UID.
+        List<Map> applied = operations.values().findAll {
+            it.intent.type in ['routed-plan', 'schedule-forward']
+        }.collectMany { op ->
+            op.outcomes.values().findAll { it.state == 'verified' && it.evidence?.event instanceof Map }
+                .collect { it.evidence.event as Map }
+        }.findAll { it.uid == event.uid && it.id == event.id && it.calendarName == event.calendarName }
+        Map latest = applied.max { ProjectionMetadata.read(ProjectionMetadata.eventFromMap(it)).value.revision as long }
+        if (latest != null) return event.start.toString() != latest.start || event.end.toString() != latest.end
+        AppliedMapping prior = mappings.values().find { it.calendarApplied() && it.eventUid == event.uid }
+        if (prior == null) return false
+        Instant start = prior.metadata.blockStart ? Instant.parse(prior.metadata.blockStart.toString()) : prior.slotStart
+        Instant end = prior.metadata.blockEnd ? Instant.parse(prior.metadata.blockEnd.toString()) : prior.slotEnd
+        event.start != start || event.end != end
+    }
+
+    private static ScheduledBlock block(String id, List<Map> members, Map<String, Task> tasks, String title,
+                                        boolean frozen, boolean manualOverride = false) {
         Task first = tasks[members[0].taskId]
         ScheduledBlock.builder().id(id).title(title).taskIds(members*.taskId)
             .start(Instant.parse(members[0].start.toString())).end(Instant.parse(members[-1].end.toString()))
             .memberIntervals(members.collect { new MemberInterval(it.taskId.toString(), Instant.parse(it.start.toString()), Instant.parse(it.end.toString())) })
             .projectId(first.projectId).projectName(first.projectName).focusBlock(members.size() > 1)
-            .manualOverride(true).frozen(frozen).reason('Reconciled current schedule; proposal does not authorize a move')
+            .manualOverride(manualOverride).frozen(frozen).reason('Reconciled current schedule')
             .metadata([source: 'routed_sync']).build()
     }
 }

@@ -612,6 +612,36 @@ class DeterministicSchedulerSpec extends Specification {
         move.metadata.approvalReason == 'move_within_require_approval_horizon'
     }
 
+    def 'move approval window uses the current start rather than the proposed start'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id,
+            availability: [working_windows: [weekday: ['09:00-17:00']]], batching: [enabled: false],
+            stability: [freeze_within: 'PT48H', minimum_buffer_between_blocks_minutes: 0]])
+        Instant oldStart = now.plusSeconds(currentDays * 86400)
+        Instant newStart = now.plusSeconds(proposedDays * 86400)
+        def candidate = task(id: 'move', minutes: 30)
+        def prior = Plan.builder().id('prior').createdAt(now).mode('preview').scheduledBlocks([
+            ScheduledBlock.builder().id('current').title('Current').taskIds(['move'])
+                .start(oldStart).end(oldStart.plusSeconds(1800)).build()]).build()
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose([candidate],
+            [TimeSlot.builder().start(newStart).end(newStart.plusSeconds(1800)).build()],
+            now, now.plusSeconds(14 * 86400), now, prior)
+
+        then:
+        plan.changes[0].type == 'move'
+        plan.changes[0].previousStart == oldStart
+        plan.changes[0].newStart == newStart
+        (plan.changes[0].metadata.approvalRequired == true) == approvalRequired
+
+        where:
+        currentDays | proposedDays || approvalRequired
+        3           | 10           || true
+        7           | 10           || true
+        8           | 3            || false
+    }
+
     def "does not delay urgent deadline task merely for batching"() {
         given:
         // Urgent 30m must finish by 09:30. Sequential batching may place fillers after urgent
@@ -1139,6 +1169,197 @@ class DeterministicSchedulerSpec extends Specification {
         plan.scheduledBlocks.find { it.taskIds == ['flexible'] }.start == slots[1].start
         overfull.scheduledBlocks*.taskIds.flatten() == ['flexible']
         overfull.unscheduled*.task*.id == ['constrained']
+    }
+
+    def 'hand-moved incumbent wins exact rank ties regardless of IDs scarcity and context bonuses'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id,
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            batching: [enabled: true, project_batch_bonus: 500],
+            tasks: [default_deadline_mode: mode, contexts: [morning: [match_labels: ['morning'],
+                preferred_windows: ['weekday 09:00-10:00'], preferred_bonus: 500, avoid_penalty: 0]]],
+            stability: [keep_manual_moves: false, freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        def owner = task(id: 'z-incumbent', priority: 2, minutes: 30, deadline: deadline ? dayEnd : null)
+        def newcomer = task(id: 'a-newcomer', priority: 2, minutes: 60, labels: ['morning'], deadline: deadline ? dayEnd : null)
+        def home = slot('09:00', '09:30')
+        def prior = Plan.builder().id('previous').createdAt(now).mode('preview')
+            .scheduledBlocks([ScheduledBlock.builder().id('old').taskIds([owner.id])
+            .title(owner.content).start(home.start).end(home.end).manualOverride(true).build()]).build()
+        def slots = [slot('09:00', '10:00')] + (extraSlot ? [slot('11:00', '12:00')] : [])
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose([newcomer, owner], slots, dayStart, dayEnd, now, prior)
+
+        then:
+        plan.scheduledBlocks.find { it.taskIds == [owner.id] }.start == home.start
+        plan.changes.find { it.taskId == owner.id }.type == 'keep'
+        if (extraSlot) {
+            assert plan.unscheduled.empty
+            assert plan.scheduledBlocks.find { it.taskIds == [newcomer.id] }.start == slot('11:00', '12:00').start
+        } else {
+            assert plan.unscheduled*.task*.id == [newcomer.id]
+            assert mode != 'hard' || !deadline || plan.unscheduled[0].code == 'deadline_infeasible'
+        }
+
+        where:
+        mode   | deadline | extraSlot
+        'soft' | false    | true
+        'soft' | false    | false
+        'soft' | true     | true
+        'soft' | true     | false
+        'hard' | true     | true
+        'hard' | true     | false
+    }
+
+    def 'hard capacity displaces movable current work but preserves manual and frozen protection'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id, batching: [enabled: false],
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            tasks: [default_deadline_mode: 'hard'],
+            stability: [keep_manual_moves: keep, freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        def owner = task(id: 'z-incumbent', priority: 2, minutes: 30, deadline: dayEnd)
+        def other = task(id: 'a-constrained', priority: 2, minutes: 60, deadline: dayEnd)
+        def home = slot('09:00', '09:30')
+        def prior = Plan.builder().id('previous').createdAt(now).mode('preview')
+            .scheduledBlocks([ScheduledBlock.builder().id('old').taskIds([owner.id])
+            .title(owner.content).start(home.start).end(home.end).manualOverride(handMoved).frozen(frozen).build()]).build()
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose([other, owner],
+            [slot('09:00', '10:00'), slot('11:00', '11:30')], dayStart, dayEnd, now, prior)
+
+        then:
+        plan.scheduledBlocks.find { it.taskIds == [owner.id] }.start ==
+            (protectedPlacement ? home.start : slot('11:00', '11:30').start)
+        if (protectedPlacement) {
+            assert plan.unscheduled*.task*.id == [other.id]
+            assert plan.unscheduled[0].code == 'deadline_infeasible'
+        } else {
+            assert plan.unscheduled.empty
+            assert plan.scheduledBlocks.find { it.taskIds == [other.id] }.start == home.start
+            assert plan.changes.find { it.taskId == owner.id }.type == 'move'
+        }
+
+        where:
+        handMoved | keep  | frozen || protectedPlacement
+        false     | true  | false  || false
+        false     | false | false  || false
+        true      | true  | false  || true
+        true      | false | false  || false
+        true      | false | true   || true
+        false     | true  | true   || true
+    }
+
+    def 'importance rather than incidental bonuses decides who can displace an incumbent'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id, batching: [enabled: false],
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            tasks: [hard_label: 'firm', default_deadline_mode: 'soft', contexts: [temptation: [
+                match_labels: ['bonus'], preferred_windows: ['weekday 09:00-10:00'], preferred_bonus: 10000]]],
+            stability: [keep_manual_moves: false, freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        def owner = task(id: 'z-owner', priority: ownerPriority, minutes: 60,
+            deadline: dayEnd.plusSeconds(ownerDays * 86400), labels: ownerHard ? ['firm'] : [])
+        def other = task(id: 'a-other', priority: otherPriority, minutes: 60,
+            deadline: dayEnd.plusSeconds(otherDays * 86400), labels: otherHard ? ['firm', 'bonus'] : ['bonus'])
+        def home = slot('09:00', '10:00')
+        def prior = Plan.builder().id('previous').createdAt(now).mode('preview')
+            .scheduledBlocks([ScheduledBlock.builder().id('old').taskIds([owner.id])
+            .title(owner.content).start(home.start).end(home.end).manualOverride(true).build()]).build()
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose([other, owner],
+            [home, slot('11:00', '12:00')], dayStart, dayEnd.plusSeconds(14 * 86400), now, prior)
+
+        then:
+        plan.unscheduled.empty
+        plan.scheduledBlocks.find { it.start == home.start }.taskIds == [displaced ? other.id : owner.id]
+
+        where:
+        ownerPriority | otherPriority | ownerDays | otherDays | ownerHard | otherHard || displaced
+        2             | 2             | 2         | 0         | false     | false     || true
+        2             | 2             | 0         | 0         | false     | true      || true
+        2             | 2             | 0         | 2         | false     | false     || false
+        1             | 4             | 0         | 1         | false     | false     || true
+        1             | 4             | 0         | 10        | false     | false     || false
+        2             | 2             | 0         | 1         | false     | true      || true
+        2             | 2             | 0         | 10        | false     | true      || false
+        2             | 2             | 20        | 21        | false     | true      || false
+    }
+
+    def 'infeasible hard competition uses importance rather than unconditional earliest deadline ordering'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id, batching: [enabled: false],
+            availability: [working_windows: [weekday: ['09:00-17:00']]], tasks: [default_deadline_mode: 'hard'],
+            stability: [keep_manual_moves: false, freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        def owner = task(id: 'z-owner', priority: ownerPriority, minutes: 60, deadline: dayEnd)
+        def other = task(id: 'a-other', priority: otherPriority, minutes: 60, deadline: dayEnd.plusSeconds(86400))
+        def home = slot('09:00', '10:00')
+        def prior = Plan.builder().id('prior').createdAt(now).mode('preview').scheduledBlocks([
+            ScheduledBlock.builder().id('owner').title('Owner').taskIds([owner.id]).manualOverride(true)
+                .start(home.start).end(home.end).build()]).build()
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose([other, owner], [home], dayStart, dayEnd, now, prior)
+
+        then:
+        plan.scheduledBlocks*.taskIds.flatten() == [winner]
+        plan.unscheduled*.task*.id == [winner == owner.id ? other.id : owner.id]
+        plan.unscheduled[0].code == 'deadline_infeasible'
+
+        where:
+        ownerPriority | otherPriority || winner
+        1             | 4             || 'a-other'
+        4             | 1             || 'z-owner'
+    }
+
+    def 'overlapping hand-moved incumbents deconflict and a blocked incumbent moves'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id, batching: [enabled: false],
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            stability: [keep_manual_moves: false, freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        def tasks = [task(id: 'z-owner', minutes: 30), task(id: 'a-owner', minutes: 30)]
+        def home = slot('09:00', '09:30')
+        def prior = Plan.builder().id('previous').createdAt(now).mode('preview')
+            .scheduledBlocks(tasks.collect { t -> ScheduledBlock.builder().id(t.id)
+            .title(t.content).taskIds([t.id]).start(home.start).end(home.end).manualOverride(true).build() }).build()
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose(tasks,
+            [slot(blocked ? '09:30' : '09:00', '11:00')], dayStart, dayEnd, now, prior)
+
+        then:
+        plan.unscheduled.empty
+        plan.scheduledBlocks[0].end <= plan.scheduledBlocks[1].start
+        plan.changes.count { it.type == 'move' } == (blocked ? 2 : 1)
+
+        where:
+        blocked << [false, true]
+    }
+
+    def 'displacing a weaker incumbent cannot also evict an equal-ranked neighbor'() {
+        given:
+        def cfg = PlannerConfig.fromMap(planner: [timezone: zone.id, batching: [enabled: false],
+            availability: [working_windows: [weekday: ['09:00-17:00']]],
+            tasks: [default_deadline_mode: 'soft'],
+            stability: [keep_manual_moves: false, freeze_within: 'PT0S', minimum_buffer_between_blocks_minutes: 0]])
+        def weak = task(id: 'b-weak', priority: 1, minutes: 30, deadline: dayEnd.plusSeconds(20 * 86400))
+        def owner = task(id: 'z-owner', priority: 4, minutes: 30, deadline: dayEnd.plusSeconds(21 * 86400))
+        def newcomer = task(id: 'a-new', priority: 4, minutes: 60, deadline: owner.deadline)
+        def prior = Plan.builder().id('prior').createdAt(now).mode('preview').scheduledBlocks([
+            ScheduledBlock.builder().id('weak').title('Weak').taskIds([weak.id]).manualOverride(true)
+                .start(slot('09:00', '09:30').start).end(slot('09:00', '09:30').end).build(),
+            ScheduledBlock.builder().id('owner').title('Owner').taskIds([owner.id]).manualOverride(true)
+                .start(slot('09:30', '10:00').start).end(slot('09:30', '10:00').end).build()
+        ]).build()
+
+        when:
+        def plan = new DeterministicScheduler(cfg).propose([newcomer, owner, weak],
+            [slot('09:00', '10:00'), slot('11:00', '12:00')], dayStart, dayEnd, now, prior)
+
+        then:
+        plan.unscheduled.empty
+        plan.changes.find { it.taskId == owner.id }.type == 'keep'
+        plan.scheduledBlocks.find { it.taskIds == [newcomer.id] }.start == slot('11:00', '12:00').start
     }
 
     def "soft deadline at the horizon gets scarce capacity ahead of no-deadline work"() {
