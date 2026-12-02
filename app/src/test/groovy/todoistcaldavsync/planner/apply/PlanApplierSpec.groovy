@@ -380,11 +380,15 @@ class PlanApplierSpec extends Specification {
         def plan = planWith([singleBlock('b1', 't1', start)], 'apply_safe_changes', changes)
 
         when:
-        def receipt = applier().apply(plan, null)
+        def receipt = explicitSafeAction ? applier().applySafeChanges(plan) : applier().apply(plan, null)
 
         then:
         calendar.upserts.isEmpty()
+        todoist.dueUpdates.isEmpty()
         receipt.items[0].calendarStatus == ApplyItemStatus.SKIPPED_UNAPPROVED
+
+        where:
+        explicitSafeAction << [false, true]
     }
 
     def "apply_safe_changes applies non-protected block without approval"() {

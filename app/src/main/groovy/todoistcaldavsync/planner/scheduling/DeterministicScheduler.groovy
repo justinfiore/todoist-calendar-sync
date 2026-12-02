@@ -147,8 +147,8 @@ class DeterministicScheduler {
                 return
             }
             boolean anyManual = prevBlock.taskIds.any { manualIds.contains(it) } || prevBlock.manualOverride
-            boolean inFreeze = prevBlock.start != null && !prevBlock.start.isAfter(freezeUntil) &&
-                !prevBlock.start.isBefore(rangeStart)
+            boolean inFreeze = !config.stability.freezeWithin.isZero() && prevBlock.start != null &&
+                !prevBlock.start.isAfter(freezeUntil) && !prevBlock.start.isBefore(clock)
             if (!((anyManual && config.stability.keepManualMoves) || inFreeze || prevBlock.frozen)) {
                 return
             }
@@ -241,8 +241,8 @@ class DeterministicScheduler {
             }
             PreviousPlacement prev = previousByTask[task.id]
             boolean isManual = manualIds.contains(task.id) || (prev?.manualOverride == true)
-            boolean inFreeze = prev != null && prev.start != null && !prev.start.isAfter(freezeUntil) &&
-                !prev.start.isBefore(rangeStart)
+            boolean inFreeze = !config.stability.freezeWithin.isZero() && prev != null && prev.start != null &&
+                !prev.start.isAfter(freezeUntil) && !prev.start.isBefore(clock)
             boolean prevFrozen = prev?.frozen == true
             // Match multi-task preserve: inFreeze || prev.frozen, plus keepManualMoves for manuals
             boolean shouldPreserve = prev != null && prev.start != null && prev.end != null &&
@@ -315,7 +315,13 @@ class DeterministicScheduler {
             stillToSchedule << task
         }
 
-        List<SchedulingUnit> units = batcher.buildUnits(stillToSchedule, clock)
+        // Incumbency belongs to the current interval, not a batching bonus or a new focus span.
+        Set<String> incumbentIds = stillToSchedule.findAll {
+            !config.stability.keepManualMoves && manualIds.contains(it.id) &&
+                previousByTask[it.id] != null && !previousByTask[it.id].frozen
+        }*.id as Set
+        List<SchedulingUnit> units = batcher.buildUnits(stillToSchedule.findAll { !incumbentIds.contains(it.id) }, clock)
+        units.addAll(stillToSchedule.findAll { incumbentIds.contains(it.id) }.collect { SchedulingUnit.single(it) })
         units = units.toSorted { a, b ->
             Instant da = a.earliestDeadline() ?: Instant.MAX
             Instant db = b.earliestDeadline() ?: Instant.MAX
@@ -336,7 +342,60 @@ class DeterministicScheduler {
 
         Queue<SchedulingUnit> queue = new ArrayDeque<>(units)
         while (!queue.isEmpty()) {
-            SchedulingUnit unit = queue.remove()
+            // Arbitrate only feasible incumbent intervals. No capacity is reserved here:
+            // hard feasibility can release the interval, and a stronger competitor can take it.
+            Placement retainedPlacement = null
+            SchedulingUnit preferredUnit = null
+            List<SchedulingUnit> waiting = new ArrayList<>(queue)
+            for (SchedulingUnit incumbent : waiting.findAll { it.tasks.size() == 1 && incumbentIds.contains(it.primaryId()) }) {
+                Task owner = incumbent.tasks[0]
+                PreviousPlacement prev = previousByTask[owner.id]
+                if (!canOccupy(remaining, occupied, prev.start, prev.end, bufferMinutes, rangeStart, rangeEnd)) continue
+                Placement atHome = findBestPlacement(incumbent, [new MutableSlot(prev.start, prev.end)], occupied,
+                    reportingSlots ?: [], clock, rangeStart, rangeEnd, lastProjectId, previousByTask, manualIds,
+                    bufferMinutes, forecast, null, [])
+                if (atHome == null || atHome.start != prev.start || atHome.end != prev.end) continue
+                List<SchedulingUnit> hardOthers = waiting.findAll { it != incumbent && hardUnit(it, scheduledTaskIds) }
+                boolean allHardInfeasible = false
+                if (!hardCommitmentsStillFit(hardOthers, remaining, occupied, prev.start, prev.end,
+                    bufferMinutes, rangeStart, rangeEnd, clock)) {
+                    // If moving permits all hard work to fit, release the interval. If equally
+                    // ranked hard commitments cannot all fit, importance still decides the winner.
+                    if (!deadlinePolicy.isHard(owner) || findBestPlacement(incumbent, remaining, occupied,
+                        reportingSlots ?: [], clock, rangeStart, rangeEnd, lastProjectId, previousByTask,
+                        manualIds, bufferMinutes, forecast, null, hardOthers, false) != null) continue
+                    allHardInfeasible = true
+                }
+                SchedulingUnit stronger = null
+                Placement strongerPlacement = null
+                for (SchedulingUnit competitor : waiting.findAll { it != incumbent }) {
+                    if (!competitor.tasks.any { outranksIncumbent(it, owner, prev.end, clock, rangeStart, rangeEnd, remaining) }) continue
+                    Placement alternative = findBestPlacement(competitor, remaining, occupied, reportingSlots ?: [],
+                        clock, rangeStart, rangeEnd, lastProjectId, previousByTask, manualIds, bufferMinutes,
+                        forecast, null, allHardInfeasible && hardUnit(competitor, scheduledTaskIds) ? [] :
+                            waiting.findAll { it != competitor && hardUnit(it, scheduledTaskIds) })
+                    if (alternative != null && violatesBilateralBuffer(prev.start, prev.end,
+                        alternative.start, alternative.end, bufferMinutes, rangeStart, rangeEnd)) {
+                        stronger = competitor
+                        strongerPlacement = alternative
+                        break
+                    }
+                }
+                if (stronger != null) {
+                    // Winning against this owner does not grant permission to evict another
+                    // equal/higher-ranked incumbent covered by the same candidate interval.
+                    if (preferredUnit == null) {
+                        preferredUnit = stronger
+                        retainedPlacement = strongerPlacement
+                    }
+                    continue
+                }
+                preferredUnit = incumbent
+                retainedPlacement = atHome
+                break
+            }
+            SchedulingUnit unit = preferredUnit ?: queue.remove()
+            if (preferredUnit != null) queue.remove(preferredUnit)
             def pendingTasks = unit.tasks.findAll { !scheduledTaskIds.contains(it.id) }
             if (!pendingTasks) {
                 continue
@@ -348,7 +407,7 @@ class DeterministicScheduler {
             }
 
             List<SchedulingUnit> hardWaiting = new ArrayList<>(queue).findAll { hardUnit(it, scheduledTaskIds) }
-            Placement best = findBestPlacement(
+            Placement best = retainedPlacement ?: findBestPlacement(
                 unit, remaining, occupied, reportingSlots ?: [], clock, rangeStart, rangeEnd,
                 lastProjectId, previousByTask, manualIds, bufferMinutes, forecast,
                 weatherRejectedSlots, hardWaiting
@@ -545,7 +604,8 @@ class DeterministicScheduler {
                                         Set<String> manualIds, int bufferMinutes,
                                         WeatherForecast forecast,
                                         Map<String, List<WeatherRejectedSlot>> weatherRejectedSlots = null,
-                                        List<SchedulingUnit> hardWaiting = null) {
+                                        List<SchedulingUnit> hardWaiting = null,
+                                        boolean allowHardFallback = true) {
         long need = unit.totalMinutes
         if (need <= 0) {
             return null
@@ -576,17 +636,7 @@ class DeterministicScheduler {
         // the candidate fragment rewards packing into a later, tighter slot and can leave
         // earlier weather-released capacity unused despite an otherwise equal score.
         Map<String, Long> capacityByTask = orderedMembers.collectEntries { t ->
-            long capacity = 0L
-            remaining.each { fragment ->
-                Instant start = fragment.start.isBefore(rangeStart) ? rangeStart : fragment.start
-                Instant end = fragment.end.isAfter(rangeEnd) ? rangeEnd : fragment.end
-                if (t.deadline != null && end.isAfter(t.deadline)) end = t.deadline
-                if (end.isAfter(start)) {
-                    long minutes = Duration.between(start, end).toMinutes()
-                    if (minutes >= t.effectiveDuration.toMinutes()) capacity += minutes
-                }
-            }
-            [(t.id): capacity]
+            [(t.id): remainingCapacity(t, remaining, rangeStart, rangeEnd)]
         }
 
         Placement best = null
@@ -749,7 +799,7 @@ class DeterministicScheduler {
         }
         // When all hard work cannot fit, retain the original priority/deadline ordering
         // rather than leaving this hard unit unscheduled to protect a later peer.
-        if (best == null && unit.tasks.any { deadlinePolicy.isHard(it) } && hardWaiting) {
+        if (allowHardFallback && best == null && unit.tasks.any { deadlinePolicy.isHard(it) } && hardWaiting) {
             Instant ownDeadline = unit.tasks.collect { constraintDeadline(it) }.findAll { it != null }.min()
             List<SchedulingUnit> earlier = hardWaiting.findAll { waiting ->
                 Instant deadline = waiting.tasks.collect { constraintDeadline(it) }.findAll { it != null }.min()
@@ -762,6 +812,41 @@ class DeterministicScheduler {
             }
         }
         return best
+    }
+
+    private static long remainingCapacity(Task task, List<MutableSlot> remaining, Instant rangeStart, Instant rangeEnd) {
+        long capacity = 0L
+        remaining.each { fragment ->
+            Instant start = fragment.start.isBefore(rangeStart) ? rangeStart : fragment.start
+            Instant end = fragment.end.isAfter(rangeEnd) ? rangeEnd : fragment.end
+            if (task.deadline != null && end.isAfter(task.deadline)) end = task.deadline
+            if (end.isAfter(start)) {
+                long minutes = Duration.between(start, end).toMinutes()
+                if (minutes >= task.effectiveDuration.toMinutes()) capacity += minutes
+            }
+        }
+        capacity
+    }
+
+    private boolean outranksIncumbent(Task competitor, Task incumbent, Instant end, Instant now,
+                                      Instant rangeStart, Instant rangeEnd, List<MutableSlot> remaining) {
+        def competitorDate = deadlinePolicy.civilDeadline(competitor)
+        def incumbentDate = deadlinePolicy.civilDeadline(incumbent)
+        boolean competitorHard = deadlinePolicy.isHard(competitor)
+        boolean incumbentHard = deadlinePolicy.isHard(incumbent)
+        if (competitor.priority == incumbent.priority) {
+            if (competitorDate == incumbentDate && competitorHard == incumbentHard) return false
+            int dateOrder = competitorDate == incumbentDate ? 0 : competitorDate == null ? 1 :
+                incumbentDate == null ? -1 : competitorDate <=> incumbentDate
+            if (dateOrder <= 0 && (competitorHard || !incumbentHard)) return true
+            if (dateOrder >= 0 && (incumbentHard || !competitorHard)) return false
+        }
+        Closure<Long> importance = { Task task ->
+            def pressure = deadlinePolicy.scarcity(task, remainingCapacity(task, remaining, rangeStart, rangeEnd), 0L)
+            PlanScorer.priorityWeight(task.priority) +
+                scorer.deadlineUrgency(task, end, now, rangeEnd, pressure.present ? pressure.value : null)
+        }
+        importance(competitor) > importance(incumbent)
     }
 
     private WeatherEvaluation diagnoseWeatherUnscheduled(Task task, List<MutableSlot> remaining,

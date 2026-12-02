@@ -694,11 +694,65 @@ class ProjectionMembershipE2ESpec extends Specification {
         taskWrites.isEmpty()
     }
 
+    def 'routed applied evidence survives reconciliation of a hand move without treating planner writes as manual'() {
+        given:
+        Map root = runtimeRoot()
+        root.planner.mode = 'approval_required'
+        def app = application(root)
+        allowTaskWrites = true
+        Instant start = Instant.parse('2026-11-24T00:00:00Z'), end = start.plusSeconds(86400)
+        Plan first = app.preview(start, end)
+        assert app.apply(first.id, approval(first)).overallStatus == ApplyItemStatus.APPLIED
+        root.planner.stability = [keep_manual_moves: keep, freeze_within: 'PT0S']
+        def cfg = PlannerConfig.fromMap(root)
+
+        when:
+        Map before = new RoutedPlanningInputs(cfg, store, calendar)
+            .prepare(tasks.values().collect { normalize(it) }, liveEvents(), start, end, start)
+
+        then:
+        before.retained.empty
+        before.previous.scheduledBlocks.every { !it.manualOverride }
+
+        when:
+        CalendarEvent applied = liveEvents()[0]
+        Map edited = events['work:' + applied.id]
+        edited.start.dateTime = applied.start.plusSeconds(10800).toString()
+        edited.end.dateTime = applied.end.plusSeconds(10800).toString()
+        edited.updated = '2026-11-25T00:00:00Z'
+        edited.etag = '"hand-moved"'
+        assert cliSync(false, true, true).code == 0
+        Map after = new RoutedPlanningInputs(cfg, store, calendar)
+            .prepare(tasks.values().collect { normalize(it) }, liveEvents(), start, end, start)
+
+        then:
+        (after.retained + after.previous.scheduledBlocks).every { it.manualOverride }
+        after.retained.size() == (keep ? 1 : 0)
+        after.previous.scheduledBlocks.size() == (keep ? 0 : 1)
+
+        when:
+        root.planner.availability.working_windows.weekday = ['09:00-12:00']
+        Plan next = application(root).preview(start, end)
+        ApplicationReceipt result = application(root).apply(next.id, approval(next))
+        Map refreshed = new RoutedPlanningInputs(PlannerConfig.fromMap(root), store, calendar)
+            .prepare(tasks.values().collect { normalize(it) }, liveEvents(), start, end, start)
+
+        then:
+        result.overallStatus == ApplyItemStatus.APPLIED
+        !keep || next.changes.every { it.type == 'keep' }
+        keep || next.changes.any { it.type == 'move' }
+        refreshed.retained.empty
+        refreshed.previous.scheduledBlocks.every { !it.manualOverride }
+
+        where:
+        keep << [true, false]
+    }
+
     def 'fresh approved retained plans preserve provider titles across repeated previews'() {
         given:
         Map root = runtimeRoot()
         root.planner.mode = 'approval_required'
-        root.planner.stability = [keep_manual_moves: true, freeze_within: 'PT0S']
+        root.planner.stability = [keep_manual_moves: true, freeze_within: 'PT48H']
         def app = application(root)
         allowTaskWrites = true
 
