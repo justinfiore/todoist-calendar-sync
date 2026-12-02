@@ -41,9 +41,31 @@ Placements the proposal would not change SHALL be summarized by count under a he
 - **WHEN** the plan carries current placements the proposal does not move
 - **THEN** the message SHALL show their count under that heading and SHALL NOT print one line per placement
 
-### Requirement: Truncation lands on a section boundary
-When a proposal message exceeds the delivery limit, the cut SHALL fall on a section boundary and the message SHALL say which sections were omitted. It SHALL NOT end mid-line.
+### Requirement: A long proposal continues in its thread
+When a proposal exceeds one Slack message, the channel message SHALL contain only whole sections and the remainder SHALL be posted as replies in that message's thread, in the same order. No content SHALL be dropped, and no message SHALL end mid-entry. The channel message SHALL say that the proposal continues in the thread.
 
-#### Scenario: The schedule does not fit
-- **WHEN** the rendered schedule exceeds the remaining delivery limit
-- **THEN** the message SHALL end the schedule at a whole entry and SHALL say that the schedule was truncated and how many entries remain
+#### Scenario: The changes outgrow the channel message
+- **WHEN** the run line, the risk table, and the changes together exceed one message
+- **THEN** the channel message SHALL end on a whole section and SHALL say the proposal continues in the thread, and the following replies SHALL carry the remaining sections in order
+
+### Requirement: The proposed schedule is a calendar image
+The proposed schedule SHALL be delivered as calendar images, one image per week of the planning window, posted in the proposal thread. A window of one week SHALL produce one image. A window covering more than one week SHALL produce one image per week, in order, each labeled with its week. The text of the message SHALL NOT list the schedule entry by entry. Placements the proposal does not change SHALL remain a count and SHALL NOT be drawn as proposed changes.
+
+#### Scenario: An eight-day window crosses two weeks
+- **WHEN** a proposal's window runs from a Sunday through the following Monday
+- **THEN** the thread SHALL receive two calendar images, the first labeled with the first week and the second labeled with the following week, and the message text SHALL NOT list the scheduled entries
+
+#### Scenario: A window fits in one week
+- **WHEN** a proposal's window falls within a single week
+- **THEN** the thread SHALL receive exactly one calendar image for that week
+
+### Requirement: A table is never split mid-row
+A table that fits in the remaining room of a message SHALL stay there whole. A table that does not fit SHALL move whole to the next message when it fits in one message, and SHALL otherwise continue across messages with its header repeated and only whole rows in each. A row SHALL NOT be cut.
+
+#### Scenario: The risk table fits only in the next message
+- **WHEN** the deadline-risk table does not fit in the room left in the channel message but fits in one message on its own
+- **THEN** the channel message SHALL end before the table and the table SHALL appear whole, under its heading, in the first thread reply
+
+#### Scenario: The risk table is longer than one message
+- **WHEN** the deadline-risk table has more rows than fit in one message
+- **THEN** each message that carries part of it SHALL repeat the header and contain only whole rows, and the rows SHALL appear in their original order with no row omitted

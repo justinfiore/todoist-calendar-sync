@@ -39,13 +39,20 @@ The deadline policy already states the intended rule: preserve manual and frozen
 3. **The message renderer takes the run and window as arguments.** `renderProposal` gains the run name and horizon the daemon already has, and prints them first. It stops summing block durations and calling the result available capacity. Unchanged current placements collapse to a count. Changes render before the schedule, with task titles and the existing task link. The deadline-risk table gets a heading block and a reason column from data the row already carries.
    Alternative considered: encode the horizon in the proposal id. Rejected, because the daemon already passes the run name and horizon and the renderer simply never receives them.
 
-4. **Truncation reports what it cut.** The Slack adapter cuts on a section boundary and names the omitted section and its remaining count. The 3,000-character notification ceiling stays; the fix is a shorter message, not a bigger limit.
+4. **A proposal that does not fit continues in its thread.** The renderer splits the proposal into ordered parts at section boundaries, and the publisher posts the first as the channel message and each later part as a reply to it. The channel message says the proposal continues in the thread. Nothing is dropped. The 3,000-character notification ceiling stays; overflow moves to the next message instead of being cut.
+   A table is a unit. If it fits in the room left in the current message it stays there. If it does not, and it fits in one message, the whole table including its heading moves to the next message. If it is longer than one message, it continues across messages with the header repeated and only whole rows in each. A row is never cut.
+   Alternative considered: cut on a section boundary and name what was omitted. Rejected, because a long change list is the part the reader needs, and omitting it recreates the current failure in a shorter form.
+
+5. **The proposed schedule is a picture, one week per image.** The text lists changes, not the schedule. The schedule is rendered as a week calendar and uploaded into the proposal thread, one image per week the window covers, in order, each labeled with its week. An eight-day window that starts on Sunday therefore produces two images. Placements the proposal does not change stay the count in the text and are not drawn as proposed changes.
+   Uploading needs `files:write`, which the app manifest does not grant today. It has `chat:write`, `commands`, `app_mentions:read`, `assistant:write`, and `channels:history`. The manifest and the Slack guide gain `files:write`, and the operator reinstalls the app before images deliver. Until that scope is present, the proposal text still posts and says the calendar image could not be attached.
+   Alternative considered: paste the week as a text grid in the message. Rejected, because a text grid is the dump this replaces and it overflows the message the same way the current list does.
 
 ## Risks / Trade-offs
 
 - [A proposal moves a time the user set and forgot about] → Moves inside the approval window still require approval, and the message shows both times. A hand move, once detected against the applied baseline, is protected.
 - [No applied baseline exists for an inherited calendar, so nothing is detected as hand-moved] → Accepted. The first reviewed plan is allowed to propose moves; the user approves them. Subsequent plans protect drags made after that.
-- [Deconflicting a crowded calendar produces a large change list] → The message leads with changes and collapses the unchanged calendar. A plan that still overflows says what was cut.
+- [Deconflicting a crowded calendar produces a large change list] → The message leads with changes and collapses the unchanged calendar. What does not fit the channel message continues as replies in its thread, so the change list is delivered rather than cut.
+- [The calendar image needs a scope the installed app does not have] → The manifest gains `files:write` and the operator reinstalls. Until then the text still posts and says the image could not be attached.
 - [Existing tests assert that reconciled placements are retained] → Those tests encode the defect. They are updated to assert the new rule rather than weakened.
 
 ## Migration Plan
