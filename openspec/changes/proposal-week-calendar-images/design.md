@@ -2,7 +2,7 @@
 
 ## Context
 
-See proposal.md for why. The Slack app manifest grants `chat:write`, `commands`, `app_mentions:read`, `assistant:write`, and `channels:history`. It does not grant `files:write`, and no code path uploads a file. The proposal text shape, including the collapsed unchanged calendar, comes from `reschedule-existing-placements`.
+See proposal.md for why. The Slack app manifest grants `chat:write`, `commands`, `app_mentions:read`, `assistant:write`, and `channels:history`. It does not grant `files:write`, and no code path uploads a file. The proposal text shape, including the collapsed unchanged calendar, comes from `refactor-slack-proposal-output`.
 
 ## Goals / Non-Goals
 

@@ -24,5 +24,5 @@ None.
 
 - Adds an image renderer and a Slack file upload alongside `MessageRenderer` and `SlackMessagingGateway`.
 - Adds `files:write` to `conf/smartplanner-slack-app-manifest.example.yaml` and the documented scopes. The installed app must be reinstalled before images deliver.
-- Depends on the proposal message shape from `reschedule-existing-placements`: the text already collapses the unchanged calendar to a count and leads with changes. This change supplies the picture that replaces the schedule listing.
+- Depends on the proposal message shape from `refactor-slack-proposal-output`: the text already collapses the unchanged calendar to a count and leads with changes. This change supplies the picture that replaces the schedule listing.
 - No change to planning, approval, or the reply grammar.
