@@ -50,6 +50,11 @@ final class DeadlineRiskReplyHandler {
         }
         def previous = receipts.call('load-record', event.eventId)
         if (previous instanceof Map && !previous.isEmpty()) {
+            if (previous.refusal) {
+                if (reportOutcome != null) reportOutcome.call(event, previous.refusal.toString())
+                else reply.accept(event.threadTs, previous.refusal.toString())
+                return false
+            }
             List outcomes = previous.outcomes instanceof List ? previous.outcomes : []
             String summary = outcomes.collect { "${it.taskId} ${it.field}: ${it.state}" }.join('; ')
             reply.accept(event.threadTs, "Previously recorded Deadline reply outcomes: ${summary ?: 'unknown'}. No writes were replayed; request a fresh review for any remaining changes. This reply is not calendar approval.")
@@ -104,7 +109,11 @@ final class DeadlineRiskReplyHandler {
         }
         Map result = serializeWrites == null ? batch.call() : serializeWrites.call(event, conversation, batch)
         if (result.refusal) {
-            reply.accept(event.threadTs, result.refusal as String)
+            if (reportOutcome != null) {
+                receipts.call('merge-record', event.eventId, [[refusal: result.refusal,
+                    actorId: event.actorId, channelId: event.channelId, threadTs: event.threadTs]])
+                reportOutcome.call(event, result.refusal as String)
+            } else reply.accept(event.threadTs, result.refusal as String)
             return false
         }
         def successorResult = successor == null ? null : successor.call(conversation, event)
