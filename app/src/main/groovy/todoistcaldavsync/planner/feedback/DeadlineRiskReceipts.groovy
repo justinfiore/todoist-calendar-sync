@@ -27,9 +27,10 @@ final class DeadlineRiskReceipts {
         Files.createDirectories(dir)
         Path lockPath = dir.resolve('.receipts.lock')
         Object monitor = PROCESS_LOCKS.computeIfAbsent(lockPath.toString()) { new Object() }
-        synchronized (monitor) {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('deadline_receipt_monitor', monitor, 'state_access') {
             try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
-                StandardOpenOption.READ, StandardOpenOption.WRITE); FileLock ignored = channel.lock()) {
+                StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                todoistcaldavsync.planner.observability.RunDiagnostics.withFileLock('deadline_receipt_file', lockPath, channel) {
                 Path file = dir.resolve('receipts.json')
                 Map stored = Files.exists(file) ? new JsonSlurper().parse(file.toFile()) as Map : [:]
                 def prior = stored[eventId]
@@ -77,6 +78,7 @@ final class DeadlineRiskReceipts {
                     Files.deleteIfExists(tmp)
                 }
                 return result
+                }
             }
         }
     }

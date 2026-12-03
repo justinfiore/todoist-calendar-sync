@@ -14,7 +14,7 @@ import java.util.function.BiConsumer
 final class DeadlineRiskReplyWiring {
     static DeadlineRiskReplyHandler wire(ProductionPlannerOrchestrator orchestrator,
                                          ProductionIntegrationConfig config,
-                                         Closure reply, Closure beforeWrites = null) {
+                                         Closure reply, Closure beforeWrites = null, Closure serializeWrites = null) {
         if (orchestrator?.plannerConfig?.ai?.enabled != true) return null
         ZoneId zone = orchestrator.plannerConfig.timezone
         def interpreter = new DeadlineRiskInterpreter(new DeadlineRiskInterpreter.LlmGateway({ request ->
@@ -41,7 +41,7 @@ final class DeadlineRiskReplyWiring {
             { event, String text ->
                 def sent = reply.call(event.threadTs, text, "deadline-result:${event.eventId}")
                 if (sent == null || !sent.delivered()) throw new IllegalStateException('Deadline result delivery failed')
-            }, beforeWrites)
+            }, beforeWrites, serializeWrites)
     }
 
     /** Adapts authorized Sync writes onto the existing feedback executor. */

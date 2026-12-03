@@ -6,6 +6,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -62,8 +63,10 @@ final class RunDiagnostics {
     ] as Set
     static final Set<String> EVENTS = [
         'run_start', 'phase_start', 'progress', 'phase_end', 'retry', 'retry_recovery',
-        'attempt_summary', 'work_summary', 'request_start', 'request_end'
+        'attempt_summary', 'work_summary', 'request_start', 'request_end',
+        'lock_wait_start', 'lock_acquired', 'lock_rejected', 'lock_wait_end', 'lock_released', 'lock_release_failed'
     ] as Set
+    static final String LOCK_SCHEMA_VERSION = '1'
     static final Set<String> TRIGGERS = [
         'scheduled', 'calendar', 'manual', 'startup', 'retry', 'items_poll',
         'operator', 'unknown'
@@ -99,6 +102,16 @@ final class RunDiagnostics {
     private final ScheduledExecutorService timer
     private final boolean ownsTimer
     private final Consumer<Map> sink
+    private final ArrayBlockingQueue<Map> diagnosticQueue = new ArrayBlockingQueue<>(256)
+    private final AtomicInteger diagnosticDrops = new AtomicInteger()
+    private final AtomicInteger lockDrops = new AtomicInteger()
+    private final AtomicInteger lockOverflow = new AtomicInteger()
+    private final AtomicInteger lockReleaseFailures = new AtomicInteger()
+    private final AtomicInteger sinkFailures = new AtomicInteger()
+    private final AtomicInteger lockSlots = new AtomicInteger()
+    private final AtomicBoolean lockOutput = new AtomicBoolean(Boolean.getBoolean('smartplanner.diagnostics.locks'))
+    private final ConcurrentHashMap<String, LockObservation> liveLocks = new ConcurrentHashMap<>()
+    private static final AtomicLong LOCK_SEQUENCE = new AtomicLong()
     private final AtomicBoolean sinkFailed = new AtomicBoolean(false)
     private final boolean continueAfterSinkFailure
     private final ConcurrentHashMap<String, Scope> active = new ConcurrentHashMap<>()
@@ -138,16 +151,45 @@ final class RunDiagnostics {
             this.ownsTimer = true
         }
         this.sink = options.sink instanceof Consumer ? options.sink as Consumer<Map> : null
+        if (this.sink != null) lockOutput.set(true)
         this.continueAfterSinkFailure = options.continueAfterSinkFailure != false
+        Thread dispatch = new Thread({ drainDiagnostics() } as Runnable, 'smartplanner-diagnostic-dispatch')
+        dispatch.daemon = true
+        dispatch.start()
+        timer?.scheduleAtFixedRate({
+            if (lockOutput.get() && (!liveLocks.isEmpty() || diagnosticDrops.get() || lockOverflow.get() || sinkFailures.get())) {
+                emit([event: 'progress', scope: 'process', heartbeat: true, schema_version: SCHEMA_VERSION,
+                    process_instance_id: PROCESS_INSTANCE, timestamp: clock.get().toString()] + lockSnapshot())
+            }
+        } as Runnable, HEARTBEAT_INTERVAL_MS, HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
     static RunDiagnostics shared() { SHARED }
 
+    static RunDiagnostics boundOrShared() { current()?.owner ?: SHARED }
+
+    void enableLockOutput() { lockOutput.set(true) }
+
     static Scope current() { CURRENT.get() }
+
+    private static final ThreadLocal<String> ADMITTED_WORK = new ThreadLocal<>()
+
+    static String admissionId() { UUID.randomUUID().toString() }
+
+    /** Carry only opaque work identity, not an open scope or thread ownership, to a worker. */
+    static <T> T admitted(String workId, Closure<T> action) {
+        String prior = ADMITTED_WORK.get()
+        ADMITTED_WORK.set(workId)
+        try { action.call() }
+        finally {
+            if (prior == null) ADMITTED_WORK.remove()
+            else ADMITTED_WORK.set(prior)
+        }
+    }
 
     Scope open(Map options) {
         String kind = requireEnum(options.kind ?: 'unscoped', RUN_KINDS, 'run kind')
-        String workId = opaque(options.workId)
+        String workId = opaque(options.workId ?: ADMITTED_WORK.get())
         String runId = opaque(options.runId)
         int attempt = options.attempt != null ? (options.attempt as int) : 1
         if (attempt < 1) throw new IllegalArgumentException('attempt must be positive')
@@ -197,20 +239,213 @@ final class RunDiagnostics {
         if (ownsTimer) timer.shutdownNow()
     }
 
-    private void emit(Map event) {
-        if (sinkFailed.get()) return
+    /**
+     * Record one lock boundary. Timing is captured by the caller at the boundary;
+     * this method only copies the immutable payload. A stalled sink must not be
+     * required for the caller to unlock.
+     */
+    void recordLock(Map payload) {
+        if (!lockOutput.get()) return
+        Map event = new LinkedHashMap(payload ?: [:])
+        event.event = event.event ?: 'lock_acquired'
+        event.lock_schema_version = LOCK_SCHEMA_VERSION
+        event.process_instance_id = PROCESS_INSTANCE
+        event.timestamp = clock.get().toString()
+        event.lock_sequence = LOCK_SEQUENCE.incrementAndGet()
+        event.schema_version = SCHEMA_VERSION
+        event.build_revision = buildRevision
+        emit(event)
+    }
+
+    private static final String PROCESS_INSTANCE = UUID.randomUUID().toString()
+
+    int droppedDiagnostics() { diagnosticDrops.get() }
+
+    Map lockSnapshot() {
+        lockSnapshotForRun(null)
+    }
+
+    private Map lockSnapshotForRun(String runId) {
+        long now = nanoClock.getAsLong()
+        List held = [], waiting = []
+        liveLocks.values().each { LockObservation observation ->
+            Map row = observation.live(now)
+            if (row != null && (runId == null || row.run_id == runId)) (row.outcome == 'acquired' ? held : waiting).add(row)
+        }
+        [held_locks: held, waiting_locks: waiting, lock_events_dropped: lockDrops.get(),
+            lock_registry_overflow: lockOverflow.get(), lock_release_failures: lockReleaseFailures.get(),
+            diagnostic_events_dropped: diagnosticDrops.get(),
+            diagnostic_sink_failures: sinkFailures.get(),
+            lock_coverage: lockDrops.get() || lockOverflow.get() || sinkFailures.get() || lockReleaseFailures.get() ? 'incomplete' : 'measured']
+    }
+
+    static LockObservation observeLock(String family, Object identity, String type, String mode, String operation) {
+        Scope scope = current()
+        (scope?.owner ?: shared()).beginLock(family, identity, type, mode, operation, scope)
+    }
+
+    LockObservation beginLock(String family, Object identity, String type, String mode, String operation, Scope scope = null) {
+        String localKey = identity instanceof java.nio.file.Path ? identity.toAbsolutePath().normalize().toString() :
+            Integer.toString(System.identityHashCode(identity))
+        Thread thread = Thread.currentThread()
+        Map context = scope == null ? [kind: 'unscoped', work_id: ADMITTED_WORK.get()] : scope.baseEvent()
+        String lockId = UUID.nameUUIDFromBytes((PROCESS_INSTANCE + '|' + family + '|' + localKey).getBytes('UTF-8')).toString()
+        String ownerId = UUID.nameUUIDFromBytes((PROCESS_INSTANCE + '|' + thread.id).getBytes('UTF-8')).toString()
+        def observation = new LockObservation(this, scope, nanoClock.getAsLong(), context + [
+            lock_name: family, lock_id: lockId, lock_type: type, acquisition_mode: mode, operation: operation,
+            lock_attempt_id: UUID.randomUUID().toString(), requester_id: ownerId, requester_thread_id: thread.id,
+            requester_thread_name: thread.name in ['smartplanner-daemon', 'smartplanner-proposal', 'smartplanner-slack-events',
+                'smartplanner-slack-info', 'smartplanner-calendar-clock', 'smartplanner-work'] ? thread.name : 'other'])
+        if (lockSlots.incrementAndGet() <= 256) liveLocks[observation.id] = observation
+        else { lockSlots.decrementAndGet(); lockOverflow.incrementAndGet() }
+        if (mode == 'blocking') observation.emit('lock_wait_start', [outcome: 'waiting'])
+        observation
+    }
+
+    static <T> T withMonitor(String family, Object monitor, String operation, Closure<T> body) {
+        LockObservation observation = observeLock(family, monitor, 'monitor', 'blocking', operation)
         try {
+            synchronized (monitor) {
+                observation.acquired()
+                return body.call()
+            }
+        } finally { observation.released() }
+    }
+
+    static <T> T withFileLock(String family, java.nio.file.Path path, java.nio.channels.FileChannel channel, Closure<T> body) {
+        LockObservation observation = observeLock(family, path, 'file', 'blocking', 'state_access')
+        java.nio.channels.FileLock lock
+        try { lock = channel.lock() }
+        catch (Throwable failure) { observation.failed(failure); throw failure }
+        try (lock) {
+            observation.acquired()
+            return body.call()
+        } finally {
+            if (lock.valid) observation.releaseFailed()
+            else observation.released()
+        }
+    }
+
+    static final class LockObservation {
+        private final RunDiagnostics diagnostics
+        private final Scope scope
+        private final long started
+        private final Map binding
+        private volatile Map ownership
+        private volatile long acquiredAt
+        private volatile boolean done
+        private volatile boolean uncertainRelease
+
+        private LockObservation(RunDiagnostics diagnostics, Scope scope, long started, Map binding) {
+            this.diagnostics = diagnostics
+            this.scope = scope
+            this.started = started
+            this.binding = binding
+        }
+
+        String getId() { binding.lock_attempt_id }
+
+        void acquired() {
+            acquiredAt = diagnostics.nanoClock.getAsLong()
+            Map outer = diagnostics.liveLocks.values().findAll { other ->
+                !other.is(this) && !other.done && other.binding.lock_id == binding.lock_id &&
+                    other.binding.requester_id == binding.requester_id && other.ownership != null
+            }.collect { it.ownership }.max { it.depth }
+            ownership = [acquisition_id: outer?.acquisition_id ?: id, owner_id: binding.requester_id,
+                owner_thread_id: binding.requester_thread_id, owner_thread_name: binding.requester_thread_name,
+                acquired_at: diagnostics.clock.get().toString(),
+                wait_ms: elapsed(started, acquiredAt), depth: ((outer?.depth ?: 0) as int) + 1]
+            emit('lock_acquired', ownership + [outcome: 'acquired'])
+        }
+
+        void rejected() { finish('lock_rejected', 'busy') }
+        void failed(Throwable error) {
+            finish('lock_wait_end', error instanceof InterruptedException ||
+                error instanceof java.nio.channels.FileLockInterruptionException ||
+                error instanceof java.nio.channels.ClosedByInterruptException ? 'interrupted' : 'failed')
+        }
+
+        void released() {
+            if (ownership == null) return
+            long end = diagnostics.nanoClock.getAsLong()
+            remove()
+            emit('lock_released', ownership + [outcome: 'released', released_at: diagnostics.clock.get().toString(),
+                depth: (ownership.depth as int) - 1, held_ms: elapsed(acquiredAt, end)])
+        }
+
+        void releaseFailed() {
+            uncertainRelease = true
+            diagnostics.lockReleaseFailures.incrementAndGet()
+            emit('lock_release_failed', (ownership ?: [:]) + [outcome: 'failed'])
+        }
+
+        private void finish(String event, String outcome) {
+            long end = diagnostics.nanoClock.getAsLong()
+            remove()
+            emit(event, [outcome: outcome, wait_ms: elapsed(started, end)])
+        }
+
+        private void remove() {
+            done = true
+            if (diagnostics.liveLocks.remove(id, this)) diagnostics.lockSlots.decrementAndGet()
+        }
+
+        private void emit(String event, Map fields) { diagnostics.recordLock(binding + fields + [event: event]) }
+
+        private Map live(long now) {
+            if (done) return null
+            Map held = ownership
+            Map context = scope == null ? binding : binding + [phase: scope.phase]
+            held == null ? context + [outcome: 'waiting', wait_ms: elapsed(started, now)] :
+                context + held + [outcome: 'acquired', held_ms: elapsed(acquiredAt, now), release_unknown: uncertainRelease]
+        }
+
+        private static long elapsed(long from, long to) { TimeUnit.NANOSECONDS.toMillis(Math.max(0L, to - from)) }
+    }
+
+    private void drainDiagnostics() {
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Map event = diagnosticQueue.take()
+                deliver(event)
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+    }
+
+    private void deliver(Map event) {
+        if (sinkFailed.get() && !continueAfterSinkFailure) {
+            countDrop(event)
+            return
+        }
+        try {
+            String human = event.remove('_human') as String
             if (sink != null) sink.accept(Collections.unmodifiableMap(event))
             String line = JsonOutput.toJson(event)
             Level level = event.event in ['request_start', 'request_end'] ? Level.FINE : Level.INFO
             if (level == Level.FINE && !LOG.isLoggable(Level.FINE) && !debugDispatches) return
             LOG.log(level, line)
+            if (human != null) LOG.info(human)
         } catch (Throwable failure) {
+            countDrop(event)
+            sinkFailures.incrementAndGet()
             if (sinkFailed.compareAndSet(false, true)) {
-                try { LOG.log(Level.WARNING, 'smartplanner diagnostic sink failed; further diagnostic events are dropped') }
+                try { LOG.log(Level.WARNING, 'smartplanner diagnostic sink failed; diagnostic coverage is incomplete') }
                 catch (Throwable ignored) {}
             }
         }
+    }
+
+    private void emit(Map event) {
+        Map copy = new LinkedHashMap(event)
+        if (!diagnosticQueue.offer(copy)) countDrop(copy)
+    }
+
+    private void countDrop(Map event) {
+        diagnosticDrops.incrementAndGet()
+        if (event.lock_schema_version != null) lockDrops.incrementAndGet()
     }
 
     private long advance(long millis) {
@@ -438,7 +673,7 @@ final class RunDiagnostics {
             long previous = heartbeatGate.get()
             if (previous != 0 && now - previous < java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(HEARTBEAT_INTERVAL_MS)) return false
             if (!heartbeatGate.compareAndSet(previous, now)) return false
-            emit('progress', snapshot(false) + [event: 'progress', heartbeat: true])
+            emit('progress', snapshot(false) + owner.lockSnapshotForRun(runId) + [event: 'progress', heartbeat: true])
             true
         }
 
@@ -562,8 +797,7 @@ final class RunDiagnostics {
             Map view = snapshot(true)
             emit('phase_end', view + [event: 'phase_end', closing: true])
             Map summary = summaryView(view, 'attempt_summary', false, false)
-            emit('attempt_summary', summary.findAll { it.key != 'human' })
-            LOG.info(summary.human.toString())
+            emit('attempt_summary', summary.findAll { it.key != 'human' } + [_human: summary.human.toString()])
             active.remove(runId)
             if (CURRENT.get()?.is(this)) {
                 if (parent == null) CURRENT.remove()
@@ -575,8 +809,7 @@ final class RunDiagnostics {
         Map finishWork(boolean retryPending) {
             Map attemptSummary = closed.get() ? snapshot(true) : end(retryPending ? 'failed' : 'success')
             Map work = summaryView(attemptSummary, 'work_summary', !retryPending, retryPending)
-            emit('work_summary', work.findAll { it.key != 'human' })
-            LOG.info(work.human.toString())
+            emit('work_summary', work.findAll { it.key != 'human' } + [_human: work.human.toString()])
             owner.retain(workId, work)
             work
         }

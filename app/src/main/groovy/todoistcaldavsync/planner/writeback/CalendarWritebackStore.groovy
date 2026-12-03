@@ -5,6 +5,7 @@ import groovy.json.JsonSlurper
 import java.nio.file.*
 import java.time.Instant
 import todoistcaldavsync.planner.domain.CalendarEvent
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 /** Separate from both Todoist cursors. Callers save a feed state only after classification. */
 final class CalendarWritebackStore {
@@ -13,25 +14,33 @@ final class CalendarWritebackStore {
 
     CalendarWritebackStore(Path directory) { path = directory.resolve(FILENAME) }
 
-    synchronized Map load() {
-        Files.exists(path) ? new JsonSlurper().parse(path.toFile()) as Map : [calendars: [:], echoes: [:]]
+    Map load() {
+        withStoreMonitor { Files.exists(path) ? new JsonSlurper().parse(path.toFile()) as Map : [calendars: [:], echoes: [:]] }
     }
 
-    synchronized Map calendar(String name) { new LinkedHashMap(load().calendars[name] ?: [:]) }
+    Map calendar(String name) { withStoreMonitor { new LinkedHashMap(load().calendars[name] ?: [:]) } }
 
-    synchronized Map echo(String calendar, String uid) { load().echoes[calendar + '\n' + uid] as Map ?: [:] }
+    Map echo(String calendar, String uid) { withStoreMonitor { load().echoes[calendar + '\n' + uid] as Map ?: [:] } }
 
-    synchronized void saveCalendar(String name, Map state) {
-        Map all = load()
-        all.calendars[name] = state
-        save(all)
+    void saveCalendar(String name, Map state) {
+        withStoreMonitor {
+            Map all = load()
+            all.calendars[name] = state
+            save(all)
+        }
     }
 
-    synchronized void recordWrite(CalendarEvent event, Instant at) {
-        Map all = load()
-        all.echoes[event.calendarName + '\n' + event.uid] = [etag: event.etag,
-            start: event.start?.toString(), end: event.end?.toString(), writtenAt: at.toString(), writeId: UUID.randomUUID().toString()]
-        save(all)
+    void recordWrite(CalendarEvent event, Instant at) {
+        withStoreMonitor {
+            Map all = load()
+            all.echoes[event.calendarName + '\n' + event.uid] = [etag: event.etag,
+                start: event.start?.toString(), end: event.end?.toString(), writtenAt: at.toString(), writeId: UUID.randomUUID().toString()]
+            save(all)
+        }
+    }
+
+    private <T> T withStoreMonitor(Closure<T> action) {
+        RunDiagnostics.withMonitor('calendar_writeback_monitor', this, 'state_access', action)
     }
 
     private void save(Map all) {
