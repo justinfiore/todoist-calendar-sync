@@ -113,7 +113,7 @@ final class ConversationStore {
     }
 
     List<Map> recoverableEventPayloads(int limit = Integer.MAX_VALUE, Long generation = null,
-                                       Set<String> waitingRuns = Collections.emptySet()) {
+                                       Set<String> waitingRuns = Collections.emptySet(), Closure eligible = null) {
         withLock {
             Map root = loadUnlocked()
             Map events = root.events instanceof Map ? root.events as Map : [:]
@@ -123,7 +123,8 @@ final class ConversationStore {
                 if (value instanceof Map && value.payload instanceof Map &&
                     (generation == null || value.retryOwner != eventOwnerId || value.retryGeneration != generation) &&
                     !waitingRuns.contains(value.waitingRun) &&
-                    (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId))) {
+                    (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId)) &&
+                    (eligible == null || eligible.call(value.payload))) {
                     payloads.add(new LinkedHashMap(value.payload as Map))
                 }
             }
