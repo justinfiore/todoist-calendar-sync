@@ -764,14 +764,19 @@ class DecisionStore {
         if (held != null && held > 0) {
             throw new IllegalStateException('DecisionStore lock must not nest on the same thread')
         }
-        synchronized (monitor) {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('decision_store_monitor', monitor, 'state_access') {
             depths.put(monitor, 1)
             FileChannel channel = null
             FileLock lock = null
+            def observation = null
             try {
                 channel = FileChannel.open(lp,
                     StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
-                lock = channel.lock()
+                observation = todoistcaldavsync.planner.observability.RunDiagnostics.observeLock(
+                    'decision_store_file', lp, 'file', 'blocking', 'state_access')
+                try { lock = channel.lock() }
+                catch (Throwable failure) { observation.failed(failure); throw failure }
+                observation.acquired()
                 return action.call()
             } catch (IllegalStateException | IllegalArgumentException | PlanStoreException e) {
                 throw e
@@ -781,7 +786,7 @@ class DecisionStore {
             } finally {
                 depths.remove(monitor)
                 if (lock != null) {
-                    try { lock.release() } catch (Exception ignored) {}
+                    try { lock.release(); observation.released() } catch (Exception ignored) { observation.releaseFailed() }
                 }
                 if (channel != null) {
                     try { channel.close() } catch (Exception ignored) {}

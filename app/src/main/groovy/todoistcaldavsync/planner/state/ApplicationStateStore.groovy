@@ -80,6 +80,37 @@ class ApplicationStateStore {
         withStoreLock { immutableJson(loadProjectionsUnlocked()) }
     }
 
+    /**
+     * Immutable local baseline for proposal capture. Equality covers projections,
+     * sync-operation evidence, prior mappings and migration authority, not a remote snapshot.
+     * Callers must not hold this across a later mutation and treat it as live.
+     */
+    Map capturePlanningState() {
+        withStoreLock {
+            Map projections = immutableJson(loadProjectionsUnlocked()) as Map
+            Map operations = immutableJson(loadSyncOperationsUnlocked()) as Map
+            Set committed = committedProjectionOperationsUnlocked() as Set
+            def migration = new todoistcaldavsync.planner.migration.MigrationState(directory)
+            def markerUpgrade = new todoistcaldavsync.planner.migration.MigrationState(directory, 'date-marker-upgrade')
+            migration.requireAuthority('planning')
+            Map snapshot = [
+                projections: projections,
+                operations: operations,
+                mappings: immutableJson(loadMappingsUnlocked().collectEntries { id, mapping -> [(id): mapping.toMap()] }),
+                committed: Collections.unmodifiableSet(committed),
+                migration: immutableJson(migration.read()),
+                markerUpgrade: immutableJson(markerUpgrade.read())
+            ]
+            Collections.unmodifiableMap(snapshot)
+        }
+    }
+
+    static boolean hasPendingPlanningOperations(Map captured) {
+        captured.operations.values().any { Map operation ->
+            operation.status != 'verified' || !captured.committed.contains(operation.id.toString())
+        }
+    }
+
     boolean syncProjectionsCommitted(String operationId) {
         withStoreLock {
             loadProjectionsUnlocked()
@@ -331,25 +362,55 @@ class ApplicationStateStore {
         withStoreLock { immutableJson(loadSyncOperationsUnlocked()) }
     }
 
+    /**
+     * Immediate writer admission. Returns empty when another process owns the lease.
+     * Does not wait, and does not treat a held local store lock as writer ownership.
+     */
+    Optional tryMutationLease() {
+        if (mutationHeld.get()) return Optional.empty()
+        Files.createDirectories(directory)
+        Path path = directory.resolve('.mutation.lock')
+        FileChannel channel = FileChannel.open(path,
+            StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+        def observation = todoistcaldavsync.planner.observability.RunDiagnostics.observeLock(
+            'application_writer', path, 'file', 'try', 'writer_admission')
+        FileLock lock
+        try { lock = channel.tryLock() }
+        catch (java.nio.channels.OverlappingFileLockException ignored) {
+            observation.rejected()
+            channel.close()
+            return Optional.empty()
+        } catch (Throwable failure) {
+            observation.failed(failure)
+            try { channel.close() } catch (Throwable closeFailure) { failure.addSuppressed(closeFailure) }
+            throw failure
+        }
+        if (lock == null) {
+            observation.rejected()
+            channel.close()
+            return Optional.empty()
+        }
+        observation.acquired()
+        mutationHeld.set(true)
+        Optional.of({
+            try {
+                try { lock.release() }
+                catch (Throwable failure) { observation.releaseFailed(); throw failure }
+                observation.released()
+            } finally { mutationHeld.remove(); channel.close() }
+        })
+    }
+
     /** Hold across live preflight, mutation and verification; a second writer fails, not waits. */
     <T> T withMutationLock(Closure<T> action) {
         if (action == null) throw new IllegalArgumentException('mutation action is required')
         // Composition may invoke a journaled service under this same store's outer writer lease.
         // Another store instance/thread still has to acquire the OS lock and must fail closed.
         if (mutationHeld.get()) return action.call()
-        Files.createDirectories(directory)
-        FileChannel.open(directory.resolve('.mutation.lock'),
-            StandardOpenOption.CREATE, StandardOpenOption.WRITE).withCloseable { FileChannel channel ->
-            FileLock lock
-            try { lock = channel.tryLock() }
-            catch (java.nio.channels.OverlappingFileLockException ignored) {
-                throw new IllegalStateException('another planner writer owns this application state')
-            }
-            if (lock == null) throw new IllegalStateException('another planner writer owns this application state')
-            mutationHeld.set(true)
-            try { action.call() }
-            finally { mutationHeld.remove(); lock.release() }
-        }
+        Optional lease = tryMutationLease()
+        if (!lease.present) throw new IllegalStateException('another planner writer owns this application state')
+        try { action.call() }
+        finally { (lease.get() as Closure).call() }
     }
 
     private Map loadSyncOperationsUnlocked() {
@@ -769,14 +830,19 @@ class ApplicationStateStore {
                 "ApplicationStateStore lock must not nest on the same thread; " +
                     "public lock-taking methods must not call each other while holding the store lock")
         }
-        synchronized (monitor) {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('application_state_monitor', monitor, 'state_access') {
             depths.put(monitor, 1)
             FileChannel channel = null
             FileLock lock = null
+            def observation = null
             try {
                 channel = FileChannel.open(lp,
                     StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)
-                lock = channel.lock()
+                observation = todoistcaldavsync.planner.observability.RunDiagnostics.observeLock(
+                    'application_state_file', lp, 'file', 'blocking', 'state_access')
+                try { lock = channel.lock() }
+                catch (Throwable failure) { observation.failed(failure); throw failure }
+                observation.acquired()
                 return action.call()
             } catch (IllegalStateException e) {
                 throw e
@@ -790,7 +856,9 @@ class ApplicationStateStore {
                 if (lock != null) {
                     try {
                         lock.release()
+                        observation.released()
                     } catch (Exception ignored) {
+                        observation.releaseFailed()
                     }
                 }
                 if (channel != null) {

@@ -38,15 +38,17 @@ final class GoogleOAuthCredentialService {
         this.maxResponseBytes = maxResponseBytes
     }
 
-    synchronized String accessToken() {
-        GoogleOAuthTokenState current = store.load().orElseThrow {
-            new GoogleOAuthException(GoogleOAuthErrorClass.CREDENTIAL_MISSING,
-                'Google OAuth credential is missing; run the matching bootstrap operation')
+    String accessToken() {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('google_credentials_monitor', this, 'access_token') {
+            GoogleOAuthTokenState current = store.load().orElseThrow {
+                new GoogleOAuthException(GoogleOAuthErrorClass.CREDENTIAL_MISSING,
+                    'Google OAuth credential is missing; run the matching bootstrap operation')
+            }
+            validateState(current)
+            Instant refreshAt = clock.get().plus(refreshWindow)
+            if (current.expiresAt != null && current.expiresAt.isAfter(refreshAt)) return current.accessToken
+            refresh(current).accessToken
         }
-        validateState(current)
-        Instant refreshAt = clock.get().plus(refreshWindow)
-        if (current.expiresAt != null && current.expiresAt.isAfter(refreshAt)) return current.accessToken
-        refresh(current).accessToken
     }
 
     private void validateState(GoogleOAuthTokenState state) {

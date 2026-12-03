@@ -253,14 +253,19 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
 
     /** Deterministic preview with conversation-scoped, non-persisted planning overrides. */
     Plan preview(Instant rangeStart, Instant rangeEnd, String previousPlanId, Map overrides) {
+        preview(rangeStart, rangeEnd, previousPlanId, overrides, null, null)
+    }
+
+    Plan preview(Instant rangeStart, Instant rangeEnd, String previousPlanId, Map overrides,
+                 Map captured, Closure validateCapture) {
         RunDiagnostics.Scope scope = RunDiagnostics.current()
-        List<Task> tasks = inPhase(scope, 'todoist_input_read') {
-            applyTemporaryOverrides(normalizedEligibleTasks(), overrides ?: [:])
-        }
+        List<Task> inventory = inPhase(scope, 'todoist_input_read') { normalizedInventory() }
+        List<Task> tasks = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, overrides ?: [:])
         List<CalendarEvent> events = inPhase(scope, 'calendar_input_read') {
             calendarRead.fetchEvents(rangeStart, rangeEnd)
         }
-        propose(tasks, events, rangeStart, rangeEnd, previousPlanId, overrides ?: [:], clock.get(), [])
+        propose(tasks, events, rangeStart, rangeEnd, previousPlanId, overrides ?: [:], clock.get(), [],
+            null, inventory, captured, validateCapture)
     }
 
     private static <T> T inPhase(RunDiagnostics.Scope scope, String phase, Closure<T> action) {
@@ -272,32 +277,28 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
 
     private Plan propose(List<Task> tasks, List<CalendarEvent> events, Instant rangeStart, Instant rangeEnd,
                          String previousPlanId, Map overrides, Instant now, List<PlanningExplanation> explanations,
-                         String confirmedPlanId = null) {
-        new MigrationState(applicationState.directory).requireAuthority('planning')
+                         String confirmedPlanId, List<Task> inventory, Map captured = null, Closure validateCapture = null) {
+        if (captured == null) new MigrationState(applicationState.directory).requireAuthority('planning')
         List<CalendarEvent> classified = new EventClassifier(plannerConfig).classifyAll(events)
-        Plan previous = loadPrevious(previousPlanId ?: integrationConfig.previousPlanId)
+        Plan previous = plannerConfig.routing == null ? loadPrevious(previousPlanId ?: integrationConfig.previousPlanId) : null
         Set<String> frozen = overrides.freeze_task_ids instanceof Collection
             ? (overrides.freeze_task_ids as Collection).collect { it.toString() } as Set : [] as Set
         Map routed = null
         List<Task> proposalTasks = tasks
         if (plannerConfig.routing != null) {
-            List<Task> inventory = inPhase(RunDiagnostics.current(), 'todoist_input_read') {
-                todoistRead.fetchTasks().collect {
-                    Task.fromTodoistMap(it, plannerConfig.durationResolver, plannerConfig.manualLabel, plannerConfig.timezone)
-                }
+            try {
+                routed = new RoutedPlanningInputs(plannerConfig, applicationState, calendarRead)
+                    .prepare(inventory, classified, rangeStart, rangeEnd, now, frozen, tasks*.id as Set, captured)
+            } catch (IllegalStateException inconsistent) {
+                validateCapture?.call()
+                throw inconsistent
             }
-            Set<String> requested = tasks*.id as Set
-            tasks = applyTemporaryOverrides(inventory.findAll {
-                requested.contains(it.id) && plannerConfig.planningEligible(it)
-            }, overrides)
-            proposalTasks = tasks
-            routed = new RoutedPlanningInputs(plannerConfig, applicationState, calendarRead)
-                .prepare(inventory, classified, rangeStart, rangeEnd, now, frozen, tasks*.id as Set)
             Set<String> retained = routed.retained.collectMany { it.taskIds } as Set
             tasks = tasks.findAll { !retained.contains(it.id) }
             classified = routed.events as List<CalendarEvent>
             previous = routed.previous as Plan
         }
+        validateCapture?.call()
         RunDiagnostics.Scope scope = RunDiagnostics.current()
         def availability = inPhase(scope, 'availability_weather') {
             def calculated = new AvailabilityCalculator(plannerConfig).calculate(rangeStart, rangeEnd, classified)
@@ -372,6 +373,10 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
 
     /** Exact human confirmation produces a preview, never an apply approval. */
     Plan previewConfirmedAi(ConversationRecord conversation, String actor) {
+        previewConfirmedAi(conversation, actor, null, null)
+    }
+
+    Plan previewConfirmedAi(ConversationRecord conversation, String actor, Map captured, Closure validateCapture) {
         Map pending = conversation.pendingConfirmation
         def store = aiDecisionStore()
         Instant now = clock.get()
@@ -385,7 +390,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         Instant start = Instant.parse(pending.rangeStart.toString()), end = Instant.parse(pending.rangeEnd.toString())
         if (!end.isAfter(now) || start != plan.slots*.start.min() || end != plan.slots*.end.max())
             throw new IllegalArgumentException('reviewed planning range is no longer valid')
-        List<Task> source = applyTemporaryOverrides(normalizedEligibleTasks(), conversation.overrides)
+        List<Task> inventory = normalizedInventory()
+        List<Task> source = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, conversation.overrides)
         if (PlanningInputHash.taskSetHash(source) != PlanningInputHash.taskSetHash(plan.tasks))
             throw new IllegalArgumentException('source tasks changed; request fresh review')
         List<CalendarEvent> events = calendarRead.fetchEvents(start, end)
@@ -404,7 +410,10 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         if (pending.confirmedActor != actor || !pending.confirmedAt || !pending.successorPlanId)
             throw new IllegalArgumentException('durable exact confirmation intent is required')
         Plan retained = planStore.load(pending.successorPlanId.toString())
-        if (retained != null) return retained
+        if (retained != null) {
+            validateCapture?.call()
+            return retained
+        }
         def confirmation = new AiSuggestionConfirmationService(store,
             AiSuggestionConfirmationService.allowlist(integrationConfig.feedback.allowedActors))
         List<String> decisionIds = bundle.suggestions.collect { suggestion ->
@@ -421,7 +430,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                 [suggestionId: o.suggestionId, rangeStart: start.toString(), rangeEnd: end.toString()])
         }
         propose(transformed, events, start, end, plan.id, conversation.overrides, now, explanations,
-            pending.successorPlanId.toString())
+            pending.successorPlanId.toString(), inventory, captured, validateCapture)
     }
 
     Map confirmAiIntent(ConversationRecord conversation, String actor) {
@@ -571,9 +580,13 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
     }
 
     private List<Task> normalizedEligibleTasks() {
+        normalizedInventory().findAll { plannerConfig.planningEligible(it) }
+    }
+
+    private List<Task> normalizedInventory() {
         todoistRead.fetchTasks().collect {
             Task.fromTodoistMap(it, plannerConfig.durationResolver, plannerConfig.manualLabel, plannerConfig.timezone)
-        }.findAll { plannerConfig.planningEligible(it) }
+        }
     }
 
     private <T> T withReconciledMutation(String approvedPlanHash = null, Closure<T> action) {

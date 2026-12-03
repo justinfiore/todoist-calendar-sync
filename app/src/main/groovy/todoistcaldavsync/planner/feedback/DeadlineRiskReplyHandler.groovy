@@ -23,12 +23,13 @@ final class DeadlineRiskReplyHandler {
     private final Closure currentPolicyIdentity
     private final Closure reportOutcome
     private final Closure beforeWrites
+    private final Closure serializeWrites
 
     DeadlineRiskReplyHandler(DeadlineRiskInterpreter interpreter, DeadlineRiskFeedback feedback,
                              ZoneId zone, BiConsumer<String, String> reply,
                              Closure liveTasks, Closure receipts, Closure successor = null,
                              Closure currentPolicyIdentity = null, Closure reportOutcome = null,
-                             Closure beforeWrites = null) {
+                             Closure beforeWrites = null, Closure serializeWrites = null) {
         this.interpreter = interpreter
         this.feedback = feedback
         this.zone = zone
@@ -39,6 +40,7 @@ final class DeadlineRiskReplyHandler {
         this.currentPolicyIdentity = currentPolicyIdentity
         this.reportOutcome = reportOutcome
         this.beforeWrites = beforeWrites
+        this.serializeWrites = serializeWrites
     }
 
     boolean handle(MessagingEvent event, ConversationRecord conversation, List storedRows) {
@@ -81,12 +83,12 @@ final class DeadlineRiskReplyHandler {
             def row = inventory.byNumber(action.number)
             row ? action.bound(row.task.id, row.deadlineDate?.toString()) : action
         }
+        Closure batch = {
         Map<String, Map> live = liveTasks.call(bound*.taskId) as Map
         def preflight = feedback.preflight(inventory, bound, live,
             conversation.proposalId, currentPolicyIdentity != null ? currentPolicyIdentity.call()?.toString() : conversation.overrides?.deadlinePolicyIdentity?.toString())
         if (!preflight.accepted) {
-            reply.accept(event.threadTs, "No task was changed. ${preflight.problems.join('; ')}")
-            return false
+            return [refusal: "No task was changed. ${preflight.problems.join('; ')}".toString()]
         }
         int plannedFields = preflight.actions.sum { (it.deadlineDate != null ? 1 : 0) + (it.priority != null ? 1 : 0) } as int
         receipts.call('merge-record', event.eventId, [[
@@ -98,14 +100,21 @@ final class DeadlineRiskReplyHandler {
         }, event.eventId, { String id -> (liveTasks.call([id]) as Map)[id] })
         receipts.call('save', event.eventId, execution.outcomes.collect { it.toMap() })
         receipts.call('save', pendingKey, [[pending: false, originalReply: replyText, replyTime: replyTime]])
+        [outcomes: execution.outcomes, plannedFields: plannedFields]
+        }
+        Map result = serializeWrites == null ? batch.call() : serializeWrites.call(event, conversation, batch)
+        if (result.refusal) {
+            reply.accept(event.threadTs, result.refusal as String)
+            return false
+        }
         def successorResult = successor == null ? null : successor.call(conversation, event)
         boolean posted = successorResult?.posted == true
         String successorNote = posted ? "Fresh proposal ${successorResult.proposalId} posted. "
             : (successorResult ? "Fresh proposal was not posted (${successorResult.status ?: 'undelivered'}). " : "")
-        String text = outcomeText(execution.outcomes.collect { it.toMap() }, successorNote, plannedFields)
+        String text = outcomeText(result.outcomes.collect { it.toMap() }, successorNote, result.plannedFields as Integer)
         if (reportOutcome != null) reportOutcome.call(event, text)
         else reply.accept(event.threadTs, text)
-        return beforeWrites != null || execution.outcomes.any { it.state in ['verified', 'unknown'] }
+        return beforeWrites != null || result.outcomes.any { it.state in ['verified', 'unknown'] }
     }
 
     static String outcomeText(List outcomes, String successorNote = '', Integer plannedFields = null) {

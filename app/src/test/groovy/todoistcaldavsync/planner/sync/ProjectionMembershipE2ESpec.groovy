@@ -12,6 +12,7 @@ import todoistcaldavsync.planner.ProductionPlannerOrchestrator
 import todoistcaldavsync.planner.SmartPlannerDaemon
 import todoistcaldavsync.planner.messaging.InMemoryMessagingSurface
 import todoistcaldavsync.planner.messaging.MessagingEvent
+import todoistcaldavsync.planner.messaging.MessagingSurface
 import todoistcaldavsync.TodoistCalDavSync
 import todoistcaldavsync.planner.adapters.*
 import todoistcaldavsync.planner.config.PlannerConfig
@@ -26,6 +27,8 @@ import todoistcaldavsync.planner.writeback.CalendarWritebackDecision
 import java.nio.file.Path
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -58,6 +61,7 @@ class ProjectionMembershipE2ESpec extends Specification {
     List<String> itemCursors = []
     String unavailableDestination
     Closure afterCreate
+    Closure beforeTaskList
     ProjectionCalendarGateway calendar
     TodoistScheduleGateway todoist
     ApplicationStateStore store
@@ -113,9 +117,12 @@ class ProjectionMembershipE2ESpec extends Specification {
             }
             if (path == '/todoist/user') return okJson(JsonOutput.toJson([id: migrationAccount, email: 'test@example.test',
                 token: 'MUST-NOT-EXPORT-USER-TOKEN'])).build()
-            if (path == '/todoist/tasks') return okJson(JsonOutput.toJson([results: tasks.values().findAll {
-                !(it.checked in [true, 1]) && !(it.is_deleted in [true, 1])
-            }, next_cursor: null])).build()
+            if (path == '/todoist/tasks') {
+                beforeTaskList?.call()
+                return okJson(JsonOutput.toJson([results: tasks.values().findAll {
+                    !(it.checked in [true, 1]) && !(it.is_deleted in [true, 1])
+                }, next_cursor: null])).build()
+            }
             if (path == '/todoist/projects') return okJson(JsonOutput.toJson([results: [[id: 'p', name: 'Work']], next_cursor: null])).build()
             if (path.startsWith('/todoist/tasks/')) {
                 if (taskReadsUnavailable) return aResponse().withStatus(503).build()
@@ -917,9 +924,9 @@ class ProjectionMembershipE2ESpec extends Specification {
         tasks.b.due.date == '2026-11-24T23:10:00Z'
     }
 
-    private ProductionPlannerOrchestrator application(Map root) {
+    private ProductionPlannerOrchestrator application(Map root, Closure weather = null, Closure inference = null) {
         new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root), ProductionIntegrationConfig.fromMap(root, directory),
-            todoist, todoist, calendar, calendar, { Instant.parse('2026-11-24T00:00:00Z') })
+            todoist, todoist, calendar, calendar, { Instant.parse('2026-11-24T00:00:00Z') }, weather, inference)
     }
 
     def 'routed approval E2E rejects a later #edit before any dependent provider mutation'() {
@@ -1027,6 +1034,169 @@ class ProjectionMembershipE2ESpec extends Specification {
 
         cleanup:
         daemon?.close()
+    }
+
+    def 'scheduled sync verifies independent forward and reverse edits during proposal #path'() {
+        given:
+        boolean scheduled = path == 'interval'
+        boolean calendar = path == 'calendar'
+        boolean revision = path == 'revision'
+        boolean gathering = path == 'gather'
+        boolean computing = path == 'compute'
+        boolean recovering = path == 'recovered feedback'
+        Map root = runtimeRoot(true, true)
+        root.planner.mode = 'approval_required'
+        root.planner.daemon = [enabled: true, startup_connectivity_check: false, shutdown_timeout: 'PT1S',
+            planning_runs: [[name: 'daily', horizon: 'P1D', interval: 'PT10M', run_on_startup: false]]]
+        if (scheduled) root.planner.daemon.planning_runs << [name: 'weekly', horizon: 'P7D', interval: 'P1D', run_on_startup: false]
+        if (calendar) root.planner.daemon.planning_runs = [[name: 'daily', horizon: 'P1D',
+            calendar: [day_of_week: 'TUESDAY', local_time: '00:01', timezone: 'UTC']]]
+        root.planner.messaging = [enabled: true, provider: 'slack', slack_mode: 'socket_mode', destination: 'C1',
+            bot_token_env: 'FIXTURE_BOT', app_token_env: 'FIXTURE_APP']
+        root.planner.integration.feedback = [allowed_actors: ['U1'], rules: [[name: 'approve', pattern: '^yes$', action: 'approve']]]
+        tasks.keySet().retainAll(['a', 'b'])
+        events.clear()
+        assert sync().project(normalize(tasks.a)).status == 'verified'
+        assert sync().project(normalize(tasks.b)).status == 'verified'
+        CalendarEvent b = liveEvents().find { ProjectionMetadata.read(it).value.members*.taskId == ['b'] }
+        def release = new CountDownLatch(1)
+        def sending = new CountDownLatch(1)
+        Closure inference = null
+        if (recovering) {
+            root.planner.ai = [enabled: true, provider: 'fixture', model: 'fixture-model',
+                allowed_suggestion_types: ['conversational_feedback_interpretation']]
+            inference = { plan, type, correlationId, feedback ->
+                sending.countDown()
+                assert release.await(15, TimeUnit.SECONDS)
+                [accepted: false]
+            }
+        }
+        def firstGather = new java.util.concurrent.atomic.AtomicBoolean(true)
+        if (gathering) beforeTaskList = {
+            if (firstGather.compareAndSet(true, false)) {
+                sending.countDown()
+                assert release.await(15, TimeUnit.SECONDS)
+            }
+        }
+        Closure weather = null
+        if (computing) {
+            root.planner.weather = [enabled: true, latitude: 11d, longitude: 21d]
+            weather = { ->
+                [fetchForecast: { start, end ->
+                    sending.countDown()
+                    assert release.await(15, TimeUnit.SECONDS)
+                    null
+                }] as todoistcaldavsync.planner.adapters.WeatherReadGateway
+            }
+        }
+        def delegate = new InMemoryMessagingSurface()
+        Closure publish = { Message message ->
+            if (!recovering && !gathering && !computing && (!revision || message.metadata.threadTs)) {
+                sending.countDown()
+                assert release.await(15, TimeUnit.SECONDS)
+            }
+            delegate.publishProposal(message)
+        }
+        MessagingSurface surface = [start: { handler -> delegate.start(handler) }, publishProposal: publish,
+            publishScheduledProposal: publish, reply: { a, thread, c, d -> delegate.reply(a, thread, c, d) }, setWorkingStatus: { a, t, s, l -> },
+            clearWorkingStatus: { a, t -> }, isConnected: { true }, close: { delegate.close() }] as MessagingSurface
+        def now = new AtomicReference(Instant.parse('2026-11-24T00:00:00Z'))
+        def scheduler = new ManualSyncScheduler()
+        def app = application(root, weather, inference)
+        def daemon = new SmartPlannerDaemon(app, surface, { now.get() }, scheduler)
+        daemon.start()
+        def original = revision || recovering ? daemon.runNow('daily') : null
+        def conversations = new ConversationStore(directory.resolve('deliveries/conversations'))
+        if (recovering) {
+            daemon.close()
+            Map payload = [eventId: 'retained-ai', type: 'thread_reply', actorId: 'U1', channelId: 'C1',
+                messageTs: '1000.7', threadTs: original.threadTs, text: 'please interpret my feedback']
+            assert conversations.claimEvent(payload.eventId, payload.channelId, payload.messageTs, now.get(), payload)
+            conversations.releaseEvent(payload.eventId)
+            scheduler = new ManualSyncScheduler()
+            daemon = new SmartPlannerDaemon(app, surface, { now.get() }, scheduler)
+            daemon.start()
+        }
+        def proposal = new FutureTask({
+            if (!revision) return daemon.runNow('daily')
+            delegate.emit(new MessagingEvent(eventId: 'request-revision', type: 'command', actorId: 'U1',
+                channelId: 'C1', messageTs: '1000.7', text: 'replan daily'))
+        } as java.util.concurrent.Callable)
+        if (scheduled) scheduler.submit(scheduler.polls[0]).get(2, TimeUnit.SECONDS)
+        else if (calendar) {
+            now.set(Instant.parse('2026-11-24T00:01:00Z'))
+            scheduler.submit({ daemon.evaluateCalendarRuns() } as Runnable).get(2, TimeUnit.SECONDS)
+        }
+        else if (!recovering) Thread.start { proposal.run() }
+        assert sending.await(5, TimeUnit.SECONDS)
+        if (scheduled) scheduler.submit(scheduler.polls[1]).get(2, TimeUnit.SECONDS)
+
+        when:
+        tasks.a.due.date = '2026-11-24T13:10:00Z'
+        tasks.a.duration.amount = 45
+        tasks.a.updated_at = '2026-11-24T17:00:00Z'
+        Map edited = events['work:' + b.id]
+        edited.start.dateTime = '2026-11-24T15:20:00Z'
+        edited.end.dateTime = '2026-11-24T16:40:00Z'
+        edited.etag = '"human"'
+        edited.updated = '2026-11-24T17:00:00Z'
+        allowTaskWrites = true
+        def scheduledSync = scheduler.submit(scheduler.polls.last())
+        scheduledSync.get(8, TimeUnit.SECONDS)
+        CalendarEvent mirroredForward = liveEvents().find { ProjectionMetadata.read(it).value.members*.taskId == ['a'] }
+
+        then:
+        delegate.proposals.size() == (revision || recovering ? 1 : 0)
+        recovering || daemon.statusSnapshot().daily.active
+        !recovering || !delegate.replies.any { it.idempotencyKey == 'feedback-unmatched:retained-ai' }
+        !scheduled || daemon.statusSnapshot().weekly.active
+        daemon.statusSnapshot().sync.state == 'SYNCHRONIZED'
+        mirroredForward.start == Instant.parse('2026-11-24T13:10:00Z')
+        mirroredForward.end == Instant.parse('2026-11-24T13:55:00Z')
+        tasks.b.due.date == '2026-11-24T15:20:00Z'
+        tasks.b.duration.amount == 80
+        store.loadSyncOperations().values().every { it.status == 'verified' && store.syncProjectionsCommitted(it.id.toString()) }
+
+        when:
+        int calendarWrites = mutations.size()
+        int todoistWrites = taskWrites.size()
+        release.countDown()
+        new spock.util.concurrent.PollingConditions(timeout: 5).eventually {
+            assert conversations.list().any { it.runName == 'daily' && it.status == 'ACTIVE' }
+        }
+        def conversation = conversations.list().find { it.runName == 'daily' }
+        if (scheduled) {
+            new spock.util.concurrent.PollingConditions(timeout: 5).eventually {
+                assert conversations.list().any { it.runName == 'weekly' && it.status == 'ACTIVE' }
+            }
+        } else if (recovering) {
+            new spock.util.concurrent.PollingConditions(timeout: 5).eventually {
+                assert delegate.replies.any { it.idempotencyKey == 'feedback-unmatched:retained-ai' }
+                assert !conversations.recoverableEventPayloads().any { it.eventId == 'retained-ai' }
+            }
+        } else if (!calendar) proposal.get(5, TimeUnit.SECONDS)
+        if (revision) assert conversation.iteration == original.iteration + 1
+        if (!gathering) delegate.emit(new MessagingEvent(eventId: 'exact-old-approval', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C1', threadTs: conversation.threadTs, messageTs: '1000.8', text: 'yes'))
+        Plan published = app.planStore.load(conversation.planId)
+
+        then:
+        gathering || delegate.replies*.text.any { it.contains('Approval did not complete: `ERROR`') && it.contains('fresh proposal') }
+        !gathering || published.tasks.find { it.id == 'a' }.dueTime == Instant.parse('2026-11-24T13:10:00Z')
+        !gathering || published.tasks.find { it.id == 'b' }.nativeDuration.toMinutes() == 80L
+        mutations.size() == calendarWrites
+        taskWrites.size() == todoistWrites
+        tasks.a.due.date == '2026-11-24T13:10:00Z'
+        tasks.a.duration.amount == 45
+        tasks.b.due.date == '2026-11-24T15:20:00Z'
+        tasks.b.duration.amount == 80
+
+        cleanup:
+        release?.countDown()
+        daemon?.close()
+
+        where:
+        path << ['manual', 'interval', 'calendar', 'revision', 'gather', 'compute', 'recovered feedback']
     }
 
     def 'date-only conversion preserves finite duration preference and native fields across restart'() {

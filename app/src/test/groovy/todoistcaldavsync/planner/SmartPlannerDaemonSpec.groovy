@@ -51,6 +51,16 @@ import java.util.concurrent.atomic.AtomicReference
 class SmartPlannerDaemonSpec extends Specification {
     Instant initial = Instant.parse('2026-08-16T13:00:00Z')
 
+    /** Historical clock tests drive one admitted proposal at a time. */
+    private static final class SteppedProposals extends java.util.concurrent.AbstractExecutorService {
+        @Override void execute(Runnable command) { command.run() }
+        @Override void shutdown() { }
+        @Override List<Runnable> shutdownNow() { [] }
+        @Override boolean isShutdown() { false }
+        @Override boolean isTerminated() { false }
+        @Override boolean awaitTermination(long time, TimeUnit unit) { false }
+    }
+
     private static final class ManualScheduler extends ScheduledThreadPoolExecutor {
         final List<Runnable> fixed = []
         final List<Long> fixedDelayMillis = []
@@ -107,10 +117,10 @@ class SmartPlannerDaemonSpec extends Specification {
                     String updated = groovy.json.JsonOutput.toJson([id: 't1', content: 'Write report', labels: ['schedule'],
                         priority: 3, deadline: [date: '2026-08-07'], project_id: 'inbox'])
                     server.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
-                        com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo('/api/v1/tasks')).willReturn(
+                        com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo('/api/v1/tasks')).atPriority(1).willReturn(
                         com.github.tomakehurst.wiremock.client.WireMock.okJson("{\"results\":[${updated}]}")))
                     server.stubFor(com.github.tomakehurst.wiremock.client.WireMock.get(
-                        com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo('/api/v1/tasks/t1')).willReturn(
+                        com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo('/api/v1/tasks/t1')).atPriority(1).willReturn(
                         com.github.tomakehurst.wiremock.client.WireMock.okJson(updated)))
                 }
             }
@@ -163,6 +173,7 @@ class SmartPlannerDaemonSpec extends Specification {
     }
 
     private static final class FlakySurface implements MessagingSurface {
+        Closure beforeProposal
         final InMemoryMessagingSurface delegate = new InMemoryMessagingSurface()
         int remainingProposalFailures
         int remainingDeadlineResultFailures
@@ -170,6 +181,7 @@ class SmartPlannerDaemonSpec extends Specification {
 
         @Override void start(java.util.function.Consumer<MessagingEvent> handler) { delegate.start(handler) }
         @Override PublishedMessage publishProposal(Message message) {
+            beforeProposal?.call(message)
             if (remainingProposalFailures-- > 0) {
                 if (proposalFailure != null) throw proposalFailure
                 return new PublishedMessage(channelId: message.destination, status: 'FAILED', error: 'injected failure')
@@ -253,7 +265,8 @@ class SmartPlannerDaemonSpec extends Specification {
         def orchestrator = new ProductionPlannerOrchestrator(planner, integration, readGateway, writeGateway, calendar, calendar,
             { now.get() }, null, aiProvider, aiGatewayFactory)
         def daemon = new SmartPlannerDaemon(orchestrator, surface, { now.get() },
-            scheduler ?: Executors.newSingleThreadScheduledExecutor(), conversationStore)
+            scheduler ?: Executors.newSingleThreadScheduledExecutor(), conversationStore,
+            scheduler instanceof ManualScheduler ? new SteppedProposals() : null)
         [daemon, orchestrator, writeGateway, calendar, surface, integration]
     }
 
@@ -284,6 +297,9 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon.handleEvent(new MessagingEvent(eventId: 'approve-old', type: 'thread_reply', actorId: 'U1',
             channelId: 'C123', messageTs: '1000.72', threadTs: original.threadTs, text: 'yes'))
         daemon.handleEvent(event)
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', original.threadTs).status == 'ACTIVE'
+        }
         def revised = new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', original.threadTs)
 
         then:
@@ -360,8 +376,16 @@ class SmartPlannerDaemonSpec extends Specification {
         File state = Files.createTempDirectory('smartplanner-deadline-route-').toFile()
         def now = new AtomicReference<>(initial)
         def surface = new FlakySurface()
+        def stalled = new CountDownLatch(1)
+        def resume = new CountDownLatch(1)
+        boolean holdInference = failure == 'result'
+        Closure stall = {
+            stalled.countDown()
+            assert resume.await(10, TimeUnit.SECONDS)
+        }
         def factory = { cfg ->
             new todoistcaldavsync.planner.ai.OpenAiCompatibleLlmGateway(cfg, { req ->
+                if (holdInference) stall.call()
                 def sent = new groovy.json.JsonSlurper().parse(req.body)
                 String correlation = new groovy.json.JsonSlurper().parseText(sent.messages[1].content).correlationId
                 String answer = groovy.json.JsonOutput.toJson([schemaVersion: 1, suggestionType: 'deadline_risk_mitigation',
@@ -391,14 +415,28 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon.start()
         def conversation = daemon.runNow('daily')
         assert conversation.overrides.deadlineRisks*.taskId == ['t1']
-        if (failure == 'successor') surface.remainingProposalFailures = 1
+        if (failure == 'successor') {
+            surface.remainingProposalFailures = 1
+            surface.beforeProposal = { Message ignored -> stall.call() }
+        }
         if (failure == 'result') surface.remainingDeadlineResultFailures = 1
 
         when: 'the first successor delivery fails after the real Todoist write'
-        try {
+        def firstAttempt = new java.util.concurrent.FutureTask({ try {
             daemon.handleEvent(new MessagingEvent([eventId: 'e-deadline', type: 'thread_reply', actorId: 'U1',
                 channelId: 'C123', messageTs: '2.2', threadTs: conversation.threadTs, text: '1 elevate to P2']))
-        } catch (IllegalStateException ignored) { }
+        } catch (IllegalStateException ignored) { } } as Runnable, null)
+        Thread.start { firstAttempt.run() }
+        assert stalled.await(3, TimeUnit.SECONDS)
+        assert daemon.@mutationLock.tryLock()
+        try {
+            def lease = new ApplicationStateStore(parts[5].applicationsDir).tryMutationLease()
+            assert lease.present
+            lease.get().call()
+        } finally { daemon.@mutationLock.unlock() }
+        assert !firstAttempt.done
+        resume.countDown()
+        firstAttempt.get(5, TimeUnit.SECONDS)
         def blocked = new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', conversation.threadTs)
         def receipt = todoistcaldavsync.planner.feedback.DeadlineRiskReceipts.handle(
             parts[5].applicationsDir.resolve('deadline-risk'), 'load-record', 'e-deadline')
@@ -413,6 +451,9 @@ class SmartPlannerDaemonSpec extends Specification {
         ], null, factory)
         SmartPlannerDaemon recoveredDaemon = restarted[0]
         recoveredDaemon.start()
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert restartedSurface.delegate.replies.any { it.text?.contains('Revised proposal — iteration 2') }
+        }
         def posts = todoist.findAll(com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor(
             com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo('/api/v1/sync')))
         def stored = new ConversationStore(restarted[5].deliveriesDir.resolve('conversations')).find('C123', conversation.threadTs)
@@ -449,6 +490,8 @@ class SmartPlannerDaemonSpec extends Specification {
         outbound.replies.last().text.contains("proposal ${stored.proposalId}")
         outbound.replies.last().text.contains('No task was changed')
         cleanup:
+        resume?.countDown()
+        daemon?.close()
         recoveredDaemon?.close()
         llm.stop(); todoist.stop(); state.deleteDir()
 
@@ -954,9 +997,16 @@ class SmartPlannerDaemonSpec extends Specification {
         when:
         Thread first = Thread.start { confirm('first') }
         assert entered.await(5, TimeUnit.SECONDS)
+        assert daemon.@mutationLock.tryLock()
+        try {
+            def lease = new ApplicationStateStore(parts[5].applicationsDir).tryMutationLease()
+            assert lease.present
+            lease.get().call()
+        } finally { daemon.@mutationLock.unlock() }
         Thread second = Thread.start { confirm('second') }
         new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
-            assert second.state == Thread.State.BLOCKED
+            assert failures.empty
+            assert parts[4].replies.count { it.text.contains('Revised proposal') } == 0
         }
         release.countDown()
         first.join(5000)
@@ -1023,6 +1073,9 @@ class SmartPlannerDaemonSpec extends Specification {
         parts = build(state, now, new InMemoryMessagingSurface(), provider)
         daemon = parts[0]
         daemon.start() // recovers the interrupted confirmation event
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', proposal.threadTs).iteration == 2
+        }
         def resolved = new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).find('C123', proposal.threadTs)
 
         then:
@@ -1500,6 +1553,545 @@ class SmartPlannerDaemonSpec extends Specification {
         aiMode << [false, true]
     }
 
+    def 'informational commands answer while an admitted work callback is held'() {
+        given:
+        def release = new CountDownLatch(1)
+        def entered = new CountDownLatch(1)
+        def answered = new CountDownLatch(3)
+        def infoEntered = new CountDownLatch(1)
+        def releaseInfo = new CountDownLatch(1)
+        def work = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(1), new ThreadPoolExecutor.AbortPolicy())
+        def info = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(4), new ThreadPoolExecutor.AbortPolicy())
+        def surface = new SlackSocketModeMessagingSurface([channel: 'C123', eventQueueCapacity: 1,
+            maxEventTextChars: 4000], null, null, work, null, null, info)
+        List<String> handled = Collections.synchronizedList([])
+        surface.@handler = { MessagingEvent event ->
+            if (event.eventId == 'work-held') {
+                entered.countDown()
+                assert release.await(5, TimeUnit.SECONDS)
+                handled << event.eventId
+            } else if (event.eventId == 'info-held') {
+                infoEntered.countDown()
+                assert releaseInfo.await(5, TimeUnit.SECONDS)
+            } else {
+                handled << event.eventId
+                answered.countDown()
+            }
+        } as java.util.function.Consumer<MessagingEvent>
+        surface.@connected = true
+
+        when: 'work occupies its lane and informational commands are admitted'
+        assert surface.enqueue(new MessagingEvent(eventId: 'work-held', type: 'thread_reply', text: 'approve'))
+        assert entered.await(2, TimeUnit.SECONDS)
+        assert surface.enqueue(new MessagingEvent(eventId: 'work-queued', type: 'thread_reply', text: 'approve'))
+        assert !surface.enqueue(new MessagingEvent(eventId: 'work-refused', type: 'thread_reply', text: 'approve'))
+        assert surface.enqueue(new MessagingEvent(eventId: 'info-status', type: 'command', text: '  STATUS  '))
+        assert surface.enqueue(new MessagingEvent(eventId: 'info-help', type: 'app_mention', text: 'help extra'))
+        assert surface.enqueue(new MessagingEvent(eventId: 'info-empty', type: 'command', text: '   '))
+
+        then: 'informational handlers finish while the work handler is still held'
+        assert answered.await(2, TimeUnit.SECONDS)
+        handled.containsAll(['info-status', 'info-help', 'info-empty'])
+        !handled.contains('work-held')
+        !SlackSocketModeMessagingSurface.informationalCommand(
+            new MessagingEvent(eventId: 'lookalike', type: 'thread_reply', text: 'status'))
+
+        when: 'both lanes are saturated independently and admission is then stopped'
+        assert surface.enqueue(new MessagingEvent(eventId: 'info-held', type: 'command', text: 'status'))
+        assert infoEntered.await(2, TimeUnit.SECONDS)
+        (1..4).each { n ->
+            assert surface.enqueue(new MessagingEvent(eventId: "info-queued-${n}", type: 'command', text: 'status'))
+        }
+        boolean fullInfo = surface.enqueue(new MessagingEvent(eventId: 'info-refused', type: 'command', text: 'help'))
+        surface.stopAdmission()
+        releaseInfo.countDown()
+        release.countDown()
+
+        then:
+        !fullInfo
+        !surface.enqueue(new MessagingEvent(eventId: 'closed-work', type: 'thread_reply', text: 'approve'))
+        !surface.enqueue(new MessagingEvent(eventId: 'closed-info', type: 'command', text: 'help'))
+
+        cleanup:
+        release.countDown()
+        releaseInfo.countDown()
+        surface?.close()
+        info?.shutdownNow()
+    }
+
+    private static final class AdmittingSurface implements MessagingSurface {
+        final InMemoryMessagingSurface delegate = new InMemoryMessagingSurface()
+        final SlackSocketModeMessagingSurface socket
+        final List<Map> posts = Collections.synchronizedList([])
+        final CountDownLatch approvalEntered
+        private volatile java.util.function.Consumer<MessagingEvent> handler
+        AdmittingSurface(SlackSocketModeMessagingSurface socket, CountDownLatch approvalEntered) {
+            this.socket = socket
+            this.approvalEntered = approvalEntered
+        }
+        @Override void start(java.util.function.Consumer<MessagingEvent> handler) {
+            this.handler = handler
+            delegate.start(handler)
+            socket.@handler = { MessagingEvent event ->
+                if (event.eventId == 'waiting-approval') approvalEntered.countDown()
+                handler.accept(event)
+            }
+            socket.@connected = true
+        }
+        @Override PublishedMessage publishProposal(Message message) { delegate.publishProposal(message) }
+        @Override PublishedMessage publishScheduledProposal(Message message) { delegate.publishScheduledProposal(message) }
+        @Override PublishedMessage reply(String channelId, String threadTs, String text, String idempotencyKey) {
+            posts << [channelId: channelId, threadTs: threadTs, text: text, key: idempotencyKey]
+            delegate.reply(channelId, threadTs, text, idempotencyKey)
+        }
+        @Override void setWorkingStatus(String channel, String thread, String status, List<String> loading) {
+            delegate.setWorkingStatus(channel, thread, status, loading)
+        }
+        @Override void clearWorkingStatus(String channel, String thread) { delegate.clearWorkingStatus(channel, thread) }
+        @Override boolean isConnected() { true }
+        @Override void close() { delegate.close(); socket.close() }
+        void admit(MessagingEvent event) { assert socket.enqueue(event) }
+        List getReplies() { delegate.replies }
+        List getProposals() { delegate.proposals }
+    }
+
+    def 'rejected recovery admission preserves order and durability (close: #closing)'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-recovery-full-').toFile()
+        def now = new AtomicReference<>(initial)
+        def scheduler = new ManualScheduler()
+        def release = new CountDownLatch(1)
+        def entered = new CountDownLatch(1)
+        def recoveryEntered = new CountDownLatch(1)
+        def resumeRecovery = new CountDownLatch(1)
+        List<Map> posts = Collections.synchronizedList([])
+        List<String> recovered = new java.util.concurrent.CopyOnWriteArrayList<>()
+        def work = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(1), new ThreadPoolExecutor.AbortPolicy())
+        def info = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(2), new ThreadPoolExecutor.AbortPolicy())
+        def socket = new SlackSocketModeMessagingSurface([channel: 'C123', eventQueueCapacity: 1, appName: 'SmartPlanner'],
+            null, { method, payload, token ->
+                posts << [method: method, text: payload.text, key: payload.idempotency_key ?: payload.thread_ts]
+                [ok: true, channel: 'C123', ts: "9.${posts.size()}", thread_ts: payload.thread_ts]
+            }, work, null, { true }, info)
+        socket.@connected = true
+        socket.@outbound = new SlackMessagingGateway(mode: 'chat_api', destination: 'C123', botTokenOverride: 'fixture',
+            transport: { SlackMessagingGateway.HttpCall call ->
+                Map body = new JsonSlurper().parseText(call.body) as Map
+                posts << body
+                new SlackMessagingGateway.HttpResult(200, JsonOutput.toJson([ok: true, channel: 'C123', ts: "9.${posts.size()}"]))
+            })
+        def parts = build(state, now, socket, null, null, null, scheduler)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        assert daemon.workLane().is(work)
+        socket.@handler = { MessagingEvent event ->
+            if (event.eventId == 'held') {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            } else {
+                if (event.eventId.startsWith('retained-')) {
+                    recovered << event.eventId
+                    recoveryEntered.countDown()
+                    assert resumeRecovery.await(5, TimeUnit.SECONDS)
+                }
+                daemon.handleEvent(event)
+            }
+        }
+
+        when: 'the selected work executor is full and a retained help command cannot enter'
+        assert socket.enqueue(new MessagingEvent(eventId: 'held', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', text: 'approve'))
+        assert entered.await(2, TimeUnit.SECONDS)
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually { assert work.activeCount == 1 }
+        assert socket.enqueue(new MessagingEvent(eventId: 'queued', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', text: 'approve'))
+        [1, 2].each { number ->
+            String id = "retained-help-${number}"
+            String ts = "9.${number}"
+            assert daemon.@conversations.claimEvent(id, 'C123', ts, now.get(),
+                [eventId: id, type: 'command', actorId: 'U1', channelId: 'C123', messageTs: ts, text: 'help', bot: false])
+            daemon.@conversations.releaseEvent(id)
+        }
+        daemon.signalRecoveryDrain()
+
+        then: 'rejection leaves the authorized command durable'
+        daemon.@conversations.recoverableEventPayloads()*.eventId == ['retained-help-1', 'retained-help-2']
+        !posts.any { it.body?.contains('Commands:') || it.text?.contains('Commands:') }
+
+        when: 'capacity returns, without running the retry timer or another publication'
+        if (closing) socket.stopAdmission()
+        release.countDown()
+        if (closing) daemon.close()
+        else {
+            assert recoveryEntered.await(2, TimeUnit.SECONDS)
+            assert socket.enqueue(new MessagingEvent(eventId: 'retained-help-1', type: 'command', actorId: 'U1',
+                channelId: 'C123', messageTs: '9.1', text: 'help'))
+            resumeRecovery.countDown()
+            new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+                assert posts.count { (it.body ?: it.text ?: '').contains('Commands:') } == 2
+                assert daemon.@conversations.recoverableEventPayloads().empty
+            }
+        }
+
+        then:
+        recovered == (closing ? [] : ['retained-help-1', 'retained-help-2'])
+        !closing || daemon.@conversations.recoverableEventPayloads()*.eventId == ['retained-help-1', 'retained-help-2']
+
+        cleanup:
+        release?.countDown()
+        resumeRecovery?.countDown()
+        daemon?.close()
+        info?.shutdownNow()
+
+        where:
+        closing << [false, true]
+    }
+
+    def 'routed #entry refuses before writer release (owner: #lock, validation: #validate)'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-admit-').toFile()
+        def now = new AtomicReference<>(initial)
+        def gathering = new CountDownLatch(1)
+        def gatherRelease = new CountDownLatch(1)
+        def reads = new java.util.concurrent.atomic.AtomicInteger()
+        def holdGather = new java.util.concurrent.atomic.AtomicBoolean(false)
+        InMemoryCalendarGateway calendar = new InMemoryCalendarGateway('Planned') {
+            @Override List<CalendarEvent> fetchEvents(Instant start, Instant end) {
+                if (reads.incrementAndGet() == 1 && holdGather.get()) {
+                    gathering.countDown()
+                    assert gatherRelease.await(5, TimeUnit.SECONDS)
+                }
+                super.fetchEvents(start, end)
+            }
+        }
+        def admissionClock = new ManualScheduler()
+        def parts = build(state, now, new InMemoryMessagingSurface(), null, null, null, admissionClock, null,
+            [output_calendar: null, routing: [mode: 'legacy_rules', labelsToInclude: ['schedule'],
+                rules: [[rule: 'schedule', calendarName: 'Planned']]], daemon: [enabled: true, startup_connectivity_check: false,
+                    planning_runs: [[name: 'daily', horizon: 'P1D', interval: 'PT10M', run_on_startup: false]]],
+                integration: [caldav: [calendars: [[name: 'Planned', url: 'https://calendar.example.test/planned',
+                    auth: [type: 'none'], managed_destination: true]]]]], calendar)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        boolean revision = entry == 'revision'
+        boolean scheduled = entry == 'scheduled'
+        boolean stallDiagnostics = !revision && !scheduled && !validate && lock == 'daemon'
+        def sinkEntered = new CountDownLatch(1)
+        def releaseSink = new CountDownLatch(1)
+        def diagnostics = stallDiagnostics ? new todoistcaldavsync.planner.observability.RunDiagnostics(timer: false,
+            sink: ({ Map event ->
+                if (event.event == 'run_start' && event.kind == 'proposal') {
+                    sinkEntered.countDown()
+                    releaseSink.await(5, TimeUnit.SECONDS)
+                }
+            } as java.util.function.Consumer<Map>)) : null
+        def predecessor = revision ? daemon.runNow('daily') : null
+        int alreadyPublished = revision ? 1 : 0
+        reads.set(0)
+        holdGather.set(validate)
+        Closure request = { String id ->
+            if (scheduled) {
+                if (id == 'revision-busy') {
+                    admissionClock.fixed.first().run()
+                    return daemon.statusSnapshot().daily.error
+                }
+                admissionClock.oneShot.first().command.run()
+                assert parts[4].proposals.size() == 1
+                return daemon.@conversations.list().first()
+            }
+            if (revision) {
+                parts[4].emit(new MessagingEvent(eventId: id, type: 'command', actorId: 'U1',
+                    channelId: 'C123', messageTs: id == 'revision-busy' ? '9.1' : '9.2', text: 'replan daily'))
+                return parts[4].replies.last().text.toString()
+            }
+            try { return daemon.runNow('daily') }
+            catch (IllegalStateException failure) { return failure.message }
+        }
+        def release = new CountDownLatch(1)
+        def entered = new CountDownLatch(1)
+        def proposal = new java.util.concurrent.FutureTask({
+            if (diagnostics == null) return request.call('revision-busy')
+            def scope = diagnostics.open(kind: 'unscoped')
+            try { request.call('revision-busy') } finally { scope.finishWork(false) }
+        } as java.util.concurrent.Callable)
+        Thread planner = new Thread(proposal)
+        if (validate) {
+            planner.start()
+            assert gathering.await(2, TimeUnit.SECONDS)
+        }
+        def other = new todoistcaldavsync.planner.state.ApplicationStateStore(parts[5].applicationsDir)
+
+        when:
+        Thread holder = Thread.start {
+            Closure hold = {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            if (lock == 'daemon') {
+                daemon.@mutationLock.lock()
+                try { hold.call() } finally { daemon.@mutationLock.unlock() }
+            } else other.withMutationLock(hold)
+        }
+        assert entered.await(2, TimeUnit.SECONDS)
+        if (validate) gatherRelease.countDown()
+        else planner.start()
+        if (stallDiagnostics) assert sinkEntered.await(2, TimeUnit.SECONDS)
+        def refusal = proposal.get(2, TimeUnit.SECONDS)
+
+        then:
+        refusal.contains('writer is busy')
+        holder.alive
+        !stallDiagnostics || releaseSink.count == 1
+        reads.get() == (validate ? 1 : 0)
+        parts[4].proposals.size() == alreadyPublished
+        !parts[4].replies.any { it.idempotencyKey?.startsWith('replan:') }
+        !revision || daemon.@conversations.find('C123', predecessor.threadTs).toMap() == predecessor.toMap()
+        !scheduled || admissionClock.oneShot*.delayMillis == [5000L]
+
+        when: 'regular ticks while backed off do not start another attempt'
+        if (scheduled) 3.times { admissionClock.fixed.first().run() }
+
+        then:
+        !scheduled || admissionClock.oneShot*.delayMillis == [5000L]
+        reads.get() == (validate ? 1 : 0)
+
+        when:
+        release.countDown()
+        holder.join(1000)
+        def retried = request.call('revision-retry')
+
+        then:
+        revision ? retried.contains('Replanned') : retried.status == 'ACTIVE'
+        parts[4].proposals.size() == 1
+        parts[4].replies.count { it.idempotencyKey?.startsWith('replan:') } == (revision ? 1 : 0)
+        !revision || daemon.@conversations.find('C123', predecessor.threadTs).iteration == 2
+
+        cleanup:
+        releaseSink?.countDown()
+        diagnostics?.shutdown()
+        gatherRelease?.countDown()
+        release?.countDown()
+        holder?.join(1000)
+        planner?.join(1000)
+        daemon?.close()
+
+        where:
+        [entry, lock, validate] << [['proposal', 'revision', 'scheduled'], ['daemon', 'application'], [false, true]].combinations()
+    }
+
+    def 'routed preparation recaptures a changed durable baseline only once (#changes changes)'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-capture-race-').toFile()
+        def reads = new java.util.concurrent.atomic.AtomicInteger()
+        def mutate = new AtomicReference<Closure>()
+        InMemoryCalendarGateway calendar = new InMemoryCalendarGateway('Planned') {
+            @Override List<CalendarEvent> fetchEvents(Instant start, Instant end) {
+                mutate.get().call(reads.incrementAndGet())
+                super.fetchEvents(start, end)
+            }
+        }
+        def parts = build(state, new AtomicReference<>(initial), new InMemoryMessagingSurface(), null, null, null,
+            new ManualScheduler(), null, [output_calendar: null,
+                routing: [mode: 'legacy_rules', labelsToInclude: ['schedule'],
+                    rules: [[rule: 'schedule', calendarName: 'Planned']]],
+                daemon: [enabled: true, startup_connectivity_check: false,
+                    planning_runs: [[name: 'daily', horizon: 'P1D', interval: 'PT10M', run_on_startup: false]]],
+                integration: [caldav: [calendars: [[name: 'Planned', url: 'https://calendar.example.test/planned',
+                    auth: [type: 'none'], managed_destination: true]]]]], calendar)
+        SmartPlannerDaemon daemon = parts[0]
+        def applications = new todoistcaldavsync.planner.state.ApplicationStateStore(parts[5].applicationsDir)
+        def migration = new todoistcaldavsync.planner.migration.MigrationState(parts[5].applicationsDir)
+        mutate.set { int read ->
+            if (read <= changes) applications.withMutationLock {
+                Map manifest = [candidates: []]
+                migration.save([version: 1, stage: 'PLANNING_RELEASED', manifest: manifest,
+                    manifestHash: migration.hash(manifest), deletions: [:], created: [:], generation: read])
+            }
+        }
+        daemon.start()
+
+        when:
+        def result = null
+        String refusal = null
+        try { result = daemon.runNow('daily') }
+        catch (IllegalStateException failure) { refusal = failure.message }
+
+        then:
+        reads.get() == 2
+        refusal == (changes == 2 ? 'planning baseline changed; retry shortly' : null)
+        result?.status == (changes == 2 ? null : 'ACTIVE')
+        parts[4].proposals.size() == (changes == 2 ? 0 : 1)
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        changes << [1, 2]
+    }
+
+    def 'daemon status and help reply while an admitted approval waits behind the writer'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-info-daemon-').toFile()
+        def now = new AtomicReference<>(initial)
+        def writerRelease = new CountDownLatch(1)
+        def writerEntered = new CountDownLatch(1)
+        def approvalEntered = new CountDownLatch(1)
+        def work = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(2), new ThreadPoolExecutor.AbortPolicy())
+        def info = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(4), new ThreadPoolExecutor.AbortPolicy())
+        def socket = new SlackSocketModeMessagingSurface([channel: 'C123', appName: 'SmartPlanner',
+            eventQueueCapacity: 4, maxEventTextChars: 4000], null, null, work, null, { true }, info)
+        def surface = new AdmittingSurface(socket, approvalEntered)
+        def parts = build(state, now, surface)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def proposal = daemon.runNow('daily')
+        Thread writer = Thread.start {
+            daemon.@mutationLock.lock()
+            try {
+                writerEntered.countDown()
+                assert writerRelease.await(5, TimeUnit.SECONDS)
+            } finally {
+                daemon.@mutationLock.unlock()
+            }
+        }
+        assert writerEntered.await(2, TimeUnit.SECONDS)
+
+        when: 'approval is admitted behind the writer and later status/help commands arrive'
+        surface.admit(new MessagingEvent(eventId: 'waiting-approval', type: 'thread_reply', actorId: 'U1',
+            channelId: 'C123', messageTs: '3000.1', threadTs: proposal.threadTs, text: 'approve'))
+        assert approvalEntered.await(2, TimeUnit.SECONDS)
+        def app = socket.createSlackApp()
+        def headers = new com.slack.api.bolt.request.RequestHeaders([:])
+        def slash = new com.slack.api.bolt.request.builtin.SlashCommandRequest(
+            'command=%2Fsmartplanner&trigger_id=cmd-status&user_id=U1&channel_id=C123&text=status', headers)
+        def mention = new com.slack.api.bolt.request.builtin.EventRequest(
+            groovy.json.JsonOutput.toJson([type: 'event_callback', event_id: 'mention-help',
+                event: [type: 'app_mention', user: 'U1', channel: 'C123', ts: '3000.2', text: '<@UBOT>   HELP  ']]), headers)
+        long beforeAck = System.nanoTime()
+        def statusAck = app.@slashCommandHandlers.values().first().apply(slash, slash.context)
+        def helpAck = app.@eventHandlers['app_mention'].first().apply(
+            com.slack.api.bolt.util.EventsApiPayloadParser.buildEventPayload(mention), mention.context)
+        long ackMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beforeAck)
+        surface.admit(new MessagingEvent(eventId: 'cmd-empty', type: 'command', actorId: 'U1',
+            channelId: 'C123', text: ''))
+
+        then: 'SDK acknowledgement reports admission independently of substantive replies'
+        statusAck.statusCode == 200
+        statusAck.body.contains('accepted the request')
+        helpAck.statusCode == 200
+        ackMillis < 3000
+
+        and: 'substantive status and help replies exist before either blocker is released'
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert surface.posts.any { it.key == 'command-status:cmd-status' && it.text.contains('Readiness:') && it.channelId == 'C123' }
+            assert surface.posts.any { it.key == 'command-help:mention-help' && it.text.contains('Commands:') && it.channelId == 'C123' }
+            assert surface.posts.any { it.key == 'command-help:cmd-empty' && it.text.contains('Commands:') }
+        }
+        writer.isAlive()
+        !surface.posts.any { it.key?.startsWith('feedback-approve:') }
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+
+        cleanup:
+        writerRelease.countDown()
+        writer.join(2000)
+        daemon?.close()
+    }
+
+    def '#action result delivery holds neither the daemon writer nor its durable transition'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-held-result-').toFile()
+        def entered = new CountDownLatch(1)
+        def release = new CountDownLatch(1)
+        def revisionEntered = new CountDownLatch(1)
+        def releaseRevision = new CountDownLatch(1)
+        def delegate = new InMemoryMessagingSurface()
+        MessagingSurface surface = [start: { handler -> delegate.start(handler) },
+            publishProposal: { Message message -> delegate.publishProposal(message) },
+            reply: { a, b, c, d ->
+                if (d in ['feedback-approve:held-result', 'feedback-safe:held-result']) {
+                    entered.countDown()
+                    assert release.await(5, TimeUnit.SECONDS)
+                }
+                delegate.reply(a, b, c, d)
+            }, setWorkingStatus: { a, b, c, d -> }, clearWorkingStatus: { a, b -> },
+            isConnected: { true }, close: { delegate.close() }] as MessagingSurface
+        def todoist = new InMemoryTodoistGateway([[id: 't1', content: 'Write report', labels: ['schedule'], priority: 2,
+            duration: [amount: 30, unit: 'minute']]])
+        TodoistReadGateway reader = { ->
+            if (Thread.currentThread().name == 'fixture-revision') {
+                revisionEntered.countDown()
+                assert releaseRevision.await(5, TimeUnit.SECONDS)
+            }
+            todoist.fetchTasks()
+        } as TodoistReadGateway
+        def parts = build(state, new AtomicReference<>(initial), surface, null, reader, todoist, new ManualScheduler(), null,
+            [mode: mode, integration: [feedback: [allowed_actors: ['U1'],
+                rules: [[name: action, action: action, pattern: '^go$'],
+                    [name: 'replan', action: 'replan', pattern: '^replan$']]]]])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def proposal = daemon.runNow('daily')
+        def revision = new java.util.concurrent.FutureTask({
+            delegate.emit(new MessagingEvent(eventId: 'obsolete-revision', type: 'thread_reply', actorId: 'U1',
+                channelId: 'C123', messageTs: '3000.4', threadTs: proposal.threadTs, text: 'replan'))
+        } as java.util.concurrent.Callable)
+        Thread revisionWorker = new Thread(revision, 'fixture-revision')
+        revisionWorker.start()
+        assert revisionEntered.await(2, TimeUnit.SECONDS)
+        assert daemon.@conversations.find('C123', proposal.threadTs).status == 'ACTIVE'
+        def callback = new java.util.concurrent.FutureTask({
+            delegate.emit(new MessagingEvent(eventId: 'held-result', type: 'thread_reply', actorId: 'U1',
+                channelId: 'C123', messageTs: '3000.5', threadTs: proposal.threadTs, text: 'go'))
+        } as java.util.concurrent.Callable)
+        Thread worker = Thread.start { callback.run() }
+        assert entered.await(2, TimeUnit.SECONDS)
+
+        when: 'sync enters the same daemon writer while Slack still holds the result'
+        def sync = new java.util.concurrent.FutureTask({
+            try { daemon.syncNow() }
+            catch (IllegalStateException disabled) { return disabled.message }
+        } as java.util.concurrent.Callable)
+        Thread.start { sync.run() }
+        def syncResult = sync.get(2, TimeUnit.SECONDS)
+
+        then:
+        syncResult == 'planner.sync.enabled must be true for planner-sync'
+        !callback.done
+        delegate.replies.empty
+        daemon.@conversations.find('C123', proposal.threadTs).status == persisted
+
+        when: 'the obsolete revision finishes preparation while the result is still held'
+        releaseRevision.countDown()
+        Throwable refused = null
+        try { revision.get(2, TimeUnit.SECONDS) }
+        catch (java.util.concurrent.ExecutionException failure) { refused = failure.cause }
+
+        then:
+        refused.message.contains('predecessor changed before publication')
+        !callback.done
+        !delegate.replies.any { it.idempotencyKey?.startsWith('replan:') }
+        daemon.@conversations.find('C123', proposal.threadTs).status == persisted
+
+        cleanup:
+        release?.countDown()
+        releaseRevision?.countDown()
+        worker?.join(2000)
+        revisionWorker?.join(2000)
+        daemon?.close()
+
+        where:
+        action       | mode                 | persisted
+        'approve'    | 'approval_required'  | 'APPLIED'
+        'apply_safe' | 'apply_safe_changes'  | 'SAFE_CHANGES_APPLIED'
+    }
+
     def 'bounded Slack callback admission rejects overload and connection status follows the live client'() {
         given:
         def release = new CountDownLatch(1)
@@ -1931,11 +2523,14 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon.handleEvent(new MessagingEvent(eventId: 'queued-command-replan', type: 'command', actorId: 'U1',
             channelId: 'C123', threadTs: 'command.1', messageTs: 'command.2', text: 'replan eight-day'))
         calendarCycle(daemon, scheduler)
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert surface.delegate.replies.any { it.idempotencyKey == 'command-replan:queued-command-replan' && it.text?.contains('Replanned') }
+        }
 
         then:
         surface.delegate.proposals.size() == 2
         surface.delegate.proposals.last().toMap() == prepared.message
-        surface.delegate.replies.any { it.text?.contains('Revised proposal') }
+        surface.delegate.replies.any { it.idempotencyKey == 'command-replan:queued-command-replan' && it.text?.contains('Replanned') }
         scheduler.oneShot.last().delayMillis == 0L
 
         when:
@@ -2150,6 +2745,70 @@ class SmartPlannerDaemonSpec extends Specification {
         release?.countDown()
         callback?.join(5000)
         daemon?.close()
+    }
+
+    def 'close retains the journal until an entered #trigger proposal sender returns without activating it'() {
+        given:
+        File state = Files.createTempDirectory('proposal-close-owner-').toFile()
+        def entered = new CountDownLatch(1)
+        def release = new CountDownLatch(1)
+        def interrupted = new CountDownLatch(1)
+        def surface = new FlakySurface(beforeProposal: { Message ignored ->
+            entered.countDown()
+            boolean returned
+            try { returned = release.await(10, TimeUnit.SECONDS) }
+            catch (InterruptedException stopping) {
+                interrupted.countDown()
+                returned = release.await(10, TimeUnit.SECONDS)
+            }
+            assert returned
+        })
+        boolean scheduled = trigger == 'scheduled'
+        def scheduler = new ScheduledThreadPoolExecutor(1)
+        def parts = build(state, new AtomicReference<>(initial), surface, null, null, null, scheduler)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def publication = new java.util.concurrent.FutureTask({ daemon.runNow('daily') } as java.util.concurrent.Callable)
+        Thread sender = null
+        if (scheduled) {
+            def run = parts[5].planningRuns().find { it.name == 'daily' }
+            scheduler.submit({ daemon.safeScheduledRun(run) } as Runnable).get(2, TimeUnit.SECONDS)
+        } else sender = Thread.start { publication.run() }
+        assert entered.await(2, TimeUnit.SECONDS)
+
+        when:
+        daemon.close()
+        new todoistcaldavsync.planner.state.CalendarRunJournal(parts[5].deliveriesDir)
+
+        then:
+        thrown(IllegalStateException)
+        scheduled ? interrupted.count == 0 : sender.alive
+
+        when:
+        release.countDown()
+
+        then:
+        if (!scheduled) {
+            try {
+                publication.get(2, TimeUnit.SECONDS)
+                assert false: 'late publication should fail'
+            } catch (java.util.concurrent.ExecutionException failure) {
+                assert failure.cause.message.contains('daemon shut down')
+            }
+        }
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            def owner = new todoistcaldavsync.planner.state.CalendarRunJournal(parts[5].deliveriesDir)
+            owner.close()
+        }
+        daemon.@conversations.list().empty
+
+        cleanup:
+        release?.countDown()
+        sender?.join(2000)
+        daemon?.close()
+
+        where:
+        trigger << ['manual', 'scheduled']
     }
 
     def 'calendar owner is obtained before provider startup and released on startup failure'() {

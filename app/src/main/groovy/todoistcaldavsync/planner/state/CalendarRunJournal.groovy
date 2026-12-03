@@ -4,6 +4,7 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import todoistcaldavsync.planner.CalendarPlanningSchedule
 import todoistcaldavsync.planner.domain.Message
+import todoistcaldavsync.planner.observability.RunDiagnostics
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.*
@@ -15,16 +16,25 @@ final class CalendarRunJournal implements AutoCloseable {
     private final Path directory
     private final FileChannel channel
     private final FileLock owner
+    private final RunDiagnostics.LockObservation ownerObservation
     private Map root
 
     CalendarRunJournal(Path directory) {
         this.directory = directory
         Files.createDirectories(directory)
-        channel = FileChannel.open(directory.resolve('.daemon-owner.lock'), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+        Path ownerPath = directory.resolve('.daemon-owner.lock')
+        channel = FileChannel.open(ownerPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+        ownerObservation = RunDiagnostics.observeLock('calendar_journal_owner', ownerPath, 'file', 'try', 'journal_open')
         FileLock acquired
         try {
-            acquired = channel.tryLock()
-            if (acquired == null) throw new IllegalStateException('Another daemon owns the deliveries state directory')
+            try { acquired = channel.tryLock() }
+            catch (java.nio.channels.OverlappingFileLockException busy) { ownerObservation.rejected(); throw busy }
+            catch (Exception failure) { ownerObservation.failed(failure); throw failure }
+            if (acquired == null) {
+                ownerObservation.rejected()
+                throw new IllegalStateException('Another daemon owns the deliveries state directory')
+            }
+            ownerObservation.acquired()
         } catch (Exception e) {
             channel.close()
             throw new IllegalStateException('Cannot acquire exclusive daemon deliveries state ownership', e)
@@ -43,9 +53,13 @@ final class CalendarRunJournal implements AutoCloseable {
 
     private Path path() { directory.resolve('calendar-runs.json') }
 
-    synchronized Map snapshot() { copy(root) }
+    Map snapshot() { RunDiagnostics.withMonitor('calendar_journal_monitor', this, 'snapshot') { copy(root) } }
 
-    synchronized void edit(Closure change) {
+    void edit(Closure change) {
+        RunDiagnostics.withMonitor('calendar_journal_monitor', this, 'edit') { editUnderMonitor(change) }
+    }
+
+    private void editUnderMonitor(Closure change) {
         if (!owner.valid) throw new IllegalStateException('Daemon state ownership is closed')
         Map next = copy(root)
         change.call(next)
@@ -151,7 +165,15 @@ final class CalendarRunJournal implements AutoCloseable {
 
     private static Map copy(Map value) { new JsonSlurper().parseText(JsonOutput.toJson(value)) as Map }
 
-    @Override synchronized void close() {
-        try { if (owner?.valid) owner.release() } finally { channel.close() }
+    @Override void close() {
+        RunDiagnostics.withMonitor('calendar_journal_monitor', this, 'close') {
+            try {
+                if (this.@owner?.valid) {
+                    try { this.@owner.release() }
+                    catch (Throwable failure) { ownerObservation.releaseFailed(); throw failure }
+                    ownerObservation.released()
+                }
+            } finally { channel.close() }
+        }
     }
 }

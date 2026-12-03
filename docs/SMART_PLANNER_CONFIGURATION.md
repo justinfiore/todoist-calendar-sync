@@ -254,7 +254,10 @@ Forward sync creates individual current projections and mirrors task edits witho
 including manual tasks, outside-hours scheduling and local-date all-day events. Reverse Due/native
 duration mutation additionally requires `planner.calendarWriteback.enabled: true`. Sync never
 authorizes plan application, Deadline initialization or completion. Existing single-output
-writeback retains its due-only behavior outside routed mode. Standalone `capacity`, `preview` and
+writeback retains its due-only behavior outside routed mode. Routed daemon proposals do not
+run a pre-plan sync; they bind the current verified baseline, so a proposal can already be stale
+when it is delivered and apply still revalidates the live source. A stalled provider, credential,
+disk, or active conflicting writer is not a promise of progress. Standalone `capacity`, `preview` and
 sync-preview remain read-only even when daemon sync is enabled; proposal-only is **not** read-only
 when independent sync or lifecycle writes are enabled.
 
@@ -538,6 +541,12 @@ already-active duplicate run trigger is coalesced/skipped. Retry delay is expone
 `initial_delay <= PT1H`, `initial_delay <= max_delay <= P1D`, and multiplier 1..10. The graceful
 `shutdown_timeout` is positive and at most PT10M.
 
+Scheduled proposals use one separate worker with at most one reserved work item per configured run
+and a queue sized to the number of runs (minimum one). Interval, calendar, and retry callbacks only
+admit work; they do not gather inputs or send Slack proposals on the sync scheduler. Retained
+feedback is admitted on the existing bounded Slack work lane rather than on the timer or sync
+worker. Queue rejection keeps the event durable for a coalesced retry rather than running it inline.
+
 Startup validates the complete configuration and performs bounded read-only Todoist/calendar probes.
 Configuration or startup provider/authentication failure terminates startup. After readiness, failed
 cycles, Slack interruptions, malformed feedback, status API failures, and LLM failures are contained;
@@ -570,6 +579,17 @@ side service with no direct mutation port. See `SLACK_INTEGRATION.md` and the ot
 ## Live progress and provider accounting
 
 SmartPlanner emits a sanitized diagnostic stream alongside existing journal states. `PREPARING`, `PREPARED`, and `PUBLISHING` remain the recovery authority. Diagnostics are a separate live snapshot: current phase, checked/total projection work, elapsed milliseconds, and in-flight Google Calendar or Todoist attempts. Status and logs never include task, calendar, or account identities, request URLs, headers, bodies, or raw exception text.
+
+Lock events use `lock_schema_version` 1 and are additive to the run summary. `wait_ms` is the time spent acquiring the lock; `held_ms` is the time from acquisition to successful release. They are not interchangeable, and nested holds are not added into run elapsed time. A missing release is incomplete evidence, not a synthetic unlock. Lock records use fixed labels and opaque process-local identities; they do not include paths, credentials, task ids, or Slack text. A stalled diagnostic sink must not be required to unlock or to refuse a busy writer.
+
+The dispatcher has space for 256 events, and the live lock registry tracks up to 256 attempts or holds. The daemon enables INFO-level lock output; a standalone invocation can opt in with the JVM property `smartplanner.diagnostics.locks=true` without changing its default machine-readable streams. Request start/end events remain at FINE. The ten-second process heartbeat reports `held_locks` and `waiting_locks` even without an active run, for example while the journal owner lease is held. `lock_sequence` and timestamp describe observation order, not output arrival. Check `lock_events_dropped`, `diagnostic_events_dropped`, `lock_registry_overflow`, `lock_release_failures`, `diagnostic_sink_failures`, and `lock_coverage` before interpreting gaps. A held entry with `release_unknown: true` does not prove the lock is still held. Diagnostics do not know the owner of an unobserved lock in another process.
+
+Correlate records by `process_instance_id`, `lock_id` (instance), `lock_attempt_id` (request), and `acquisition_id` (ownership interval). `lock_name` and `lock_type` describe the boundary; monitor and file components of one store have separate records. `acquisition_mode` distinguishes `try` from `blocking`; `operation`, `run_id`, `work_id`, `attempt`, and `phase` identify the caller when scoped. `requester_id`, `requester_thread_id`, and sanitized `requester_thread_name` identify the attempt; a refusal has no acquired owner. `owner_id`, `owner_thread_id`, and sanitized `owner_thread_name` identify the original holder, not the thread printing the record. `depth` is the remaining depth on release; `acquired_at` and `released_at` are wall-clock correlation fields. An absent or null duration is not zero. Look for `lock_wait_end` on failed or interrupted waits, `lock_rejected` on busy immediate attempts, and `lock_release_failed` when release could not be confirmed. For example (fields omitted):
+
+```json
+{"event":"lock_acquired","lock_schema_version":"1","lock_name":"daemon_mutation","lock_id":"<instance>","lock_attempt_id":"<attempt>","acquisition_id":"<interval>","owner_id":"<owner>","depth":1,"wait_ms":130,"outcome":"acquired"}
+{"event":"lock_released","lock_schema_version":"1","lock_name":"daemon_mutation","lock_id":"<instance>","lock_attempt_id":"<attempt>","acquisition_id":"<interval>","owner_id":"<owner>","depth":0,"wait_ms":130,"held_ms":470,"outcome":"released"}
+```
 
 Counts are application HTTP dispatches, not provider quota units or confirmed server receipt. A recorded Retry-After hint is not a claim that the adapter honored it. Wall elapsed time includes network and lock waits and is not CPU time. Summed request time is labeled nonadditive to wall time. Comparisons require matching schema, build, horizon, outcome, and enabled-stage coverage. Elapsed-per-request is undefined when the request count is zero or unknown.
 
