@@ -173,7 +173,10 @@ final class CalendarRunJournal implements AutoCloseable {
                     catch (Throwable failure) { ownerObservation.releaseFailed(); throw failure }
                     ownerObservation.released()
                 }
-            } finally { channel.close() }
+            } finally {
+                try { channel.close() }
+                finally { if (!this.@owner?.valid) ownerObservation.retireUncertainRelease() }
+            }
         }
     }
 }

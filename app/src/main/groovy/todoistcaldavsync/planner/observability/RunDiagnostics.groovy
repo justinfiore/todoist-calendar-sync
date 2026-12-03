@@ -379,6 +379,9 @@ final class RunDiagnostics {
             emit('lock_release_failed', (ownership ?: [:]) + [outcome: 'failed'])
         }
 
+        /** Channel cleanup confirmed ownership ended, but did not establish a release boundary. */
+        void retireUncertainRelease() { if (uncertainRelease) remove() }
+
         private void finish(String event, String outcome) {
             long end = diagnostics.nanoClock.getAsLong()
             remove()
