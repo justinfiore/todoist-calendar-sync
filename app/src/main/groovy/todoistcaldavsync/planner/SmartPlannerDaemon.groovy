@@ -112,7 +112,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     if (closed.get() || !started.get() || !activeProposal(prior) || deadlineReceipt(event.eventId).deadlineConversation) {
                         return [refusal: 'The proposal changed; request a fresh review. No task was changed.']
                     }
-                    orchestrator.applicationState.withMutationLock(batch)
+                    def lease = orchestrator.applicationState.tryMutationLease()
+                    if (!lease.present) return [refusal: 'Another write is in progress; review the current proposal and send a new reply. No task was changed.']
+                    try { batch.call() }
+                    finally { lease.get().call() }
                 }
             } finally {
                 guard.set(false)
@@ -1197,7 +1200,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private void admitRecoveredEvents() {
         if (!started.get() || closed.get()) return
         int capacity = Math.max(1, config.slack.eventQueueCapacity as int)
-        for (Map payload : conversations.recoverableEventPayloads(capacity, recoveryGeneration.get(), pendingCalendarRuns())) {
+        Closure eligible = { Map payload ->
+            payload.bot != true && payload.channelId == config.slack.channel &&
+                (payload.text ?: '').toString().length() <= (config.slack.maxEventTextChars ?: 4000)
+        }
+        for (Map payload : conversations.recoverableEventPayloads(capacity, recoveryGeneration.get(), pendingCalendarRuns(), eligible)) {
             String id = payload.eventId?.toString()
             MessagingEvent event = new MessagingEvent(payload)
             if (surface instanceof SlackSocketModeMessagingSurface) {

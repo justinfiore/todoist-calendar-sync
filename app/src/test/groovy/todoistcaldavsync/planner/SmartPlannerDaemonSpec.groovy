@@ -445,6 +445,14 @@ class SmartPlannerDaemonSpec extends Specification {
             daemon.handleEvent(busyEvent)
             assert surface.delegate.replies.findAll { it.idempotencyKey == 'deadline-result:busy-deadline' }.size() == 2
             assert restartedInbox.recoverableEventPayloads().empty
+            def competingWriter = new ApplicationStateStore(parts[5].applicationsDir)
+            competingWriter.withMutationLock {
+                daemon.handleEvent(new MessagingEvent(eventId: 'busy-writer', type: 'thread_reply', actorId: 'U1',
+                    channelId: 'C123', messageTs: '2.15', threadTs: conversation.threadTs, text: '1 elevate to P2'))
+                assert surface.delegate.replies.any { it.idempotencyKey == 'deadline-result:busy-writer' &&
+                    it.text.contains('Another write is in progress') }
+                assert restartedInbox.recoverableEventPayloads().empty
+            }
             assert todoist.findAll(com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor(
                 com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo('/api/v1/sync'))).empty
         }
@@ -1742,6 +1750,9 @@ class SmartPlannerDaemonSpec extends Specification {
         new spock.util.concurrent.PollingConditions(timeout: 2).eventually { assert work.activeCount == 1 }
         assert socket.enqueue(new MessagingEvent(eventId: 'queued', type: 'thread_reply', actorId: 'U1',
             channelId: 'C123', text: 'approve'))
+        assert daemon.@conversations.claimEvent('former-channel', 'COLD', '8.9', now.get(),
+            [eventId: 'former-channel', type: 'command', actorId: 'U1', channelId: 'COLD', messageTs: '8.9', text: 'help'])
+        daemon.@conversations.releaseEvent('former-channel')
         // An earlier failed callback must not consume the only recovery slot until its timer fires.
         assert daemon.@conversations.claimEvent('deferred-first', 'C123', '9.0', now.get(),
             [eventId: 'deferred-first', type: 'command', actorId: 'U1', channelId: 'C123', messageTs: '9.0', text: 'status'])
@@ -1756,7 +1767,7 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon.signalRecoveryDrain()
 
         then: 'rejection leaves the authorized command durable'
-        daemon.@conversations.recoverableEventPayloads()*.eventId == ['deferred-first', 'retained-help-1', 'retained-help-2']
+        daemon.@conversations.recoverableEventPayloads()*.eventId == ['former-channel', 'deferred-first', 'retained-help-1', 'retained-help-2']
         !posts.any { it.body?.contains('Commands:') || it.text?.contains('Commands:') }
 
         when: 'capacity returns, without running the retry timer or another publication'
@@ -1770,13 +1781,14 @@ class SmartPlannerDaemonSpec extends Specification {
             resumeRecovery.countDown()
             new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
                 assert posts.count { (it.body ?: it.text ?: '').contains('Commands:') } == 2
-                assert daemon.@conversations.recoverableEventPayloads()*.eventId == ['deferred-first']
+                assert daemon.@conversations.recoverableEventPayloads()*.eventId == ['former-channel', 'deferred-first']
             }
         }
 
         then:
         recovered == (closing ? [] : ['retained-help-1', 'retained-help-2'])
-        !closing || daemon.@conversations.recoverableEventPayloads()*.eventId == ['deferred-first', 'retained-help-1', 'retained-help-2']
+        !closing || daemon.@conversations.recoverableEventPayloads()*.eventId ==
+            ['former-channel', 'deferred-first', 'retained-help-1', 'retained-help-2']
 
         cleanup:
         release?.countDown()
