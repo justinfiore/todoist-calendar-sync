@@ -320,9 +320,18 @@ final class RunDiagnostics {
         try (lock) {
             observation.acquired()
             return body.call()
+        } catch (Throwable failure) {
+            if (lock.valid) {
+                observation.releaseFailed()
+                // All callers scope the channel to this one acquisition. Close it now
+                // so a confirmed cleanup does not leave a stale live owner.
+                try { channel.close() }
+                catch (Throwable closeFailure) { failure.addSuppressed(closeFailure) }
+                finally { if (!lock.valid) observation.retireUncertainRelease() }
+            }
+            throw failure
         } finally {
-            if (lock.valid) observation.releaseFailed()
-            else observation.released()
+            if (!lock.valid) observation.released()
         }
     }
 
@@ -366,7 +375,7 @@ final class RunDiagnostics {
         }
 
         void released() {
-            if (ownership == null) return
+            if (ownership == null || done) return
             long end = diagnostics.nanoClock.getAsLong()
             remove()
             emit('lock_released', ownership + [outcome: 'released', released_at: diagnostics.clock.get().toString(),
