@@ -244,7 +244,9 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         }
     }
 
-    void stopAdmission() { admissionClosed = true }
+    private final Object admission = new Object()
+
+    void stopAdmission() { synchronized (admission) { admissionClosed = true } }
 
     private final Set<Thread> enteredCallbacks = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
@@ -275,19 +277,15 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             System.err.println("SmartPlanner ignored oversized Slack event ${event.eventId ?: 'unknown'}")
             return Admission.INVALID
         }
-        if (admissionClosed) return Admission.BUSY
         ExecutorService lane = !recovering && informationalCommand(event) ? informationalCallbacks : callbacks
-        String laneName = lane.is(informationalCallbacks) ? 'informational' : 'work'
         // A retained informational event re-enters on the work lane; reserve its
         // identity against live intake there and on the informational lane.
         String reserved = event.eventId
-        if (reserved && !queuedWork.add(reserved)) return Admission.ACCEPTED
         String workId = todoistcaldavsync.planner.observability.RunDiagnostics.admissionId()
-        try {
-            lane.submit {
-                Thread callback = Thread.currentThread()
-                enteredCallbacks.add(callback)
-                try {
+        Runnable task = {
+            Thread callback = Thread.currentThread()
+            enteredCallbacks.add(callback)
+            try {
                 for (int attempt = 1; attempt <= 3; attempt++) {
                     try {
                         todoistcaldavsync.planner.observability.RunDiagnostics.admitted(workId) { handler?.accept(event) }
@@ -302,18 +300,24 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                         }
                     }
                 }
-                } finally {
-                    enteredCallbacks.remove(callback)
-                    if (reserved) queuedWork.remove(reserved)
-                    if (lane.is(callbacks)) workCompletion?.run()
-                }
+            } finally {
+                enteredCallbacks.remove(callback)
+                if (reserved) queuedWork.remove(reserved)
+                // A live informational duplicate can temporarily cover a retained work item.
+                workCompletion?.run()
             }
-            return Admission.ACCEPTED
-        } catch (java.util.concurrent.RejectedExecutionException ignored) {
-            if (reserved) queuedWork.remove(reserved)
-            System.err.println("SmartPlanner Slack ${laneName} event queue is full; event ${event.eventId ?: 'unknown'} was not accepted")
-            return Admission.BUSY
+        } as Runnable
+        synchronized (admission) {
+            if (admissionClosed) return Admission.BUSY
+            if (reserved && !queuedWork.add(reserved)) return Admission.ACCEPTED
+            try {
+                lane.execute(task)
+                return Admission.ACCEPTED
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                if (reserved) queuedWork.remove(reserved)
+            }
         }
+        return Admission.BUSY
     }
 
     private static Response busyResponse() {
