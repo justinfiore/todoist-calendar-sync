@@ -2,6 +2,7 @@ package todoistcaldavsync.planner.state
 
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
@@ -109,14 +110,19 @@ final class ConversationStore {
         }
     }
 
-    List<Map> recoverableEventPayloads() {
+    List<Map> recoverableEventPayloads(int limit = Integer.MAX_VALUE) {
         withLock {
             Map root = loadUnlocked()
             Map events = root.events instanceof Map ? root.events as Map : [:]
-            events.values().findAll { value ->
-                value instanceof Map && value.payload instanceof Map &&
-                    (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId))
-            }.collect { new LinkedHashMap((it as Map).payload as Map) }
+            List<Map> payloads = []
+            for (def value : events.values()) {
+                if (payloads.size() >= limit) break
+                if (value instanceof Map && value.payload instanceof Map &&
+                    (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId))) {
+                    payloads.add(new LinkedHashMap(value.payload as Map))
+                }
+            }
+            payloads
         }
     }
 
@@ -168,10 +174,10 @@ final class ConversationStore {
         Files.createDirectories(directory)
         String k = lockPath().toString()
         Object monitor = PROCESS_LOCKS.computeIfAbsent(k) { new Object() }
-        synchronized (monitor) {
+        RunDiagnostics.withMonitor('conversation_monitor', monitor, 'state_access') {
             try (FileChannel channel = FileChannel.open(lockPath(), StandardOpenOption.CREATE,
-                StandardOpenOption.READ, StandardOpenOption.WRITE); FileLock ignored = channel.lock()) {
-                return action.call()
+                StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                return RunDiagnostics.withFileLock('conversation_file', lockPath(), channel, action)
             }
         }
     }

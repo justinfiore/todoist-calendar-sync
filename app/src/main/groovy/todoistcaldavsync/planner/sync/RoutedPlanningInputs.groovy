@@ -41,11 +41,12 @@ final class RoutedPlanningInputs {
     }
 
     Map prepare(List<Task> inventory, List<CalendarEvent> events, Instant start, Instant end, Instant now,
-                Set<String> frozenIds = [] as Set, Set<String> planningIds = null) {
-        if (store.loadSyncOperations().values().any {
-            it.status != 'verified' || !store.syncProjectionsCommitted(it.id.toString())
-        }) throw new IllegalStateException('pending routed operation blocks planning; reconcile first')
-        Map records = store.loadProjections()
+                Set<String> frozenIds = [] as Set, Set<String> planningIds = null, Map capturedState = null) {
+        Map captured = capturedState == null ? store.capturePlanningState() : capturedState
+        if (ApplicationStateStore.hasPendingPlanningOperations(captured)) {
+            throw new IllegalStateException('pending routed operation blocks planning; reconcile first')
+        }
+        Map records = captured.projections as Map
         Map<String, Task> tasks = inventory.collectEntries { [(it.id): it] }
         Map<String, CalendarEvent> owned = [:]
         List<CalendarEvent> blockers = []

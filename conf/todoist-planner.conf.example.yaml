@@ -312,7 +312,7 @@ planner:
     # app_token_env: SLACK_APP_TOKEN      # xapp-* with connections:write
     working_status: "is working on your request…"
     max_event_text_chars: 4000            # 1..40000; oversized inbound events are ignored
-    event_queue_capacity: 100             # 1..10000; bounds callback-to-worker buffering
+    event_queue_capacity: 100             # 1..10000; queued slots on each callback lane (work and informational)
     loading_messages:
       - "is planning…"
       - "is checking Todoist and calendar capacity…"

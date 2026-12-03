@@ -38,10 +38,13 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
     private final Closure<String> envLookup
     private final Closure<Map> apiTransport
     private final ExecutorService callbacks
+    private final ExecutorService informationalCallbacks
+    private final boolean ownsInformationalCallbacks
     private final DeliveryLedger deliveryLedger
     private final Closure<Boolean> connectionProbe
     private volatile Consumer<MessagingEvent> handler
     private volatile boolean connected
+    private volatile boolean admissionClosed
     private volatile SocketModeApp socketModeApp
     private SlackMessagingGateway outbound
     private String botToken
@@ -51,23 +54,57 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                                     Closure<Map> apiTransport = null,
                                     ExecutorService callbackExecutor = null,
                                     DeliveryLedger deliveryLedger = null,
-                                    Closure<Boolean> connectionProbe = null) {
+                                    Closure<Boolean> connectionProbe = null,
+                                    ExecutorService informationalExecutor = null) {
         this.config = Collections.unmodifiableMap(new LinkedHashMap(config ?: [:]))
         this.envLookup = envLookup ?: ({ String name -> System.getenv(name) })
         this.apiTransport = apiTransport
         this.deliveryLedger = deliveryLedger
         this.connectionProbe = connectionProbe
         int queueCapacity = (config?.eventQueueCapacity ?: 100) as int
-        this.callbacks = callbackExecutor ?: new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+        this.callbacks = callbackExecutor ?: boundedLane(queueCapacity, 'smartplanner-slack-events')
+        if (informationalExecutor != null) {
+            this.informationalCallbacks = informationalExecutor
+            this.ownsInformationalCallbacks = false
+        } else {
+            this.informationalCallbacks = boundedLane(queueCapacity, 'smartplanner-slack-info')
+            this.ownsInformationalCallbacks = true
+        }
+    }
+
+    private static ThreadPoolExecutor boundedLane(int queueCapacity, String threadName) {
+        new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<Runnable>(queueCapacity), { Runnable r ->
-                Thread t = new Thread(r, 'smartplanner-slack-events')
+                Thread t = new Thread(r, threadName)
                 t.daemon = false
                 t
             } as java.util.concurrent.ThreadFactory, new ThreadPoolExecutor.AbortPolicy())
     }
 
+    /**
+     * Informational commands share handleCommand's first-token rules: status, help,
+     * and empty command text. Classification selects capacity, never authority.
+     */
+    static boolean informationalCommand(MessagingEvent event) {
+        if (event == null || !event.isCommand()) return false
+        String trimmed = (event.text ?: '').trim()
+        if (!trimmed) return true
+        int space = 0
+        while (space < trimmed.length() && Character.isWhitespace(trimmed.charAt(space))) space++
+        int end = space
+        while (end < trimmed.length() && !Character.isWhitespace(trimmed.charAt(end))) end++
+        String verb = trimmed.substring(space, end).toLowerCase(Locale.ROOT)
+        verb == 'status' || verb == 'help'
+    }
+
     @Override
-    synchronized void start(Consumer<MessagingEvent> eventHandler) {
+    void start(Consumer<MessagingEvent> eventHandler) {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('slack_lifecycle_monitor', this, 'start') {
+            startUnderMonitor(eventHandler)
+        }
+    }
+
+    private void startUnderMonitor(Consumer<MessagingEvent> eventHandler) {
         if (connected) return
         if (eventHandler == null) throw new IllegalArgumentException('event handler is required')
         this.handler = eventHandler
@@ -189,36 +226,75 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
     }
 
     @Override
-    synchronized void close() {
-        connected = false
-        if (socketModeApp != null) {
-            try { socketModeApp.stop() } catch (Exception ignored) {}
-            socketModeApp = null
+    void close() {
+        stopAdmission()
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('slack_lifecycle_monitor', this, 'close') {
+            connected = false
+            if (socketModeApp != null) {
+                try { socketModeApp.stop() } catch (Exception ignored) {}
+                socketModeApp = null
+            }
+            callbacks.shutdown()
+            if (ownsInformationalCallbacks) informationalCallbacks.shutdown()
         }
-        callbacks.shutdown()
+        if (enteredCallbacks.contains(Thread.currentThread())) return
         try { callbacks.awaitTermination(5, TimeUnit.SECONDS) } catch (InterruptedException e) { Thread.currentThread().interrupt() }
+        if (ownsInformationalCallbacks) {
+            try { informationalCallbacks.awaitTermination(5, TimeUnit.SECONDS) } catch (InterruptedException e) { Thread.currentThread().interrupt() }
+        }
     }
+
+    void stopAdmission() { admissionClosed = true }
+
+    private final Set<Thread> enteredCallbacks = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     boolean enqueue(MessagingEvent event) {
         admit(event) == Admission.ACCEPTED
     }
 
+    /** Work-lane seam for recovery admission. Not the proposal executor. */
+    ExecutorService workLane() { callbacks }
+
+    private final Set<String> queuedWork = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private volatile Runnable workCompletion
+
+    void onWorkCompletion(Runnable completion) { workCompletion = completion }
+
+    boolean enqueueRecovered(MessagingEvent event) {
+        admit(event, true) == Admission.ACCEPTED
+    }
+
     private Admission admit(MessagingEvent event) {
+        admit(event, false)
+    }
+
+    private Admission admit(MessagingEvent event, boolean recovering) {
         if (event == null) return Admission.INVALID
         int maxChars = (config.maxEventTextChars ?: 4000) as int
         if ((event.text ?: '').length() > maxChars) {
             System.err.println("SmartPlanner ignored oversized Slack event ${event.eventId ?: 'unknown'}")
             return Admission.INVALID
         }
+        if (admissionClosed) return Admission.BUSY
+        ExecutorService lane = !recovering && informationalCommand(event) ? informationalCallbacks : callbacks
+        String laneName = lane.is(informationalCallbacks) ? 'informational' : 'work'
+        // A retained informational event re-enters on the work lane; reserve its
+        // identity against live intake there and on the informational lane.
+        String reserved = event.eventId
+        if (reserved && !queuedWork.add(reserved)) return Admission.ACCEPTED
+        String workId = todoistcaldavsync.planner.observability.RunDiagnostics.admissionId()
         try {
-            callbacks.submit {
+            lane.submit {
+                Thread callback = Thread.currentThread()
+                enteredCallbacks.add(callback)
+                try {
                 for (int attempt = 1; attempt <= 3; attempt++) {
                     try {
-                        handler?.accept(event)
+                        todoistcaldavsync.planner.observability.RunDiagnostics.admitted(workId) { handler?.accept(event) }
                         return
                     } catch (Throwable t) {
                         System.err.println("SmartPlanner Slack event attempt ${attempt} failed: ${t.class.simpleName}: ${t.message}")
-                        if (attempt == 3) return
+                        if (recovering || attempt == 3) return
                         try { Thread.sleep(100L * attempt) }
                         catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt()
@@ -226,10 +302,16 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                         }
                     }
                 }
+                } finally {
+                    enteredCallbacks.remove(callback)
+                    if (reserved) queuedWork.remove(reserved)
+                    if (lane.is(callbacks)) workCompletion?.run()
+                }
             }
             return Admission.ACCEPTED
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
-            System.err.println("SmartPlanner Slack event queue is full; event ${event.eventId ?: 'unknown'} was not accepted")
+            if (reserved) queuedWork.remove(reserved)
+            System.err.println("SmartPlanner Slack ${laneName} event queue is full; event ${event.eventId ?: 'unknown'} was not accepted")
             return Admission.BUSY
         }
     }

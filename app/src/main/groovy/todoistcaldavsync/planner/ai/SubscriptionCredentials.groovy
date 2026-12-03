@@ -132,12 +132,14 @@ final class SubscriptionCredentialStore {
         prepareDirectory()
         String key = lockPath().toAbsolutePath().normalize().toString()
         Object monitor = JVM_LOCKS.computeIfAbsent(key) { new Object() }
-        synchronized (monitor) {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('subscription_credentials_monitor', monitor, 'credential_access') {
             if (Files.exists(lockPath(), LinkOption.NOFOLLOW_LINKS)) validateRegularPrivateFile(lockPath())
             FileChannel channel = FileChannel.open(lockPath(), StandardOpenOption.CREATE,
                 StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
             setPermissions(lockPath(), 'rw-------')
-            try (channel; FileLock ignored = channel.lock()) { action.call() }
+            try (channel) {
+                todoistcaldavsync.planner.observability.RunDiagnostics.withFileLock('subscription_credentials_file', lockPath(), channel, action)
+            }
         }
     }
 

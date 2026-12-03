@@ -3,8 +3,16 @@
 SmartPlanner uses Slack Socket Mode for its long-running Messaging Surface. Socket Mode opens an
 outbound WebSocket from SmartPlanner to Slack, so the operator does **not** expose a public inbound
 port or Request URL. Provider callbacks are acknowledged only after bounded local queue admission.
-When the queue is saturated, event callbacks return non-success so Socket Mode can redeliver; slash
-commands receive an explicit busy response and can be retried by the operator.
+An acknowledgement means the event was accepted onto a lane, not that a substantive reply has been
+delivered. `status`, `help`, and an empty command (which already means help) use a reserved
+informational lane; every other event, including proposal-thread replies that merely look like those
+words, stays on the work lane. Each lane has one worker and `event_queue_capacity` queued slots
+(default 100, so at most that many queued plus one active per lane). A full work lane does not consume
+informational capacity. When the selected lane is full or closed, event callbacks return non-success so
+Socket Mode can redeliver and slash commands receive an explicit busy response; refused work is not
+executed inline. Healthy Slack and local state are required for a usable reply: a stalled provider,
+credential refresh, disk, or an active conflicting writer can still delay work commands. Informational
+commands skip optional working-status calls so a stalled status endpoint cannot delay `status` or `help`.
 
 Authoritative references:
 
@@ -213,7 +221,11 @@ todoist-caldav-sync -f conf/todoist-planner.conf.yaml -l conf/log4j.groovy \
 Startup configuration errors and failed Todoist/CalDAV connectivity checks terminate startup before
 Socket Mode scheduling. After startup, a failed planning cycle, Slack send/status failure, malformed or
 unauthorized feedback, or LLM failure is contained and the scheduler remains alive for the next run.
-SIGTERM/SIGINT stops new work, waits up to `shutdown_timeout`, closes Socket Mode, and exits.
+SIGTERM/SIGINT stops admission to both Slack lanes and the scheduled proposal worker. Shutdown
+uses bounded drain waits and interrupts scheduled work; it does not release journal ownership
+while an entered worker can still send or persist. A late Slack receipt does not activate a
+conversation after closure. Retained inbound payloads and scheduled publication evidence remain
+available for restart recovery.
 
 Conversation correlation and event deduplication are atomically persisted below the configured
 `deliveries_dir`. Inbound events move through durable `PENDING`/`PROCESSING`/`COMPLETED` states,

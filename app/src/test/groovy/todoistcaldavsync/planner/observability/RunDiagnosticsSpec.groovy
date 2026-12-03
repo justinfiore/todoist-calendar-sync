@@ -4,8 +4,10 @@ import spock.lang.Specification
 
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Consumer
 import java.util.logging.Level
@@ -15,6 +17,222 @@ class RunDiagnosticsSpec extends Specification {
     ScheduledExecutorService timer
 
     def cleanup() { timer?.shutdownNow() }
+
+    def 'process heartbeat observes actual journal ownership after the startup scope ends'() {
+        given:
+        def tick = new java.util.concurrent.atomic.AtomicReference<Runnable>()
+        timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+            @Override java.util.concurrent.ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long first,
+                                                                                   long period, TimeUnit unit) {
+                tick.compareAndSet(null, command)
+                super.schedule({ } as Runnable, 1, TimeUnit.DAYS)
+            }
+        }
+        def events = new java.util.concurrent.LinkedBlockingQueue<Map>()
+        def nanos = new AtomicLong()
+        def diagnostics = new RunDiagnostics(timer: timer, nanoClock: nanos, sink: ({ Map event ->
+            if (event.scope == 'process' || event.lock_name == 'calendar_journal_owner') events.offer(event)
+        } as Consumer<Map>))
+        def scope = diagnostics.open(kind: 'connectivity', trigger: 'startup')
+        def journal = new todoistcaldavsync.planner.state.CalendarRunJournal(
+            java.nio.file.Files.createTempDirectory('diagnostic-journal-'))
+        scope.finishWork(false)
+        Map acquired = events.poll(2, TimeUnit.SECONDS)
+
+        when:
+        nanos.set(TimeUnit.SECONDS.toNanos(10))
+        tick.get().run()
+        Map heartbeat = events.poll(2, TimeUnit.SECONDS)
+
+        then:
+        diagnostics.liveSnapshot().isEmpty()
+        heartbeat.heartbeat
+        heartbeat.held_locks*.lock_name == ['calendar_journal_owner']
+        heartbeat.held_locks*.acquisition_id == [acquired.acquisition_id]
+        heartbeat.held_locks*.held_ms == [10_000L]
+
+        when:
+        journal.close()
+        Map released = events.poll(2, TimeUnit.SECONDS)
+
+        then:
+        released.event == 'lock_released'
+        released.acquisition_id == acquired.acquisition_id
+        diagnostics.lockSnapshot().held_locks.empty
+
+        cleanup:
+        journal?.close()
+        diagnostics?.shutdown()
+    }
+
+    def 'executor handoff attributes nested lock events and clears context on a reused worker'() {
+        given:
+        List<Map> events = new CopyOnWriteArrayList<>()
+        def diagnostics = new RunDiagnostics(timer: false, sink: ({ events << it } as Consumer<Map>))
+        def worker = Executors.newSingleThreadExecutor()
+        String id = RunDiagnostics.admissionId()
+        Object monitor = new Object()
+
+        when:
+        worker.submit({
+            RunDiagnostics.admitted(id) {
+                def scope = diagnostics.open(kind: 'proposal')
+                try {
+                    RunDiagnostics.withMonitor('fixture_monitor', monitor, 'fixture') {
+                        RunDiagnostics.withMonitor('fixture_monitor', monitor, 'fixture') {
+                            throw new IllegalArgumentException('fixture failure')
+                        }
+                    }
+                } catch (IllegalArgumentException expected) {
+                    assert expected.message == 'fixture failure'
+                } finally { scope.finishWork(false) }
+            }
+            def next = diagnostics.open(kind: 'sync')
+            try { assert next.workId != id } finally { next.finishWork(false) }
+        } as Runnable).get(2, TimeUnit.SECONDS)
+
+        then:
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            List<Map> locks = events.findAll { it.lock_name == 'fixture_monitor' }
+            assert locks.findAll { it.event == 'lock_acquired' }*.depth == [1, 2]
+            assert locks.findAll { it.event == 'lock_released' }*.depth == [1, 0]
+            assert locks*.work_id.toSet() == [id] as Set
+            assert locks.findAll { it.acquisition_id }*.acquisition_id.toSet().size() == 1
+        }
+        diagnostics.lockSnapshot().held_locks.empty
+
+        cleanup:
+        worker?.shutdownNow()
+        diagnostics?.shutdown()
+    }
+
+    def 'lock release on a different thread preserves original owner and separate monotonic intervals'() {
+        given:
+        AtomicLong nanos = new AtomicLong(0)
+        def released = new java.util.concurrent.LinkedBlockingQueue<Map>()
+        long requester = Thread.currentThread().id
+        def diagnostics = new RunDiagnostics(nanoClock: nanos, timer: false, sink: ({ Map event ->
+            if (event.event == 'lock_released') released.offer(event)
+        } as Consumer<Map>))
+        def attempt = diagnostics.beginLock('fixture_lock', new Object(), 'file', 'blocking', 'fixture')
+        nanos.set(137_000_000L)
+
+        expect:
+        diagnostics.lockSnapshot().waiting_locks*.wait_ms == [137]
+
+        when:
+        attempt.acquired()
+        nanos.set(608_000_000L)
+        Map live = diagnostics.lockSnapshot()
+        Thread closer = Thread.start { attempt.released() }
+        closer.join(1_000L)
+        Map terminal = released.poll(2, java.util.concurrent.TimeUnit.SECONDS)
+
+        then:
+        live.held_locks*.held_ms == [471]
+        live.waiting_locks.empty
+        terminal.owner_thread_id == requester
+        terminal.owner_thread_id != closer.id
+        live.held_locks*.acquisition_id == [terminal.acquisition_id]
+        terminal.wait_ms == 137
+        terminal.held_ms == 471
+        terminal.depth == 0
+        diagnostics.lockSnapshot().held_locks.empty
+    }
+
+    def 'interrupted waiting and uncertain release do not fabricate a successful unlock'() {
+        given:
+        List<Map> events = new CopyOnWriteArrayList<>()
+        def diagnostics = new RunDiagnostics(timer: false, sink: ({ events << it } as Consumer<Map>))
+        def path = java.nio.file.Path.of('/fixture/private-account/state.lock')
+        def holder = diagnostics.beginLock('fixture_file', path, 'file', 'try', 'fixture')
+        holder.acquired()
+        def waiter = diagnostics.beginLock('fixture_file', path, 'file', 'blocking', 'fixture')
+
+        when:
+        waiter.failed(new java.nio.channels.FileLockInterruptionException())
+        holder.releaseFailed()
+
+        then:
+        diagnostics.lockSnapshot().waiting_locks.empty
+        diagnostics.lockSnapshot().held_locks*.release_unknown == [true]
+        diagnostics.lockSnapshot().lock_coverage == 'incomplete'
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert events*.event == ['lock_acquired', 'lock_wait_start', 'lock_wait_end', 'lock_release_failed']
+        }
+        events[2].outcome == 'interrupted'
+        events[2].owner_id == null && events[2].held_ms == null
+        events[3].acquisition_id == events[0].acquisition_id
+        !events.toString().contains('private-account')
+
+        cleanup:
+        holder?.released()
+        diagnostics?.shutdown()
+    }
+
+    def 'a stalled diagnostic sink cannot delay writer release and bounded evidence reports loss'() {
+        given:
+        def entered = new CountDownLatch(1)
+        def unblock = new CountDownLatch(1)
+        def state = new todoistcaldavsync.planner.state.ApplicationStateStore(
+            java.nio.file.Files.createTempDirectory('diagnostic-lease-'))
+        def nanos = new AtomicLong()
+        def diagnostics = new RunDiagnostics(timer: false, nanoClock: nanos, sink: ({ Map event ->
+            entered.countDown()
+            unblock.await(10, TimeUnit.SECONDS)
+            throw new IllegalStateException('fixture sink unavailable')
+        } as Consumer<Map>))
+        def pool = Executors.newSingleThreadExecutor()
+
+        when:
+        def writer = pool.submit({
+            def scope = diagnostics.open(kind: 'sync')
+            try {
+                assert entered.await(2, TimeUnit.SECONDS)
+                state.withMutationLock {
+                    scope.phase('sync_write') {
+                        // Overload both registries while the first existing run event is still in the sink.
+                        def attempts = (1..260).collect {
+                            diagnostics.beginLock('fixture_waiter', new Object(), 'file', 'blocking', 'fixture')
+                        }
+                        assert diagnostics.lockSnapshot().waiting_locks.size() <= 256
+                        long beforeHeartbeat = diagnostics.lockSnapshot().diagnostic_events_dropped
+                        nanos.set(TimeUnit.SECONDS.toNanos(10))
+                        assert scope.heartbeatIfDue()
+                        assert diagnostics.lockSnapshot().diagnostic_events_dropped == beforeHeartbeat + 1
+                        attempts.each { it.rejected() }
+                    }
+                }
+            } finally { scope.finishWork(false) }
+        } as Runnable)
+        writer.get(3, TimeUnit.SECONDS)
+        Map snapshot = diagnostics.lockSnapshot()
+        def lease = state.tryMutationLease()
+        if (lease.present) lease.get().call()
+
+        then:
+        unblock.count == 1
+        lease.present
+        diagnostics.lastSummary().outcome == 'success'
+        snapshot.held_locks.empty && snapshot.waiting_locks.empty
+        snapshot.lock_registry_overflow > 0
+        snapshot.lock_events_dropped > 0
+        snapshot.diagnostic_events_dropped > snapshot.lock_events_dropped
+        snapshot.lock_coverage == 'incomplete'
+
+        when:
+        unblock.countDown()
+
+        then:
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert diagnostics.lockSnapshot().diagnostic_sink_failures > 0
+        }
+
+        cleanup:
+        unblock?.countDown()
+        pool?.shutdownNow()
+        diagnostics?.shutdown()
+    }
 
     def "start and end emit partial totals and restore a nested scope when the sink fails"() {
         given:
@@ -45,7 +263,9 @@ class RunDiagnosticsSpec extends Specification {
 
         then:
         restored.is(outer)
-        events*.event.containsAll(['run_start', 'phase_start', 'attempt_summary'])
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert events*.event.containsAll(['run_start', 'phase_start', 'attempt_summary'])
+        }
         innerSummary.providers.google_calendar.http_attempts == 1
         innerSummary.providers.todoist.http_attempts == 0
         innerSummary.elapsed_ms == 2
@@ -56,6 +276,43 @@ class RunDiagnosticsSpec extends Specification {
 
         cleanup:
         logger.level = previous
+        diagnostics.shutdown()
+    }
+
+    def "lock records keep wait separate from hold and retain the original acquisition"() {
+        given:
+        AtomicLong nanos = new AtomicLong(0)
+        List<Map> events = new CopyOnWriteArrayList<>()
+        RunDiagnostics diagnostics = new RunDiagnostics(clock: { Instant.parse('2026-12-01T12:00:00Z') },
+            nanoClock: nanos, timer: false, sink: ({ Map event -> events << new LinkedHashMap(event) } as Consumer<Map>))
+
+        when:
+        nanos.addAndGet(5_000_000L)
+        diagnostics.recordLock([event: 'lock_wait_start', lock_name: 'daemon_mutation', lock_id: 'lock-1',
+            lock_attempt_id: 'attempt-1', acquisition_mode: 'blocking', wait_ms: null, held_ms: null,
+            owner_thread_name: 'smartplanner-daemon'])
+        nanos.addAndGet(7_000_000L)
+        diagnostics.recordLock([event: 'lock_acquired', lock_name: 'daemon_mutation', lock_id: 'lock-1',
+            lock_attempt_id: 'attempt-1', acquisition_id: 'acq-1', wait_ms: 5L, held_ms: null,
+            owner_thread_name: 'smartplanner-daemon'])
+        nanos.addAndGet(11_000_000L)
+        diagnostics.recordLock([event: 'lock_released', lock_name: 'daemon_mutation', lock_id: 'lock-1',
+            lock_attempt_id: 'attempt-1', acquisition_id: 'acq-1', wait_ms: 5L, held_ms: 11L,
+            owner_thread_name: 'smartplanner-daemon'])
+
+        then:
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert events*.event.containsAll(['lock_wait_start', 'lock_acquired', 'lock_released'])
+        }
+        events*.event == ['lock_wait_start', 'lock_acquired', 'lock_released']
+        events.every { it.lock_schema_version == RunDiagnostics.LOCK_SCHEMA_VERSION && it.process_instance_id }
+        events[1].wait_ms == 5L
+        events[1].held_ms == null
+        events[2].held_ms == 11L
+        events[2].acquisition_id == events[1].acquisition_id
+        events[2].wait_ms != events[2].held_ms
+
+        cleanup:
         diagnostics.shutdown()
     }
 
@@ -82,7 +339,9 @@ class RunDiagnosticsSpec extends Specification {
         live.total == 40
         live.providers.google_calendar.in_flight == 1
         live.providers.google_calendar.successful == 0
-        events.findAll { it.event == 'progress' && it.heartbeat == true }.size() >= 1
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert events.any { it.event == 'progress' && it.heartbeat == true }
+        }
 
         when:
         scope.progress(0, 0)
