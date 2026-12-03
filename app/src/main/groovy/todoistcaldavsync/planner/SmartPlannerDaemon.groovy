@@ -104,10 +104,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
             blockDeadlineRevision(deadlineReceipt(event.eventId), event.channelId, event.threadTs)
         }, { event, prior, Closure batch ->
             AtomicBoolean guard = running.get(prior.runName)
-            if (!guard.compareAndSet(false, true)) throw new DeadlineAdmissionDeferred('Planning run is already active; retry shortly')
+            String busy = 'A proposal is in progress; review the current proposal and send a new reply. No task was changed.'
+            if (!guard.compareAndSet(false, true)) return [refusal: busy]
             try {
                 withWriter {
-                    if (calendarWorkPending(prior.runName)) throw new DeadlineAdmissionDeferred('Scheduled publication is unresolved; retry shortly')
+                    if (calendarWorkPending(prior.runName)) return [refusal: busy]
                     if (closed.get() || !started.get() || !activeProposal(prior) || deadlineReceipt(event.eventId).deadlineConversation) {
                         return [refusal: 'The proposal changed; request a fresh review. No task was changed.']
                     }
@@ -301,6 +302,17 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             ConversationRecord conversation = conversations.find(event.channelId, event.threadTs)
             Map deadlineReceipt = deadlineReceipt(event.eventId)
+            if (deadlineReceipt.refusal) {
+                if (deadlineReceipt.actorId != event.actorId || deadlineReceipt.channelId != event.channelId ||
+                    deadlineReceipt.threadTs != event.threadTs) {
+                    throw new IllegalStateException('Deadline refusal binding is missing or changed')
+                }
+                PublishedMessage result = surface.reply(event.channelId, event.threadTs, deadlineReceipt.refusal.toString(),
+                    "deadline-result:${event.eventId}")
+                if (result == null || !result.delivered()) throw new IllegalStateException('Deadline refusal delivery failed')
+                completed = true
+                return
+            }
             if (deadlineReceipt.deadlineConversation instanceof Map) {
                 ConversationRecord original = ConversationRecord.fromMap(deadlineReceipt.deadlineConversation as Map)
                 if (deadlineReceipt.actorId != event.actorId || original.channelId != event.channelId ||
@@ -604,7 +616,6 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     throw new IllegalArgumentException("Unsupported feedback action: ${action}")
             }
         } catch (Throwable t) {
-            if (t instanceof DeadlineAdmissionDeferred) throw t
             safeReply(event.channelId, event.threadTs, "Feedback failed safely: ${safeError(t)}", "feedback-error:${event.eventId}")
             if (!(t instanceof IllegalArgumentException) &&
                 (!(t instanceof ProposalRetryable) || deadlineReceipt(event.eventId).deadlineConversation)) throw t
@@ -1538,10 +1549,6 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private static class ProposalRetryable extends IllegalStateException {
         ProposalRetryable(String message) { super(message) }
-    }
-
-    private static final class DeadlineAdmissionDeferred extends ProposalRetryable {
-        DeadlineAdmissionDeferred(String message) { super(message) }
     }
 
     private static final class ChangedProposalBaseline extends ProposalRetryable {

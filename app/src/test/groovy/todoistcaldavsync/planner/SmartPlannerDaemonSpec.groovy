@@ -404,7 +404,13 @@ class SmartPlannerDaemonSpec extends Specification {
         def read = new todoistcaldavsync.planner.adapters.TodoistRestGateway(
             baseUrl: "http://127.0.0.1:${todoist.port()}/api/v1", tokenOverride: 'fixture', allowInsecureHttp: true,
             httpClient: syncClient)
-        def parts = build(state, now, surface, null, read, null, null, null, [
+        def interruptedCompletion = new java.util.concurrent.atomic.AtomicBoolean(false)
+        def eventStore = new ConversationStore(state.toPath().resolve('deliveries/conversations'), { Map root ->
+            if (root.events?.get('busy-deadline')?.status == 'COMPLETED' && interruptedCompletion.compareAndSet(true, false)) {
+                throw new IOException('injected shutdown before event completion')
+            }
+        })
+        def parts = build(state, now, surface, null, read, null, null, eventStore, [
             ai: [enabled: true, provider: 'openai_compatible', endpoint: 'https://api.openai.com/v1/chat/completions',
                 model: 'gpt-fixture', secret_env: 'LLM_FIXTURE_KEY', allowed_hosts: ['api.openai.com'],
                 allowed_suggestion_types: ['deadline_risk_mitigation']],
@@ -415,6 +421,33 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon.start()
         def conversation = daemon.runNow('daily')
         assert conversation.overrides.deadlineRisks*.taskId == ['t1']
+        if (failure == 'successor') {
+            def reservation = daemon.@running[conversation.runName]
+            assert reservation.compareAndSet(false, true)
+            def busyEvent = new MessagingEvent(eventId: 'busy-deadline', type: 'thread_reply', actorId: 'U1',
+                channelId: 'C123', messageTs: '2.1', threadTs: conversation.threadTs, text: '1 elevate to P2')
+            try {
+                interruptedCompletion.set(true)
+                try {
+                    daemon.handleEvent(busyEvent)
+                    assert false: 'completion should have been interrupted'
+                } catch (IOException expected) {
+                    assert expected.message.contains('injected shutdown')
+                }
+                assert surface.delegate.replies.any { it.text.contains('send a new reply. No task was changed.') }
+                assert daemon.@conversations.find('C123', conversation.threadTs).status == 'ACTIVE'
+            } finally { reservation.set(false) }
+            // A fresh owner sees the interrupted claim just as startup would.
+            def restartedInbox = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+            assert restartedInbox.recoverableEventPayloads()*.eventId == ['busy-deadline']
+            assert restartedInbox.claimEvent('busy-deadline', 'C123', '2.1', now.get())
+            restartedInbox.releaseEvent('busy-deadline')
+            daemon.handleEvent(busyEvent)
+            assert surface.delegate.replies.findAll { it.idempotencyKey == 'deadline-result:busy-deadline' }.size() == 2
+            assert restartedInbox.recoverableEventPayloads().empty
+            assert todoist.findAll(com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor(
+                com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo('/api/v1/sync'))).empty
+        }
         if (failure == 'successor') {
             surface.remainingProposalFailures = 1
             surface.beforeProposal = { Message ignored -> stall.call() }
