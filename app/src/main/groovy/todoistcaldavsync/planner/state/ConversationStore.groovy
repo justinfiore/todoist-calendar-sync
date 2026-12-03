@@ -82,11 +82,11 @@ final class ConversationStore {
         updateClaim(eventId, true, at)
     }
 
-    void releaseEvent(String eventId) {
-        updateClaim(eventId, false, null)
+    void releaseEvent(String eventId, Long retryGeneration = null, String waitingRun = null) {
+        updateClaim(eventId, false, null, retryGeneration, waitingRun)
     }
 
-    private void updateClaim(String eventId, boolean completed, Instant at) {
+    private void updateClaim(String eventId, boolean completed, Instant at, Long retryGeneration = null, String waitingRun = null) {
         if (!eventId) return
         withLock {
             Map root = loadUnlocked()
@@ -101,6 +101,8 @@ final class ConversationStore {
                 } else {
                     Map pending = new LinkedHashMap(existing)
                     pending.remove('ownerId')
+                    if (retryGeneration != null) pending.putAll([retryOwner: eventOwnerId, retryGeneration: retryGeneration])
+                    if (waitingRun != null) pending.waitingRun = waitingRun
                     events[eventId] = pending + [status: 'PENDING', failedAt: Instant.now().toString()]
                 }
                 root.events = events
@@ -110,7 +112,8 @@ final class ConversationStore {
         }
     }
 
-    List<Map> recoverableEventPayloads(int limit = Integer.MAX_VALUE) {
+    List<Map> recoverableEventPayloads(int limit = Integer.MAX_VALUE, Long generation = null,
+                                       Set<String> waitingRuns = Collections.emptySet()) {
         withLock {
             Map root = loadUnlocked()
             Map events = root.events instanceof Map ? root.events as Map : [:]
@@ -118,6 +121,8 @@ final class ConversationStore {
             for (def value : events.values()) {
                 if (payloads.size() >= limit) break
                 if (value instanceof Map && value.payload instanceof Map &&
+                    (generation == null || value.retryOwner != eventOwnerId || value.retryGeneration != generation) &&
+                    !waitingRuns.contains(value.waitingRun) &&
                     (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId))) {
                     payloads.add(new LinkedHashMap(value.payload as Map))
                 }

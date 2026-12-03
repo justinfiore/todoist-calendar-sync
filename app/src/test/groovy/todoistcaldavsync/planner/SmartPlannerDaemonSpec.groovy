@@ -1709,6 +1709,10 @@ class SmartPlannerDaemonSpec extends Specification {
         new spock.util.concurrent.PollingConditions(timeout: 2).eventually { assert work.activeCount == 1 }
         assert socket.enqueue(new MessagingEvent(eventId: 'queued', type: 'thread_reply', actorId: 'U1',
             channelId: 'C123', text: 'approve'))
+        // An earlier failed callback must not consume the only recovery slot until its timer fires.
+        assert daemon.@conversations.claimEvent('deferred-first', 'C123', '9.0', now.get(),
+            [eventId: 'deferred-first', type: 'command', actorId: 'U1', channelId: 'C123', messageTs: '9.0', text: 'status'])
+        daemon.@conversations.releaseEvent('deferred-first', 0L)
         [1, 2].each { number ->
             String id = "retained-help-${number}"
             String ts = "9.${number}"
@@ -1719,7 +1723,7 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon.signalRecoveryDrain()
 
         then: 'rejection leaves the authorized command durable'
-        daemon.@conversations.recoverableEventPayloads()*.eventId == ['retained-help-1', 'retained-help-2']
+        daemon.@conversations.recoverableEventPayloads()*.eventId == ['deferred-first', 'retained-help-1', 'retained-help-2']
         !posts.any { it.body?.contains('Commands:') || it.text?.contains('Commands:') }
 
         when: 'capacity returns, without running the retry timer or another publication'
@@ -1733,13 +1737,13 @@ class SmartPlannerDaemonSpec extends Specification {
             resumeRecovery.countDown()
             new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
                 assert posts.count { (it.body ?: it.text ?: '').contains('Commands:') } == 2
-                assert daemon.@conversations.recoverableEventPayloads().empty
+                assert daemon.@conversations.recoverableEventPayloads()*.eventId == ['deferred-first']
             }
         }
 
         then:
         recovered == (closing ? [] : ['retained-help-1', 'retained-help-2'])
-        !closing || daemon.@conversations.recoverableEventPayloads()*.eventId == ['retained-help-1', 'retained-help-2']
+        !closing || daemon.@conversations.recoverableEventPayloads()*.eventId == ['deferred-first', 'retained-help-1', 'retained-help-2']
 
         cleanup:
         release?.countDown()

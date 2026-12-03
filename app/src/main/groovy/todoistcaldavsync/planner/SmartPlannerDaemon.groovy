@@ -102,11 +102,19 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }, { event, prior ->
             blockDeadlineRevision(deadlineReceipt(event.eventId), event.channelId, event.threadTs)
         }, { event, prior, Closure batch ->
-            withWriter {
-                if (closed.get() || !activeProposal(prior) || deadlineReceipt(event.eventId).deadlineConversation) {
-                    return [refusal: 'The proposal changed; request a fresh review. No task was changed.']
+            AtomicBoolean guard = running.get(prior.runName)
+            if (!guard.compareAndSet(false, true)) throw new DeadlineAdmissionDeferred('Planning run is already active; retry shortly')
+            try {
+                withWriter {
+                    if (calendarWorkPending(prior.runName)) throw new DeadlineAdmissionDeferred('Scheduled publication is unresolved; retry shortly')
+                    if (closed.get() || !started.get() || !activeProposal(prior) || deadlineReceipt(event.eventId).deadlineConversation) {
+                        return [refusal: 'The proposal changed; request a fresh review. No task was changed.']
+                    }
+                    orchestrator.applicationState.withMutationLock(batch)
                 }
-                orchestrator.applicationState.withMutationLock(batch)
+            } finally {
+                guard.set(false)
+                schedulePending(findRun(prior.runName))
             }
         })
         config.planningRuns().each {
@@ -135,7 +143,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             surface.start(this.&handleEvent)
             calendarJournal.snapshot().revisions.each { id, revision ->
-                if (revision.inFlight?.message) recoverCalendarReceipt(id.toString(), revision as Map)
+                if (revision.inFlight?.message) {
+                    try { recoverCalendarReceipt(id.toString(), revision as Map) }
+                    catch (ProposalRetryable deferred) { /* Recover the retained Deadline event first. */ }
+                }
             }
             signalRecoveryDrain()
             config.planningRuns().each { Map run ->
@@ -266,6 +277,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             text: event.text, bot: event.bot]
         if (!conversations.claimEvent(event.eventId, event.channelId, event.messageTs, clock.get(), payload)) return
         boolean completed = false
+        String waitingRun = null
         try {
             if (!allowedActors.contains(event.actorId)) {
                 if (event.rootThreadTs()) safeReply(event.channelId, event.rootThreadTs(), 'You are not authorized to control SmartPlanner.', "unauthorized:${event.eventId}")
@@ -275,6 +287,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (event.isCommand()) {
                 List<String> tokens = (event.text ?: '').trim().split(/\s+/) as List<String>
                 if (tokens.size() > 1 && tokens[0].equalsIgnoreCase('replan') && calendarWorkPending(tokens[1])) {
+                    waitingRun = tokens[1]
                     return // Retain the inbound payload as PENDING until scheduled publication finishes.
                 }
                 handleCommand(event)
@@ -309,7 +322,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 completed = true
                 return
             }
-            if (calendarWorkPending(conversation.runName) && regexFeedback.match(event.text)?.action == 'replan') return
+            if (calendarWorkPending(conversation.runName) && regexFeedback.match(event.text)?.action == 'replan') {
+                waitingRun = conversation.runName
+                return
+            }
             handleFeedback(event, conversation)
             completed = true
         } catch (ProposalRetryable deferred) {
@@ -318,8 +334,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
         } finally {
             if (completed) conversations.completeEvent(event.eventId, clock.get())
             else {
-                conversations.releaseEvent(event.eventId)
-                scheduleRecoveryRetry(true)
+                if (waitingRun) conversations.releaseEvent(event.eventId, null, waitingRun)
+                else {
+                    conversations.releaseEvent(event.eventId, recoveryGeneration.get())
+                    scheduleRecoveryRetry()
+                }
             }
         }
     }
@@ -539,6 +558,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     break
                 case 'approve':
                     String approvalReply = withWriter {
+                        requireOpenPublication()
                         if (!activeProposal(conversation)) throw new IllegalArgumentException('The proposal changed; request a fresh review')
                         String command = structuredCommand ?: "approve ${conversation.proposalId} ${conversation.planHash}"
                         def parsed = orchestrator.feedback(conversation.planId, command, event.actorId, event.eventId, event.messageTs)
@@ -558,6 +578,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     break
                 case 'apply_safe':
                     def receipt = withWriter {
+                        requireOpenPublication()
                         if (!activeProposal(conversation)) throw new IllegalArgumentException('The proposal changed; request a fresh review')
                         def applied = orchestrator.applySafe(conversation.planId)
                         conversations.save(conversation.withStatus('SAFE_CHANGES_APPLIED', clock.get()))
@@ -582,6 +603,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     throw new IllegalArgumentException("Unsupported feedback action: ${action}")
             }
         } catch (Throwable t) {
+            if (t instanceof DeadlineAdmissionDeferred) throw t
             safeReply(event.channelId, event.threadTs, "Feedback failed safely: ${safeError(t)}", "feedback-error:${event.eventId}")
             if (!(t instanceof IllegalArgumentException) &&
                 (!(t instanceof ProposalRetryable) || deadlineReceipt(event.eventId).deadlineConversation)) throw t
@@ -871,12 +893,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     private boolean calendarWorkPending(String name) {
-        if (calendarJournal == null) return false
-        Map revisions = calendarJournal.snapshot().revisions as Map
-        revisions.any { id, revision ->
-            revision.config.name == name && (revision.inFlight != null ||
-                revision.predecessors?.any { revisions[it]?.inFlight != null })
-        }
+        pendingCalendarRuns().contains(name)
+    }
+
+    private Set<String> pendingCalendarRuns() {
+        Map revisions = calendarJournal?.snapshot()?.revisions as Map ?: [:]
+        revisions.values().findAll { revision -> revision.inFlight != null ||
+            revision.predecessors?.any { revisions[it]?.inFlight != null }
+        }.collect { it.config.name.toString() } as Set<String>
     }
 
     private void requireOpenPublication() {
@@ -1061,7 +1085,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             throw new IllegalStateException('Calendar receipt has no confirmed destination/thread')
         }
         ConversationRecord record = new ConversationRecord((work.conversation as Map) + receipt)
-        withWriter {
+        boolean activated = withWriter {
             requireOpenPublication()
             Map reserved = calendarJournal.snapshot().revisions[id]?.inFlight as Map
             if (reserved?.deliveryKey != work.deliveryKey || reserved?.payloadHash != work.payloadHash) {
@@ -1074,13 +1098,15 @@ final class SmartPlannerDaemon implements AutoCloseable {
             List<ConversationRecord> sameRun = conversations.list().findAll { it.runName == record.runName &&
                 (it.channelId != record.channelId || it.threadTs != record.threadTs) }
             if (sameRun.any { it.status == 'PUBLISHING_DEADLINE_REVISION' }) {
-                throw new IllegalStateException('Deadline revision in progress; calendar proposal not activated')
+                throw new ProposalRetryable('Deadline revision in progress; calendar proposal not activated')
             }
-            sameRun.findAll { it.planId == record.previousPlanId && it.proposalId == record.previousProposalId &&
-                it.status in ['ACTIVE', 'PUBLISHING_REVISION'] }.each {
-                conversations.save(it.withStatus('SUPERSEDED', clock.get()))
+            def live = sameRun.findAll { it.status in ['ACTIVE', 'PUBLISHING_REVISION'] }
+            def predecessors = live.findAll { it.planId == record.previousPlanId && it.proposalId == record.previousProposalId }
+            boolean obsolete = live.size() != predecessors.size() && existing?.status != 'ACTIVE'
+            if (!obsolete) {
+                predecessors.each { conversations.save(it.withStatus('SUPERSEDED', clock.get())) }
             }
-            if (existing == null) conversations.save(record)
+            if (existing == null) conversations.save(obsolete ? record.withStatus('SUPERSEDED', clock.get()) : record)
             calendarJournal.edit { state ->
                 Map current = state.revisions[id]
                 current.terminal = work.occurrence.label
@@ -1089,11 +1115,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     uncertainAttempt: work.uncertainAttempt, receipt: receipt]
                 current.inFlight = null
             }
+            !obsolete && (existing == null || existing.status == 'ACTIVE')
         }
-        runtimeStatus[record.runName] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
+        if (activated) runtimeStatus[record.runName] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
             proposalId: record.proposalId, threadTs: record.threadTs]
         // A confirmed receipt can make a deferred replan eligible before its timer.
-        recoveryBackoff.set(false)
         signalRecoveryDrain()
         true
     }
@@ -1101,7 +1127,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private final AtomicBoolean recoveryDrainPending = new AtomicBoolean(false)
     private final AtomicBoolean recoveryFollowUp = new AtomicBoolean(false)
     private final AtomicBoolean recoveryTimerScheduled = new AtomicBoolean(false)
-    private final AtomicBoolean recoveryBackoff = new AtomicBoolean(false)
+    private final java.util.concurrent.atomic.AtomicLong recoveryGeneration = new java.util.concurrent.atomic.AtomicLong()
     private final Set<String> recoveryReserved = ConcurrentHashMap.newKeySet()
 
     /**
@@ -1111,7 +1137,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private void signalRecoveryDrain() {
         if (!started.get() || closed.get()) return
         recoveryFollowUp.set(true)
-        if (recoveryBackoff.get() || !recoveryDrainPending.compareAndSet(false, true)) return
+        if (!recoveryDrainPending.compareAndSet(false, true)) return
         recoveryFollowUp.set(false)
         if (!dispatchRecoveredEvents()) {
             recoveryDrainPending.set(false)
@@ -1119,20 +1145,18 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
     }
 
-    private void scheduleRecoveryRetry(boolean deferProcessing = false) {
+    private void scheduleRecoveryRetry() {
         if (!started.get() || closed.get()) return
-        if (deferProcessing) recoveryBackoff.set(true)
         if (!recoveryTimerScheduled.compareAndSet(false, true)) return
         long delay = (config.daemon.retryInitialDelay as Duration).toMillis()
         try {
             scheduler.schedule({
                 recoveryTimerScheduled.set(false)
-                recoveryBackoff.set(false)
+                recoveryGeneration.incrementAndGet()
                 signalRecoveryDrain()
             } as Runnable, Math.max(1L, delay), TimeUnit.MILLISECONDS)
         } catch (RejectedExecutionException ignored) {
             recoveryTimerScheduled.set(false)
-            recoveryBackoff.set(false)
         }
     }
 
@@ -1162,9 +1186,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private final ExecutorService fallbackWorkLane
 
     private void admitRecoveredEvents() {
-        if (!started.get() || closed.get() || recoveryBackoff.get()) return
+        if (!started.get() || closed.get()) return
         int capacity = Math.max(1, config.slack.eventQueueCapacity as int)
-        for (Map payload : conversations.recoverableEventPayloads(capacity)) {
+        for (Map payload : conversations.recoverableEventPayloads(capacity, recoveryGeneration.get(), pendingCalendarRuns())) {
             String id = payload.eventId?.toString()
             MessagingEvent event = new MessagingEvent(payload)
             if (surface instanceof SlackSocketModeMessagingSurface) {
@@ -1504,6 +1528,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private static class ProposalRetryable extends IllegalStateException {
         ProposalRetryable(String message) { super(message) }
+    }
+
+    private static final class DeadlineAdmissionDeferred extends ProposalRetryable {
+        DeadlineAdmissionDeferred(String message) { super(message) }
     }
 
     private static final class ChangedProposalBaseline extends ProposalRetryable {

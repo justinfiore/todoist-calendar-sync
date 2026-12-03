@@ -396,7 +396,11 @@ class ApplicationStateStore {
                 try { lock.release() }
                 catch (Throwable failure) { observation.releaseFailed(); throw failure }
                 observation.released()
-            } finally { mutationHeld.remove(); channel.close() }
+            } finally {
+                mutationHeld.remove()
+                try { channel.close() }
+                finally { if (!lock.valid) observation.retireUncertainRelease() }
+            }
         })
     }
 
@@ -864,6 +868,8 @@ class ApplicationStateStore {
                     try {
                         channel.close()
                     } catch (Exception ignored) {
+                    } finally {
+                        if (lock != null && !lock.valid) observation.retireUncertainRelease()
                     }
                 }
             }
