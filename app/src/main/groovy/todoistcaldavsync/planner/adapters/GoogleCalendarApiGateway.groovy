@@ -14,6 +14,7 @@ import todoistcaldavsync.planner.oauth.GoogleOAuthCredentialService
 import todoistcaldavsync.planner.oauth.GoogleOAuthScopes
 import todoistcaldavsync.planner.oauth.PrivateFileGoogleOAuthTokenStore
 import todoistcaldavsync.planner.observability.HttpDispatchObserver
+import todoistcaldavsync.planner.util.RetryAfter
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -66,6 +67,10 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
     private final int readAttempts
     private final Function<Integer, String> exceptionClassifier
     private final List<CalendarMapping> calendars
+    private final Closure sleeper
+    private final Object cooldownLock = new Object()
+    private Instant retryAt = Instant.MIN
+    private int rateLimitStreak
 
     GoogleCalendarApiGateway(Map options) {
         if (!(options?.config instanceof CalendarProviderConfig.GoogleCalendarApiConfig)) {
@@ -116,6 +121,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build()
         this.clock = options.clock instanceof Supplier ? options.clock as Supplier<Instant> :
             ({ Instant.now() } as Supplier<Instant>)
+        this.sleeper = options.sleeper ?: { long millis -> Thread.sleep(millis) }
         this.accessTokenSupplier = tokenSupplier(options)
         def classifier = options.exceptionClassifier
         this.exceptionClassifier = classifier != null ?
@@ -681,6 +687,9 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                     else observer?.failure(response.statusCode(), HttpDispatchObserver.classifyStatus(response.statusCode(), reason))
                     return response
                 }
+                // The response established a shared deadline, including after the last
+                // permitted attempt. The next dispatch waits there instead of sleeping twice.
+                if (response.statusCode() == 429 || reason) continue
                 problem = "HTTP ${response.statusCode()}${reason ? ' (' + reason + ')' : ''}"
             } catch (GoogleCalendarGatewayException e) {
                 if (e.classification != 'TIMEOUT' || attempt == readAttempts) throw e
@@ -709,6 +718,8 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
         String token
         HttpDispatchObserver observer = null
         try {
+            Map cooldown = awaitCooldown()
+            // Acquire credentials after waiting: a long Retry-After may outlive an access token.
             try { token = accessTokenSupplier.get() }
             catch (Exception e) {
                 HttpDispatchObserver.notePreDispatch('google_calendar')
@@ -722,6 +733,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             }
             observer = HttpDispatchObserver.begin('google_calendar', operation ?: operationFor(method, path),
                 pageKind, retry, logical, clock)
+            if (cooldown.scheduled > 0L) observer.backoff('http', cooldown.scheduled as long, cooldown.elapsed as long)
             URI uri = resolve(path, query)
             def builder = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header('Authorization', "Bearer ${token.trim()}")
@@ -734,9 +746,11 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 builder.method(method, HttpRequest.BodyPublishers.noBody())
             }
             HttpResponse<InputStream> raw = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
+            if (raw.statusCode() == 429) observeRateLimit(raw.statusCode(), null, raw.headers())
             String content = readBounded(raw.body())
             GatewayResponse response = new GatewayResponse(raw.statusCode(), content, observer)
             String reason = response.rateLimitReason()
+            if (raw.statusCode() != 429) observeRateLimit(raw.statusCode(), reason, raw.headers())
             observer?.headers(raw.statusCode(), raw.headers(), reason ? content : null)
             boolean retryable = !mutation && (raw.statusCode() == 429 || raw.statusCode() >= 500 || reason)
             if (!retryable) {
@@ -761,6 +775,41 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             throw new GoogleCalendarGatewayException(classification, 'Google Calendar request failed', e)
         } finally {
             token = null
+        }
+    }
+
+    /** One cooldown for all reads and writes sharing this production Google gateway. */
+    private void observeRateLimit(int status, String reason, java.net.http.HttpHeaders headers) {
+        synchronized (cooldownLock) {
+            Instant now = clock.get()
+            if (status == 429 || reason != null) {
+                rateLimitStreak = Math.min(rateLimitStreak + 1, 7)
+                long fallback = Math.min(60_000L, (1000L << (rateLimitStreak - 1)) + ThreadLocalRandom.current().nextLong(1000L))
+                Long seconds = RetryAfter.parseSeconds(headers.map(), now)
+                long delay = Math.max(fallback, seconds == null ? 0L : seconds * 1000L)
+                Instant next = now.plusMillis(delay)
+                if (next.isAfter(retryAt)) retryAt = next
+                LOG.warning("Google Calendar rate limit HTTP ${status}${reason ? ' (' + reason + ')' : ''}; shared cooldown ${Duration.between(now, retryAt).toMillis()} ms".toString())
+            } else if (status >= 200 && status < 300 && !now.isBefore(retryAt)) {
+                rateLimitStreak = 0
+            }
+        }
+    }
+
+    private Map awaitCooldown() {
+        long scheduled = 0L, elapsed = 0L
+        while (true) {
+            long delay
+            synchronized (cooldownLock) {
+                Instant now = clock.get()
+                delay = now.isBefore(retryAt) ? Math.max(1L, Duration.between(now, retryAt).toMillis()) : 0L
+            }
+            if (delay == 0L) return [scheduled: scheduled, elapsed: elapsed]
+            Instant before = clock.get()
+            // Never sleep holding the monitor: another in-flight response may extend it.
+            sleeper.call(delay)
+            scheduled += delay
+            elapsed += Math.max(0L, Duration.between(before, clock.get()).toMillis())
         }
     }
 

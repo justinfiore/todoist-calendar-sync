@@ -113,7 +113,7 @@ final class HttpDispatchObserver {
         else if (seconds == 0L && !(raw == '0')) state = 'past'
         else if (raw ==~ /^\d+$/) state = 'delta'
         else state = 'http_date'
-        dispatch.hint(state, seconds * 1000L)
+        dispatch.hint(state, seconds == null ? null : seconds * 1000L)
     }
 
     static String rateLimitReason(int status, String body) {

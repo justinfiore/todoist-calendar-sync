@@ -31,6 +31,15 @@ three-attempt limit, but the cooldown survives exhausted attempts and rate-limit
 not blindly retried. Cooldown waits are interruptible and included in HTTP backoff timing. The
 cooldown is process-local, not durable across daemon restarts or shared with separate CLI processes.
 
+Google Calendar HTTP 429 and HTTP 403 with `rateLimitExceeded` or `userRateLimitExceeded` likewise
+establish a shared gateway cooldown for planning, sync, lifecycle reads, and writes. It honors
+`Retry-After` seconds or HTTP dates (bounded to 24 hours), with exponential fallback starting at
+one second plus up to 999ms jitter and capped at one minute. Concurrent responses can extend but
+never shorten the deadline. The cooldown survives exhausted read attempts and failed writes;
+reads retain their bounded attempt count, and writes are never blindly replayed. Other 403s remain
+authorization failures and do not establish quota backoff. Credentials are obtained after waiting,
+and completed waits appear in HTTP backoff diagnostics. This cooldown is also process-local.
+
 ### Calendar move writeback
 
 Calendar-to-Todoist Due writeback is default-off. Enable it explicitly with:

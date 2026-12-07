@@ -678,6 +678,178 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         diagnostics.shutdown()
     }
 
+    def 'Google quota cooldown honors #hint across exhausted reads and a different operation'() {
+        given:
+        def response = aResponse().withStatus(status).withBody(JsonOutput.toJson(
+            [error: [errors: [[reason: reason]]]]))
+        if (hint != null) response.withHeader('Retry-After', hint)
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited')).willReturn(response))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other')).willReturn(notFound()))
+        Instant now = Instant.parse('2026-12-07T00:00:00Z')
+        List<Long> waits = []
+        def api = gateway(readAttempts: 3, clock: ({ now } as java.util.function.Supplier<Instant>),
+            sleeper: { long millis -> waits << millis; now = now.plusMillis(millis) },
+            accessTokenSupplier: { now.isBefore(Instant.parse('2026-12-07T00:00:01Z')) ? 'before-wait' : 'after-wait' })
+        RunDiagnostics diagnostics = new RunDiagnostics(timer: false)
+        def scope = diagnostics.open(kind: 'lifecycle', trigger: 'items_poll', workId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+
+        when:
+        api.readResource('Output', 'limited')
+
+        then:
+        def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        failure.classification == 'RATE_LIMIT'
+        server.verify(3, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited')))
+
+        when:
+        def other = api.readResource('Output', 'other')
+
+        then:
+        other == null
+        waits.size() == 3
+        (0..<3).every { waits[it] >= minimums[it] && waits[it] <= maximums[it] }
+        server.verify(1, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other'))
+            .withHeader('Authorization', equalTo('Bearer after-wait')))
+        scope.snapshot(false).providers.google_calendar.rate_limit_responses == 3
+        scope.snapshot(false).providers.google_calendar.backoff_scheduled_ms == waits.sum()
+        scope.snapshot(false).providers.google_calendar.backoff_elapsed_ms == waits.sum()
+
+        cleanup:
+        scope?.end('success')
+        diagnostics.shutdown()
+
+        where:
+        status | reason                  | hint                             | minimums             | maximums
+        403    | 'rateLimitExceeded'     | '9'                              | [9000, 9000, 9000]   | [9000, 9000, 9000]
+        403    | 'userRateLimitExceeded' | 'Mon, 07 Dec 2026 00:00:09 GMT'  | [9000, 2000, 4000]   | [9000, 2999, 4999]
+        403    | 'rateLimitExceeded'     | null                             | [1000, 2000, 4000]   | [1999, 2999, 4999]
+        403    | 'rateLimitExceeded'     | 'invalid'                        | [1000, 2000, 4000]   | [1999, 2999, 4999]
+        429    | 'unknown'               | '9'                              | [9000, 9000, 9000]   | [9000, 9000, 9000]
+    }
+
+    def 'a Google mutation quota response blocks concurrent operations without replaying the write'() {
+        given:
+        String uid = ManagedEventIds.uidForBlock('quota-write')
+        stubUidLookup('output-id', uid, [])
+        stubUidLookup('blocker/id', uid, [])
+        server.stubFor(post(urlPathEqualTo('/calendar/v3/calendars/output-id/events'))
+            .willReturn(aResponse().withStatus(403).withHeader('Retry-After', '7')
+                .withBody('{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')))
+        server.stubFor(get(urlPathMatching('/calendar/v3/calendars/output-id/events/(a|b)')).willReturn(notFound()))
+        def now = new AtomicReference<Instant>(Instant.parse('2026-12-07T00:00:00Z'))
+        def waiting = new java.util.concurrent.CountDownLatch(2)
+        def release = new java.util.concurrent.CountDownLatch(1)
+        def executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        def api = gateway(clock: ({ now.get() } as java.util.function.Supplier<Instant>),
+            sleeper: { long millis ->
+                assert millis == 7000L
+                waiting.countDown()
+                assert release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            })
+
+        when:
+        api.upsertEvent(ownedEvent(uid, 'quota-write'))
+
+        then:
+        def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        failure.classification == 'RATE_LIMIT'
+
+        when:
+        int before = server.allServeEvents.size()
+        def first = executor.submit({ api.readResource('Output', 'a') } as java.util.concurrent.Callable)
+        def second = executor.submit({ api.readResource('Output', 'b') } as java.util.concurrent.Callable)
+
+        then:
+        waiting.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        server.allServeEvents.size() == before
+
+        when:
+        now.set(now.get().plusSeconds(7))
+        release.countDown()
+
+        then:
+        first.get(5, java.util.concurrent.TimeUnit.SECONDS) == null
+        second.get(5, java.util.concurrent.TimeUnit.SECONDS) == null
+        server.verify(1, postRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events')))
+
+        cleanup:
+        release.countDown()
+        executor.shutdownNow()
+    }
+
+    def 'Google quota fallback grows across failed operations and caps at one minute'() {
+        given:
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited'))
+            .willReturn(aResponse().withStatus(403).withBody('{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')))
+        Instant now = Instant.parse('2026-12-07T00:00:00Z')
+        List<Long> waits = []
+        def api = gateway(clock: ({ now } as java.util.function.Supplier<Instant>),
+            sleeper: { long millis -> waits << millis; now = now.plusMillis(millis) })
+
+        when:
+        9.times {
+            try { api.readResource('Output', 'limited'); assert false }
+            catch (GoogleCalendarApiGateway.GoogleCalendarGatewayException failure) { assert failure.classification == 'RATE_LIMIT' }
+        }
+
+        then:
+        waits.size() == 8
+        (0..<6).every { waits[it] >= (1000L << it) && waits[it] < (1000L << it) + 1000L }
+        waits[6..7] == [60000L, 60000L]
+        server.allServeEvents.size() == 9
+    }
+
+    def 'an unrelated forbidden response never establishes a Google quota cooldown'() {
+        given:
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/forbidden'))
+            .willReturn(aResponse().withStatus(403).withHeader('Retry-After', '90')
+                .withBody('{"error":{"errors":[{"reason":"notACalendarUser"}]}}')))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other')).willReturn(notFound()))
+        List<Long> waits = []
+        def api = gateway(readAttempts: 3, sleeper: { long millis -> waits << millis })
+
+        when:
+        api.readResource('Output', 'forbidden')
+
+        then:
+        def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        failure.classification == 'AUTHORIZATION'
+
+        when:
+        def other = api.readResource('Output', 'other')
+
+        then:
+        other == null
+        waits.empty
+        server.allServeEvents.size() == 2
+    }
+
+    def 'interrupting Google quota cooldown sends no further request and preserves interruption'() {
+        given:
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited'))
+            .willReturn(aResponse().withStatus(403).withHeader('Retry-After', '90')
+                .withBody('{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}')))
+        def api = gateway(sleeper: { long millis -> throw new InterruptedException('fixture') })
+
+        when:
+        api.readResource('Output', 'limited')
+
+        then:
+        thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+
+        when:
+        api.readResource('Output', 'other')
+
+        then:
+        def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        failure.classification == 'INTERRUPTED'
+        Thread.currentThread().isInterrupted()
+        server.allServeEvents.size() == 1
+
+        cleanup:
+        Thread.interrupted()
+    }
+
     def "an interrupted dispatched mutation is ambiguous and is not replayed"() {
         given:
         String uid = ManagedEventIds.uidForBlock('block-interrupted')
