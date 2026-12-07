@@ -1417,6 +1417,130 @@ class ProjectionMembershipE2ESpec extends Specification {
         successorCount << [2, 4]
     }
 
+    def 'settled lifecycle marker reconciles a migration baseline without task writes or invented history'() {
+        given:
+        tasks.keySet().retainAll(['a'])
+        tasks.a.completed_count = 3
+        tasks.a.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        Task initial = normalize(tasks.a)
+        Map markerFields = [taskId: 'a', completedCount: 3, deadlineMode: 'managed',
+            deadlineSource: 'legacy_user_due', deadlineDate: '2026-12-01', lastVerifiedDue: initial.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(initial.todoistDue), markerGeneration: 2, lastCommandId: 'fixture']
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields))
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        initializeSource()
+        source = liveEvents().first()
+        // Migration verification commits exact projections without a schedule-forward journal.
+        store.commitProjections([source])
+        assert store.loadSyncOperations().isEmpty()
+        if (legacyBaseline) {
+            Map saved = new JsonSlurper().parse(store.projectionsPath().toFile()) as Map
+            saved.records.values().each { it.event.remove('transparent') }
+            java.nio.file.Files.writeString(store.projectionsPath(), JsonOutput.toJson(saved))
+        }
+        tasks.a.completed_count = successorCount
+        tasks.a.due.date = '2026-11-28T13:17:00Z'
+        tasks.a.deadline = [date: '2026-11-28']
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields +
+            [completedCount: successorCount, deadlineDate: '2026-11-28', lastVerifiedDue: tasks.a.due.date, markerGeneration: 3]))
+        tasks.a.updated_at = '2026-11-24T17:00:00Z'
+        String untouched = JsonOutput.toJson(tasks)
+        feedItems = [new JsonSlurper().parseText(JsonOutput.toJson(tasks.a)) as Map]
+        Map root = runtimeRoot()
+        root.planner.mode = 'approval_required'
+        root.planner.tasks = [scheduling_eligible_labels: ['work'],
+            recurrence: [enabled: true, rollout_cutoff: '2026-01-01T00:00:00Z']]
+        def app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar)
+        mutations.clear()
+
+        when:
+        PollResult result = app.pollTodoistItems()
+        List<CalendarEvent> actual = liveEvents()
+
+        then:
+        result.success
+        JsonOutput.toJson(tasks) == untouched
+        taskWrites.empty
+        actual.size() == 2
+        CalendarEvent history = actual.find { ProjectionMetadata.read(it).value.historical }
+        ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:3']
+        history.start == source.start && history.end == source.end
+        actual.find { !ProjectionMetadata.read(it).value.historical }.with {
+            ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:' + successorCount] &&
+                start == Instant.parse('2026-11-28T13:17:00Z') && end == Instant.parse('2026-11-28T13:47:00Z')
+        }
+        mutations.count { it.startsWith('create:') } == 2
+        mutations.count { it.startsWith('delete:') } == 1
+        new ItemsSyncStateStore(directory.resolve('recurrence')).load().pendingItems.empty
+
+        when: 'the daemon resumes the same lifecycle inbox after a restart'
+        def restarted = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar)
+        PollResult replay = restarted.pollTodoistItems()
+
+        then:
+        replay.success
+        JsonOutput.toJson(tasks) == untouched
+        taskWrites.empty
+        liveEvents().size() == 2
+        mutations.count { it.startsWith('create:') } == 2
+        mutations.count { it.startsWith('delete:') } == 1
+
+        where:
+        successorCount | legacyBaseline
+        4              | false
+        6              | false
+        4              | true
+    }
+
+    def 'settled lifecycle catch-up refuses #damage before provider mutation'() {
+        given:
+        tasks.keySet().retainAll(['a'])
+        tasks.a.completed_count = 3
+        tasks.a.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        initializeSource()
+        source = liveEvents().first()
+        if (damage != 'missing local baseline') store.commitProjections([source])
+        tasks.a.completed_count = 4
+        tasks.a.due.date = '2026-11-28T13:17:00Z'
+        tasks.a.deadline = [date: '2026-11-28']
+        if (damage == 'changed recurrence') tasks.a.due.string = 'every week'
+        Task current = normalize(tasks.a)
+        Map markerFields = [taskId: 'a', completedCount: 4, deadlineMode: 'managed',
+            deadlineSource: 'legacy_user_due', deadlineDate: '2026-11-28', lastVerifiedDue: current.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(current.todoistDue), markerGeneration: 3, lastCommandId: 'fixture']
+        if (damage == 'foreign marker') markerFields.taskId = 'another-task'
+        if (damage == 'unverified due') markerFields.lastVerifiedDue = '2026-11-27T09:00:00Z'
+        tasks.a.description = damage == 'missing marker' ? 'Human note' :
+            new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields))
+        if (damage == 'missing sentinel') tasks.a.labels = ['work']
+        if (damage == 'deadline drift') tasks.a.deadline.date = '2026-11-29'
+        if (damage == 'changed source version') source = ProjectionMetadata.eventFromMap(
+            ProjectionMetadata.eventMap(source) + [etag: '"human-edit"'])
+        if (damage == 'changed transparency') source = ProjectionMetadata.eventFromMap(
+            ProjectionMetadata.eventMap(source) + [transparent: true])
+        if (damage == 'cancelled baseline') store.cancelProjection(source)
+        mutations.clear()
+        String untouched = JsonOutput.toJson(tasks)
+
+        when:
+        new ProjectionMembershipChange(store, calendar, todoist, config).apply(source, [normalize(tasks.a)])
+
+        then:
+        def failure = thrown(IllegalStateException)
+        failure.message.startsWith('unexplained occurrence change requires lifecycle reconciliation: ')
+        mutations.empty
+        taskWrites.empty
+        JsonOutput.toJson(tasks) == untouched
+        liveEvents().size() == 1
+
+        where:
+        damage << ['missing local baseline', 'cancelled baseline', 'changed source version', 'changed recurrence',
+            'unverified due', 'deadline drift', 'missing sentinel', 'missing marker', 'foreign marker', 'changed transparency']
+    }
+
     def 'intermediate occurrence catch-up refuses #damage before provider mutation'() {
         given:
         events.clear()

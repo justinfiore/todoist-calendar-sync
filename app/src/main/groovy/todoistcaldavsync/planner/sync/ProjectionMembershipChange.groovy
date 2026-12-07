@@ -131,6 +131,18 @@ final class ProjectionMembershipChange {
         long previous = Long.parseLong(member.occurrenceKey.toString().substring(prefix.length()))
         if (live.completedCount <= previous || live.lifecycleMarker == null ||
             live.lifecycleMarker?.taskId != live.id || member.due.recurring != true) return false
+        TodoistDue before = TodoistDue.fromSnapshotMap(member.due as Map)
+        if (live.lifecycleMarker.recurrenceFingerprint != LifecycleSupport.fingerprint(before)) return false
+        LifecycleState state = new LifecycleClassifier().classify(live, config.recurrence.seenLabel).state
+        if (live.lifecycleMarker.completedCount == live.completedCount && state == LifecycleState.INITIALIZED) {
+            // Lifecycle may already be caught up while calendar sync still holds a migrated
+            // occurrence. Migration baselines are exact committed projections, not sync journals.
+            Map record = store.loadProjections()[ApplicationStateStore.projectionKey(source)]
+            Map baseline = record?.event as Map
+            // Legacy baselines omitted transparency; its domain default was opaque.
+            if (baseline != null && !baseline.containsKey('transparent')) baseline = baseline + [transparent: false]
+            return record?.status == 'current' && baseline == ProjectionMetadata.eventMap(source)
+        }
         if (live.lifecycleMarker.completedCount > previous) return false
         if (live.lifecycleMarker.completedCount < previous) {
             // Sync may have projected an intermediate native occurrence before lifecycle polling
@@ -141,10 +153,8 @@ final class ProjectionMembershipChange {
                 operation?.status != 'verified' || !store.syncProjectionsCommitted(record.operationId.toString()) ||
                 !operation.outcomes.values().any { it.state == 'verified' && it.evidence?.event == record.event }) return false
         }
-        TodoistDue before = TodoistDue.fromSnapshotMap(member.due as Map)
-        live.lifecycleMarker.recurrenceFingerprint == LifecycleSupport.fingerprint(before) &&
-            (new LifecycleClassifier().classify(live, config.recurrence.seenLabel).state == LifecycleState.ADVANCED ||
-                live.todoistDue == null && live.labels.any { it.equalsIgnoreCase(config.recurrence.seenLabel) })
+        state == LifecycleState.ADVANCED ||
+            live.todoistDue == null && live.labels.any { it.equalsIgnoreCase(config.recurrence.seenLabel) }
     }
 
     private Task normalize(Map raw, List<Task> inventory) {
