@@ -61,6 +61,23 @@ final class ProjectionReplacementService {
             throw new IllegalArgumentException('replacement journal not found')
         }
         if (operation.status == 'verified') {
+            if (!store.syncProjectionsCommitted(id)) {
+                preflight(operation)
+                ProjectionReplacementPermit permit = new ProjectionReplacementPermit(store, id)
+                operation.intent.resources.each { String resource, Map intent ->
+                    CalendarEvent target = ProjectionMetadata.eventFromMap(intent.event as Map)
+                    if (intent.action == 'retire') {
+                        if (calendar.readResource(target.calendarName, target.id) != null) {
+                            throw new IllegalStateException('retired resource reappeared; reconciliation required')
+                        }
+                    } else {
+                        CalendarEvent expected = ProjectionMetadata.eventFromMap(operation.outcomes[resource].evidence.event as Map)
+                        calendar.verifyReplacement(expected.id == target.id ? target : expected, permit)
+                        ProjectionMetadata.requireUnchanged(expected, calendar.readResource(expected.calendarName, expected.id))
+                    }
+                }
+                preflight(operation)
+            }
             store.commitSyncProjections(id)
             return operation
         }
@@ -91,12 +108,22 @@ final class ProjectionReplacementService {
             CalendarEvent target = ProjectionMetadata.eventFromMap(resources[resource].event as Map)
             CalendarEvent live = calendar.readResource(target.calendarName, target.id)
             if (outcome.state == 'verified') {
-                calendar.verifyReplacement(target, permit)
-                ProjectionMetadata.requireUnchanged(ProjectionMetadata.eventFromMap(outcome.evidence.event as Map), live)
+                CalendarEvent expected = ProjectionMetadata.eventFromMap(outcome.evidence.event as Map)
+                CalendarEvent verifyTarget = expected.id == target.id ? target : expected
+                calendar.verifyReplacement(verifyTarget, permit)
+                ProjectionMetadata.requireUnchanged(expected, calendar.readResource(expected.calendarName, expected.id))
                 return
             }
             if (live != null && outcome.state == 'pending') conflict(id, resource, 'target existed before creation attempt')
             if (live == null) {
+                CalendarEvent adopted = outcome.state in ['pending', 'unknown'] ? permit.adoptableTarget(target) : null
+                if (adopted != null) {
+                    CalendarEvent verified = calendar.verifyReplacement(adopted, permit)
+                    ProjectionMetadata.requireUnchanged(adopted, verified)
+                    ProjectionMetadata.requireUnchanged(adopted, calendar.readResource(adopted.calendarName, adopted.id))
+                    store.checkpointSyncResource(id, resource, 'verified', [event: ProjectionMetadata.eventMap(verified)])
+                    return
+                }
                 store.checkpointSyncResource(id, resource, 'unknown', [attempted: true])
                 live = calendar.createReplacement(target, permit)
             }
@@ -117,7 +144,8 @@ final class ProjectionReplacementService {
             creates.each { String created ->
                 Map verified = store.loadSyncOperations()[id].outcomes[created].evidence.event as Map
                 CalendarEvent expected = ProjectionMetadata.eventFromMap(verified)
-                calendar.verifyReplacement(ProjectionMetadata.eventFromMap(resources[created].event as Map), permit)
+                CalendarEvent target = ProjectionMetadata.eventFromMap(resources[created].event as Map)
+                calendar.verifyReplacement(expected.id == target.id ? target : expected, permit)
                 ProjectionMetadata.requireUnchanged(expected, calendar.readResource(expected.calendarName, expected.id))
             }
             if (live != null) {

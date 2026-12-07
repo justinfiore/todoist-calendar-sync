@@ -117,7 +117,13 @@ final class RoutedSyncCycle {
         if (!preview) {
             operations.values().each { Map operation ->
                 if (operation.status == 'verified') {
-                    if (!store.syncProjectionsCommitted(operation.id.toString())) store.commitSyncProjections(operation.id.toString())
+                    if (!store.syncProjectionsCommitted(operation.id.toString())) {
+                        if (operation.intent.type == 'projection-replacement') {
+                            new ProjectionMembershipChange(store, calendar, todoist, config).resume(operation.id.toString())
+                        } else {
+                            store.commitSyncProjections(operation.id.toString())
+                        }
+                    }
                 } else {
                     switch (operation.intent.type) {
                         case 'schedule-forward': schedules.resume(operation.id.toString()); break
