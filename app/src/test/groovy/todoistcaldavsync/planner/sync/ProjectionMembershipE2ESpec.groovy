@@ -300,6 +300,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         def scheduler = new ManualSyncScheduler()
         def surface = new InMemoryMessagingSurface()
         def daemon = new SmartPlannerDaemon(app, surface, { now.get() }, scheduler)
+        def failureLog = new ByteArrayOutputStream()
+        PrintStream previousError = System.err
 
         when:
         daemon.start()
@@ -315,13 +317,28 @@ class ProjectionMembershipE2ESpec extends Specification {
         when:
         now.set(now.get().plusSeconds(60))
         unavailableDestination = 'family'
-        scheduler.polls[0].run()
+        try {
+            System.setErr(new PrintStream(failureLog, true, 'UTF-8'))
+            scheduler.polls[0].run()
+        } finally {
+            System.setErr(previousError)
+        }
 
         then:
         daemon.statusSnapshot().sync.state == 'RETRYABLE_FAILURE'
         daemon.statusSnapshot().sync.retryAttempt == 1
         daemon.statusSnapshot().sync.lastSuccessAt == '2026-11-24T00:00:00Z'
         daemon.statusSnapshot().sync.nextRunAt == '2026-11-24T00:01:05Z'
+        String diagnosticLine = failureLog.toString('UTF-8').readLines().find { it.startsWith('SmartPlanner sync failure ') }
+        Map diagnostic = new JsonSlurper().parseText(diagnosticLine.substring('SmartPlanner sync failure '.length())) as Map
+        diagnostic.event == 'sync_failure'
+        diagnostic.retry_attempt == 1
+        diagnostic.retry_delay_ms == 5000
+        diagnostic.causes && diagnostic.causes.size() <= 8
+        diagnostic.causes.every { it.keySet() == ['type', 'frames'] as Set && it.frames.size() <= 16 }
+        diagnostic.causes.any { it.frames.any { it.class.startsWith('todoistcaldavsync.') && it.line > 0 } }
+        !diagnosticLine.contains(daemon.statusSnapshot().sync.error)
+        !diagnosticLine.contains(tasks.a.content)
 
         when:
         unavailableDestination = null

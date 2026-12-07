@@ -1,5 +1,6 @@
 package todoistcaldavsync.planner
 
+import groovy.json.JsonOutput
 import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.ai.LlmErrorClass
 import todoistcaldavsync.planner.feedback.DeadlineRiskReplyHandler
@@ -1022,6 +1023,18 @@ final class SmartPlannerDaemon implements AutoCloseable {
             runtimeStatus['sync'] = [state: 'RETRYABLE_FAILURE', error: safeError(failure),
                 at: clock.get().toString(), lastSuccessAt: runtimeStatus['sync']?.lastSuccessAt,
                 retryAttempt: attempt, nextRunAt: clock.get().plusMillis(delay).toString()]
+            // Exception messages may contain task content, identities or raw provider responses.
+            // Only bounded code locations and exception types cross the logging boundary.
+            List<Map> causes = []
+            Throwable cause = failure
+            while (cause != null && causes.size() < 8) {
+                causes << [type: cause.class.name, frames: cause.stackTrace.findAll {
+                    it.className.startsWith('todoistcaldavsync.')
+                }.take(16).collect { [class: it.className, method: it.methodName, line: it.lineNumber] }]
+                cause = cause.cause
+            }
+            System.err.println('SmartPlanner sync failure ' + JsonOutput.toJson([
+                event: 'sync_failure', retry_attempt: attempt, retry_delay_ms: delay, causes: causes]))
             if (isFatalRequiredProviderAuth(failure)) requestFatalShutdown(failure)
         }
     }
