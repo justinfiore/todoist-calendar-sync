@@ -86,7 +86,12 @@ class ProjectionMembershipE2ESpec extends Specification {
                 assert allowTaskWrites
                 Map command = new JsonSlurper().parseText(form.commands)[0] as Map
                 assert command.type == 'item_update'
-                assert command.args.keySet() in [['id', 'duration'] as Set, ['id', 'due'] as Set, ['id', 'description'] as Set]
+                assert command.args.keySet() in [['id', 'duration'] as Set, ['id', 'due'] as Set,
+                    ['id', 'description'] as Set, ['id', 'description', 'deadline'] as Set]
+                if (command.args.deadline != null) {
+                    tasks[command.args.id].deadline = command.args.deadline
+                    taskWrites << 'deadline'
+                }
                 if (command.args.due != null) {
                     assert command.args.due.keySet() == ['date', 'string', 'is_recurring', 'lang', 'timezone'] as Set
                     assert command.args.due.string == tasks[command.args.id].due.string
@@ -1336,6 +1341,133 @@ class ProjectionMembershipE2ESpec extends Specification {
 
         where:
         successorMode << ['dated', 'date_only', 'undated', 'ineligible']
+    }
+
+    def 'lifecycle poll catches up across a committed intermediate occurrence without inventing skipped history'() {
+        given:
+        events.clear()
+        tasks.keySet().retainAll(['a'])
+        tasks.a.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        Task initial = normalize(tasks.a)
+        def marker = new LifecycleMarker(taskId: 'a', completedCount: 0, deadlineMode: 'managed',
+            deadlineSource: 'initial_user_due', deadlineDate: '2026-12-01', lastVerifiedDue: initial.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(initial.todoistDue), markerGeneration: 1, lastCommandId: 'fixture')
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', marker)
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        tasks.a.completed_count = 1
+        tasks.a.due.date = '2026-11-25T09:00:00Z'
+        sync().project(normalize(tasks.a))
+        tasks.a.completed_count = successorCount
+        tasks.a.due.date = '2026-11-28T13:17:00Z'
+        tasks.a.updated_at = '2026-11-24T12:00:00Z'
+        sync().project(normalize(tasks.a))
+        String dueBefore = JsonOutput.toJson(tasks.a.due)
+        String durationBefore = JsonOutput.toJson(tasks.a.duration)
+        mutations.clear()
+        feedItems = [new JsonSlurper().parseText(JsonOutput.toJson(tasks.a)) as Map]
+        Map root = runtimeRoot()
+        root.planner.mode = 'approval_required'
+        root.planner.tasks = [scheduling_eligible_labels: ['work'],
+            recurrence: [enabled: true, rollout_cutoff: '2026-01-01T00:00:00Z']]
+        def app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar)
+        allowTaskWrites = true
+
+        when:
+        PollResult result = app.pollTodoistItems()
+        List<CalendarEvent> actual = liveEvents()
+        Task caughtUp = normalize(tasks.a)
+
+        then:
+        result.success
+        caughtUp.completedCount == successorCount
+        caughtUp.lifecycleMarker.completedCount == successorCount
+        caughtUp.lifecycleMarker.markerGeneration == 2
+        caughtUp.deadlineDate.toString() == '2026-11-28'
+        caughtUp.description.startsWith('Human note')
+        JsonOutput.toJson(tasks.a.due) == dueBefore
+        JsonOutput.toJson(tasks.a.duration) == durationBefore
+        taskWrites == ['deadline', 'description']
+        actual.size() == 2
+        actual.findAll { ProjectionMetadata.read(it).value.historical }.collect {
+            ProjectionMetadata.read(it).value.members*.occurrenceKey
+        } == [['a:1']]
+        actual.find { !ProjectionMetadata.read(it).value.historical }.with {
+            ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:' + successorCount] &&
+                start == Instant.parse('2026-11-28T13:17:00Z') && end == Instant.parse('2026-11-28T13:47:00Z')
+        }
+        mutations.count { it.startsWith('create:') } == 1
+        mutations.count { it.startsWith('delete:') } == 1
+
+        when: 'both independent sync and lifecycle polling run again after a restart'
+        Map synced = cliSync()
+        def restarted = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar)
+        PollResult replay = restarted.pollTodoistItems()
+
+        then:
+        synced.result.status == 'synchronized'
+        replay.success
+        taskWrites == ['deadline', 'description']
+        liveEvents().size() == 2
+        mutations.count { it.startsWith('create:') } == 1
+        mutations.count { it.startsWith('delete:') } == 1
+
+        where:
+        successorCount << [2, 4]
+    }
+
+    def 'intermediate occurrence catch-up refuses #damage before provider mutation'() {
+        given:
+        events.clear()
+        tasks.keySet().retainAll(['a'])
+        tasks.a.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        Task initial = normalize(tasks.a)
+        Map markerFields = [taskId: 'a', completedCount: 0, deadlineMode: 'managed',
+            deadlineSource: 'initial_user_due', deadlineDate: '2026-12-01', lastVerifiedDue: initial.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(initial.todoistDue), markerGeneration: 1, lastCommandId: 'fixture']
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields))
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        tasks.a.completed_count = 1
+        tasks.a.due.date = '2026-11-25T09:00:00Z'
+        sync().project(normalize(tasks.a))
+        CalendarEvent intermediate = liveEvents().first()
+        tasks.a.completed_count = damage == 'count regression' ? 0 : 3
+        tasks.a.due.date = '2026-11-28T13:17:00Z'
+        if (damage == 'changed recurrence') tasks.a.due.string = 'every week'
+        if (damage == 'missing sentinel') tasks.a.labels = ['work']
+        if (damage == 'missing marker') tasks.a.description = 'Human note'
+        if (damage in ['marker ahead of source', 'foreign marker']) {
+            tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields +
+                (damage == 'marker ahead of source' ? [completedCount: 2] : [taskId: 'another-task'])))
+        }
+        ApplicationStateStore evidenceStore = store
+        if (damage in ['missing local proof', 'unjournaled local baseline']) {
+            evidenceStore = new ApplicationStateStore(directory.resolve('other-state'))
+            if (damage == 'unjournaled local baseline') evidenceStore.commitProjections([intermediate])
+        }
+        if (damage == 'changed source version') intermediate = ProjectionMetadata.eventFromMap(
+            ProjectionMetadata.eventMap(intermediate) + [etag: '"human-edit"'])
+        if (damage == 'cancelled source') evidenceStore.cancelProjection(intermediate)
+        def transition = new ProjectionMembershipChange(evidenceStore, calendar, todoist, config)
+        mutations.clear()
+        String untouched = JsonOutput.toJson(tasks)
+
+        when:
+        transition.apply(intermediate, [normalize(tasks.a)])
+
+        then:
+        def failure = thrown(IllegalStateException)
+        failure.message.startsWith('unexplained occurrence change requires lifecycle reconciliation: ')
+        mutations.empty
+        taskWrites.empty
+        JsonOutput.toJson(tasks) == untouched
+        liveEvents().size() == 1
+
+        where:
+        damage << ['changed recurrence', 'missing sentinel', 'missing marker', 'foreign marker',
+            'marker ahead of source', 'count regression', 'missing local proof', 'unjournaled local baseline',
+            'changed source version', 'cancelled source']
     }
 
     def 'native completion of an unscheduled marker records no invented work and uses only the fresh successor preference'() {

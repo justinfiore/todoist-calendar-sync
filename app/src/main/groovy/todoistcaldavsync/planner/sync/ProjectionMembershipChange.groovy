@@ -68,7 +68,7 @@ final class ProjectionMembershipChange {
             Task live = raw == null || deleted || complete ? null : normalize(raw, inventory)
             boolean advanced = live != null && live.occurrenceIdentity().occurrenceKey() != member.occurrenceKey
             if (raw == null && !deleted && !complete) throw new IllegalStateException('partial feed absence is not proof of task departure: ' + id)
-            if (advanced && !verifiedAdvancement(live, member)) {
+            if (advanced && !verifiedAdvancement(live, member, source)) {
                 throw new IllegalStateException('unexplained occurrence change requires lifecycle reconciliation: ' + id)
             }
             CalendarEvent individual = live == null ? null : projections.fromTask(live, note)
@@ -126,11 +126,21 @@ final class ProjectionMembershipChange {
         })
     }
 
-    private boolean verifiedAdvancement(Task live, Map member) {
+    private boolean verifiedAdvancement(Task live, Map member, CalendarEvent source) {
         String prefix = member.taskId.toString() + ':'
         long previous = Long.parseLong(member.occurrenceKey.toString().substring(prefix.length()))
-        if (live.completedCount <= previous || live.lifecycleMarker?.completedCount != previous ||
+        if (live.completedCount <= previous || live.lifecycleMarker == null ||
             live.lifecycleMarker?.taskId != live.id || member.due.recurring != true) return false
+        if (live.lifecycleMarker.completedCount > previous) return false
+        if (live.lifecycleMarker.completedCount < previous) {
+            // Sync may have projected an intermediate native occurrence before lifecycle polling
+            // caught up. Only a committed, exact verified source can bridge that marker lag.
+            Map record = store.loadProjections()[ApplicationStateStore.projectionKey(source)]
+            Map operation = store.loadSyncOperations()[record?.operationId]
+            if (record?.status != 'current' || record.event != ProjectionMetadata.eventMap(source) ||
+                operation?.status != 'verified' || !store.syncProjectionsCommitted(record.operationId.toString()) ||
+                !operation.outcomes.values().any { it.state == 'verified' && it.evidence?.event == record.event }) return false
+        }
         TodoistDue before = TodoistDue.fromSnapshotMap(member.due as Map)
         live.lifecycleMarker.recurrenceFingerprint == LifecycleSupport.fingerprint(before) &&
             (new LifecycleClassifier().classify(live, config.recurrence.seenLabel).state == LifecycleState.ADVANCED ||
