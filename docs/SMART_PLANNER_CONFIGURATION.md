@@ -23,6 +23,14 @@ Deadline writes. Native recurring tasks instead use Todoist Sync `item_update`, 
 recurrence tuple. The explicitly enabled recurrence lifecycle is the only path permitted to initialize
 or advance Deadline, and it verifies the live postcondition before Calendar mutation.
 
+Todoist HTTP 429 responses establish a shared cooldown in the daemon's Todoist gateway, covering
+planning, schedule sync, lifecycle polling, and writes. `Retry-After` accepts seconds or an HTTP date
+(using the common parser's 24-hour maximum). Missing, invalid, or expired hints use an exponential
+delay starting at one second and capped at one minute; a valid longer hint wins. Reads retain their
+three-attempt limit, but the cooldown survives exhausted attempts and rate-limited writes. Writes are
+not blindly retried. Cooldown waits are interruptible and included in HTTP backoff timing. The
+cooldown is process-local, not durable across daemon restarts or shared with separate CLI processes.
+
 ### Calendar move writeback
 
 Calendar-to-Todoist Due writeback is default-off. Enable it explicitly with:

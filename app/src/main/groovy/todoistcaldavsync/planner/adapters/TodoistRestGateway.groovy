@@ -5,6 +5,7 @@ import groovy.json.JsonSlurper
 import todoistcaldavsync.planner.observability.HttpDispatchObserver
 import todoistcaldavsync.planner.observability.RunDiagnostics
 import todoistcaldavsync.planner.recurrence.TodoistDue
+import todoistcaldavsync.planner.util.RetryAfter
 
 import java.net.URI
 import java.net.URLEncoder
@@ -15,6 +16,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.time.Duration
+import java.time.Instant
 import java.util.function.Function
 
 /**
@@ -40,6 +42,11 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
     private final HttpClient client
     private volatile String lastSyncToken
     private final boolean includeProjectNames
+    private final Closure<Instant> clock
+    private final Closure sleeper
+    private final Object cooldownLock = new Object()
+    private Instant retryAt = Instant.MIN
+    private int rateLimitStreak
 
     TodoistRestGateway(Map options = [:]) {
         String rawBase = (options.baseUrl ?: options.base_url ?: DEFAULT_BASE_URL).toString()
@@ -54,6 +61,8 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         this.maxPages = options.maxPages != null ? options.maxPages as int : DEFAULT_MAX_PAGES
         this.maxResponseBytes = options.maxResponseBytes != null ? options.maxResponseBytes as long : 1_048_576L
         this.includeProjectNames = options.includeProjectNames != false
+        this.clock = options.clock ?: { Instant.now() }
+        this.sleeper = options.sleeper ?: { long millis -> Thread.sleep(millis) }
         if (!tokenEnv || timeout.isZero() || timeout.isNegative() || maxPages < 1 || maxPages > 1000 || maxResponseBytes < 1) {
             throw new IllegalArgumentException('Todoist token_env, positive timeout/max_response_bytes, and max_pages 1..1000 are required')
         }
@@ -228,6 +237,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         try {
             token = resolveToken()
             observer = HttpDispatchObserver.begin('todoist', mutation ? 'item_update' : 'items_sync', 'none', false)
+            awaitCooldown(observer)
             URI uri = resolve('/sync', null)
             HttpRequest request = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header('Authorization', "Bearer ${token}")
@@ -236,6 +246,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
                 .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8)).build()
             HttpResponse<InputStream> raw = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
             observer.headers(raw.statusCode(), raw.headers(), null)
+            observeRateLimit(raw.statusCode(), raw.headers())
             String body = readBounded(raw.body())
             if (raw.statusCode() < 200 || raw.statusCode() >= 300) {
                 observer.failure(raw.statusCode(), HttpDispatchObserver.classifyStatus(raw.statusCode(),
@@ -328,7 +339,9 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
                 else last.observer?.failure(last.statusCode(), last.statusCode() == 429 ? 'rate_limit' : 'http_status')
                 return last
             }
-            last.observer?.backoff('http', 0L, 0L)
+            if (last.statusCode() != 429) {
+                last.observer?.backoff('http', 0L, 0L)
+            }
         }
         return last
     }
@@ -341,6 +354,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
         try {
             token = resolveToken()
             observer = HttpDispatchObserver.begin('todoist', operation ?: operationFor(path), pageKind, retry, logical)
+            awaitCooldown(observer)
             URI uri = resolve(path, query)
             def builder = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header('Authorization', "Bearer ${token}")
@@ -352,6 +366,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
                 builder.method(method, HttpRequest.BodyPublishers.noBody())
             }
             HttpResponse<InputStream> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
+            observeRateLimit(response.statusCode(), response.headers())
             String content = readBounded(response.body())
             observer.headers(response.statusCode(), response.headers(), response.statusCode() == 429 ? '{"reason":"http_429"}' : null)
             GatewayResponse gateway = new GatewayResponse(response.statusCode(), content, observer)
@@ -382,6 +397,40 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
                 "Todoist ${method} request failed", e)
         } finally {
             token = null
+        }
+    }
+
+    /** Shared by all daemon loops through their single Todoist gateway. */
+    private void observeRateLimit(int status, java.net.http.HttpHeaders headers) {
+        synchronized (cooldownLock) {
+            Instant now = clock.call()
+            if (status == 429) {
+                rateLimitStreak = Math.min(rateLimitStreak + 1, 7)
+                long fallback = Math.min(60_000L, 1000L << (rateLimitStreak - 1))
+                Long seconds = RetryAfter.parseSeconds(headers.map(), now)
+                long delay = Math.max(fallback, seconds == null ? 0L : seconds * 1000L)
+                Instant next = now.plusMillis(delay)
+                if (next.isAfter(retryAt)) retryAt = next
+            } else if (status >= 200 && status < 300 && !now.isBefore(retryAt)) {
+                rateLimitStreak = 0
+            }
+        }
+    }
+
+    private void awaitCooldown(HttpDispatchObserver observer) {
+        // Sleep outside the monitor so a later 429 can extend the shared deadline.
+        while (true) {
+            long delay
+            synchronized (cooldownLock) {
+                Instant now = clock.call()
+                delay = now.isBefore(retryAt) ? Duration.between(now, retryAt).toMillis() : 0L
+            }
+            if (delay == 0L) return
+            Instant before = clock.call()
+            try { sleeper.call(delay) }
+            finally {
+                observer.backoff('http', delay, Duration.between(before, clock.call()).toMillis())
+            }
         }
     }
 
@@ -434,7 +483,7 @@ final class TodoistRestGateway implements TodoistScheduleGateway, TodoistMigrati
     private static void requireSuccess(GatewayResponse response, String operation) {
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new TodoistGatewayException('HTTP_STATUS',
-                "Todoist ${operation} failed with HTTP ${response.statusCode()}")
+                "Todoist ${operation} failed with HTTP ${response.statusCode()}", null, response.statusCode())
         }
     }
 

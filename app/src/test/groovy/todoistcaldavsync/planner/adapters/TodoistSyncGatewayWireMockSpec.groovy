@@ -217,6 +217,138 @@ class TodoistSyncGatewayWireMockSpec extends Specification {
         server.allServeEvents.empty
     }
 
+    def "rate-limited reads honor #hint and retain the final cooldown for a different operation"() {
+        given:
+        def response = aResponse().withStatus(429)
+        if (hint != null) response.withHeader('Retry-After', hint)
+        server.stubFor(get(urlEqualTo('/api/v1/tasks/t1')).willReturn(response))
+        server.stubFor(post(urlEqualTo('/api/v1/tasks/t1')).willReturn(okJson('{}')))
+        Instant now = Instant.parse('2026-12-07T00:00:00Z')
+        List<Long> waits = []
+        def gateway = new TodoistRestGateway(baseUrl: server.baseUrl() + '/api/v1',
+            allowInsecureHttp: true, tokenOverride: 'test-token', clock: { now },
+            sleeper: { long millis -> waits << millis; now = now.plusMillis(millis) })
+
+        when:
+        gateway.fetchTask('t1')
+
+        then:
+        def error = thrown(TodoistRestGateway.TodoistGatewayException)
+        error.statusCode == 429
+        waits == expected.take(2)
+        server.verify(3, getRequestedFor(urlEqualTo('/api/v1/tasks/t1')))
+
+        when:
+        gateway.updateTaskDue('t1', '2026-12-08T10:00:00Z')
+
+        then:
+        waits == expected
+        server.verify(1, postRequestedFor(urlEqualTo('/api/v1/tasks/t1')))
+
+        where:
+        hint                            | expected
+        '9'                             | [9000L, 9000L, 9000L]
+        'Mon, 07 Dec 2026 00:00:09 GMT' | [9000L, 2000L, 4000L]
+        null                            | [1000L, 2000L, 4000L]
+        'invalid'                       | [1000L, 2000L, 4000L]
+        '0'                             | [1000L, 2000L, 4000L]
+    }
+
+    def "fallback cooldown grows across failed operations and caps at a minute"() {
+        given:
+        server.stubFor(post(urlEqualTo('/api/v1/tasks/t1')).willReturn(aResponse().withStatus(429)))
+        Instant now = Instant.parse('2026-12-07T00:00:00Z')
+        List<Long> waits = []
+        def gateway = new TodoistRestGateway(baseUrl: server.baseUrl() + '/api/v1',
+            allowInsecureHttp: true, tokenOverride: 'test-token', clock: { now },
+            sleeper: { long millis -> waits << millis; now = now.plusMillis(millis) })
+
+        when:
+        9.times {
+            try { gateway.updateTaskDue('t1', '2026-12-08T10:00:00Z') }
+            catch (TodoistRestGateway.TodoistGatewayException e) { assert e.statusCode == 429 }
+        }
+
+        then:
+        waits == [1000L, 2000L, 4000L, 8000L, 16000L, 32000L, 60000L, 60000L]
+        server.verify(9, postRequestedFor(urlEqualTo('/api/v1/tasks/t1')))
+    }
+
+    def "interrupting a shared cooldown preserves interruption and sends no further HTTP request"() {
+        given:
+        server.stubFor(post(urlEqualTo('/api/v1/tasks/t1')).willReturn(aResponse().withStatus(429)
+            .withHeader('Retry-After', '30')))
+        def gateway = new TodoistRestGateway(baseUrl: server.baseUrl() + '/api/v1',
+            allowInsecureHttp: true, tokenOverride: 'test-token',
+            sleeper: { long millis -> throw new InterruptedException('test interruption') })
+
+        when:
+        gateway.updateTaskDue('t1', '2026-12-08T10:00:00Z')
+
+        then:
+        thrown(TodoistRestGateway.TodoistGatewayException)
+
+        when:
+        gateway.fetchTask('t1')
+
+        then:
+        def interrupted = thrown(TodoistRestGateway.TodoistGatewayException)
+        interrupted.classification == 'INTERRUPTED'
+        Thread.currentThread().isInterrupted()
+        server.allServeEvents.size() == 1
+
+        cleanup:
+        Thread.interrupted()
+    }
+
+    def "a Sync write 429 holds concurrent REST and Sync readers behind one shared cooldown"() {
+        given:
+        server.stubFor(post(urlEqualTo('/api/v1/sync')).withRequestBody(containing('commands='))
+            .willReturn(aResponse().withStatus(429).withHeader('Retry-After', '7')))
+        server.stubFor(post(urlEqualTo('/api/v1/sync')).withRequestBody(containing('resource_types='))
+            .willReturn(okJson('{"sync_token":"next","items":[]}')))
+        server.stubFor(get(urlEqualTo('/api/v1/tasks/t1')).willReturn(okJson('{"id":"t1"}')))
+        def now = new java.util.concurrent.atomic.AtomicReference<Instant>(Instant.parse('2026-12-07T00:00:00Z'))
+        def waiting = new java.util.concurrent.CountDownLatch(2)
+        def release = new java.util.concurrent.CountDownLatch(1)
+        def executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        def gateway = new TodoistRestGateway(baseUrl: server.baseUrl() + '/api/v1',
+            allowInsecureHttp: true, tokenOverride: 'test-token', clock: { now.get() },
+            sleeper: { long millis ->
+                assert millis == 7000L
+                waiting.countDown()
+                assert release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            })
+
+        when:
+        gateway.updateRecurringDue('t1', completeDue(), '2026-12-08T09:00:00',
+            '13111111-1111-1111-1111-111111111111')
+
+        then:
+        thrown(TodoistRestGateway.TodoistGatewayException)
+
+        when:
+        def rest = executor.submit({ gateway.fetchTask('t1') } as java.util.concurrent.Callable)
+        def sync = executor.submit({ gateway.syncItems('prior') } as java.util.concurrent.Callable)
+
+        then:
+        waiting.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        server.allServeEvents.size() == 1
+
+        when:
+        now.set(now.get().plusSeconds(7))
+        release.countDown()
+
+        then:
+        rest.get(5, java.util.concurrent.TimeUnit.SECONDS).id == 't1'
+        sync.get(5, java.util.concurrent.TimeUnit.SECONDS).syncToken == 'next'
+        server.allServeEvents.size() == 3
+
+        cleanup:
+        release.countDown()
+        executor.shutdownNow()
+    }
+
     private static TodoistDue completeDue() {
         Task.fromTodoistMap([id: 't1', content: 'x', labels: [], priority: 1,
             due: [date: '2026-10-03', string: 'every day', is_recurring: true,

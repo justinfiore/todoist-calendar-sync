@@ -72,10 +72,12 @@ class ProductionHttpGatewaysWireMockSpec extends Specification {
         server.stubFor(get(urlPathEqualTo('/api/v1/projects')).willReturn(okJson('[]')))
         def diagnostics = new todoistcaldavsync.planner.observability.RunDiagnostics(timer: false)
         def scope = diagnostics.open(kind: 'proposal', trigger: 'manual', workId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+        Instant now = Instant.parse('2026-12-07T00:00:00Z')
 
         when:
         def tasks = new TodoistRestGateway(baseUrl: "http://localhost:${server.port()}/api/v1",
-            allowInsecureHttp: true, tokenOverride: 'secret-token', includeProjectNames: false).fetchTasks()
+            allowInsecureHttp: true, tokenOverride: 'secret-token', includeProjectNames: false,
+            clock: { now }, sleeper: { long millis -> now = now.plusMillis(millis) }).fetchTasks()
 
         then:
         tasks*.id == ['1', '2', '3']
@@ -85,9 +87,9 @@ class ProductionHttpGatewaysWireMockSpec extends Specification {
         scope.snapshot(false).providers.todoist.http_attempts == 4
         scope.snapshot(false).providers.todoist.retry_attempts == 1
         scope.snapshot(false).providers.todoist.rate_limit_responses == 1
-        scope.snapshot(false).providers.todoist.backoff_elapsed_ms == 0
+        scope.snapshot(false).providers.todoist.backoff_elapsed_ms == 9000
         scope.snapshot(false).providers.todoist.retry_after.delta == 1
-        scope.snapshot(false).providers.todoist.backoff_scheduled_ms == 0
+        scope.snapshot(false).providers.todoist.backoff_scheduled_ms == 9000
 
         cleanup:
         scope?.end('success')
