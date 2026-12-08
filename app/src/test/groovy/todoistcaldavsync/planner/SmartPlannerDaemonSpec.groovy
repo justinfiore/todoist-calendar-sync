@@ -1346,6 +1346,48 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon?.close()
     }
 
+    def 'proposal retries grow to fifteen minutes with jitter for calendar and interval runs'() {
+        given:
+        File state = Files.createTempDirectory('proposal-backoff-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        def surface = new FlakySurface(remainingProposalFailures: 100)
+        Map overrides = calendar ? [daemon: weeklyDaemon()] : [:]
+        def parts = build(state, now, surface, null, null, null, scheduler, null, overrides)
+        SmartPlannerDaemon daemon = parts[0]
+        String name = calendar ? 'eight-day' : 'daily'
+        daemon.start()
+        List<Long> delays = []
+        List<Long> ceilings = [5000L, 10000L, 20000L, 40000L, 80000L, 160000L,
+                               320000L, 640000L, 900000L, 900000L, 900000L]
+
+        when:
+        ceilings.eachWithIndex { long ceiling, int index ->
+            if (calendar) calendarCycle(daemon, scheduler)
+            else if (index == 0) scheduler.fixed[0].run()
+            else scheduler.oneShot.last().command.run()
+            Map status = daemon.statusSnapshot()[name]
+            Instant retryAt = Instant.parse((calendar ? status.retryAt : status.nextRunAt).toString())
+            long delay = java.time.Duration.between(now.get(), retryAt).toMillis()
+            assert delay >= Math.max(5000L, ceiling.intdiv(2) as long)
+            assert delay <= ceiling
+            delays << delay
+            now.set(retryAt)
+        }
+
+        then:
+        parts[5].daemon.retryMaxDelay == java.time.Duration.ofMinutes(1)
+        parts[5].daemon.proposalRetryMaxDelay == java.time.Duration.ofMinutes(15)
+        // All three independent capped draws being exactly the ceiling is vanishingly unlikely.
+        delays[-3..-1].any { it < 900000L }
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        calendar << [false, true]
+    }
+
     def 'startup probe fails before messaging readiness and scheduled fatal auth terminates nonzero path'() {
         given: 'a required provider that fails the startup read probe'
         File startupState = Files.createTempDirectory('smartplanner-startup-fatal-').toFile()
@@ -2252,6 +2294,8 @@ class SmartPlannerDaemonSpec extends Specification {
             { Map r -> r.planner.daemon.planning_runs[0].interval = 'PT1S' },
             { Map r -> r.planner.daemon.planning_runs[0].initial_delay = 'P31D' },
             { Map r -> r.planner.daemon.retry.max_delay = 'PT1S' },
+            { Map r -> r.planner.daemon.retry.proposal_max_delay = 'PT1S' },
+            { Map r -> r.planner.daemon.retry.proposal_max_delay = 'P2D' },
             { Map r -> r.planner.integration.feedback.rules[0].pattern = '[' },
             { Map r -> r.planner.integration.feedback.rules[0].overrides = [priority_overrides: [t1: 9]] },
             { Map r -> r.planner.messaging.command = '/Bad Command' },
@@ -2259,6 +2303,7 @@ class SmartPlannerDaemonSpec extends Specification {
             { Map r -> r.planner.messaging.remove('app_token_env') }
         ]
         expected << ['interval must be between', 'initial_delay must be between', 'retry delays require',
+                     'proposal_max_delay requires', 'proposal_max_delay requires',
                      'pattern invalid', 'priorities 1..4', 'lowercase Slack command', 'max_event_text_chars', 'app_token_env']
     }
 }

@@ -482,15 +482,20 @@ final class ProductionIntegrationConfig {
         Duration shutdown = parseDuration(raw.shutdown_timeout, Duration.ofSeconds(20), 'planner.daemon.shutdown_timeout')
         Duration retryInitial = parseDuration(retry.initial_delay, Duration.ofSeconds(5), 'planner.daemon.retry.initial_delay')
         Duration retryMax = parseDuration(retry.max_delay, Duration.ofMinutes(5), 'planner.daemon.retry.max_delay')
+        Duration proposalRetryMax = parseDuration(retry.proposal_max_delay, Duration.ofMinutes(15), 'planner.daemon.retry.proposal_max_delay')
         if (shutdown > Duration.ofMinutes(10)) throw new IllegalArgumentException('planner.daemon.shutdown_timeout must be at most PT10M')
         if (retryInitial > Duration.ofHours(1) || retryMax > Duration.ofDays(1) || retryMax < retryInitial) {
             throw new IllegalArgumentException('planner.daemon.retry delays require initial_delay <= PT1H and initial_delay <= max_delay <= P1D')
+        }
+        if (proposalRetryMax < retryInitial || proposalRetryMax > Duration.ofDays(1)) {
+            throw new IllegalArgumentException('planner.daemon.retry.proposal_max_delay requires initial_delay <= proposal_max_delay <= P1D')
         }
         [enabled: enabled,
          startupConnectivityCheck: raw.startup_connectivity_check != false,
          shutdownTimeout: shutdown,
          retryInitialDelay: retryInitial,
          retryMaxDelay: retryMax,
+         proposalRetryMaxDelay: proposalRetryMax,
          retryMultiplier: multiplier,
          planningRuns: Collections.unmodifiableList(runs)]
     }

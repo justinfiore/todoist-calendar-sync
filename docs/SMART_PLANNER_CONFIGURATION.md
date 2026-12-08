@@ -538,6 +538,14 @@ already-active duplicate run trigger is coalesced/skipped. Retry delay is expone
 `initial_delay <= PT1H`, `initial_delay <= max_delay <= P1D`, and multiplier 1..10. The graceful
 `shutdown_timeout` is positive and at most PT10M.
 
+Proposal retries (calendar and interval runs) use `planner.daemon.retry.proposal_max_delay`,
+defaulting to `PT15M`, independently of the sync retry `max_delay` (default `PT5M`).
+The proposal cap must be between `initial_delay` and `P1D`. Each proposal retry samples a delay
+uniformly between half its capped exponential delay and that delay, never below `initial_delay`.
+At the default cap this spreads retries over 7½–15 minutes. Calendar retry timestamps are persisted;
+restarting does not recalculate an already saved timestamp. A retry timestamp is earliest eligibility,
+not a guaranteed start time: other work can still hold the shared mutation lock.
+
 Startup validates the complete configuration and performs bounded read-only Todoist/calendar probes.
 Configuration or startup provider/authentication failure terminates startup. After readiness, failed
 cycles, Slack interruptions, malformed feedback, status API failures, and LLM failures are contained;

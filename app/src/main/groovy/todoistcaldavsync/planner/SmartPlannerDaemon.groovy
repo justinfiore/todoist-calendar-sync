@@ -19,6 +19,7 @@ import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Supplier
@@ -876,8 +877,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 (outcome.status in ['PENDING', 'ATTEMPT', 'UNKNOWN', 'NEEDS_RECONCILIATION'] ||
                     (outcome.status == 'FAILED' && outcome.errorClassification in ['TRANSPORT', 'TIMEOUT', 'UNKNOWN', 'INTERRUPTED']))
             int failures = (retained.failures ?: 0) as int
-            long delay = Math.min((config.daemon.retryMaxDelay as Duration).toMillis(),
-                (long) ((config.daemon.retryInitialDelay as Duration).toMillis() * Math.pow(config.daemon.retryMultiplier as double, Math.min(failures, 30))))
+            long delay = proposalRetryDelay(failures)
             calendarJournal.edit { state ->
                 Map current = state.revisions[id].inFlight
                 current.state = current.message ? 'RETRYING' : 'ADMITTED'
@@ -948,6 +948,16 @@ final class SmartPlannerDaemon implements AutoCloseable {
         true
     }
 
+    private long proposalRetryDelay(int failures) {
+        long initial = (config.daemon.retryInitialDelay as Duration).toMillis()
+        long maximum = (config.daemon.proposalRetryMaxDelay as Duration).toMillis()
+        long ceiling = Math.min(maximum,
+            (long) (initial * Math.pow(config.daemon.retryMultiplier as double, Math.min(failures, 30))))
+        // Equal jitter still spreads retries at the cap, without going below the initial delay.
+        long floor = Math.max(initial, ceiling.intdiv(2) as long)
+        ThreadLocalRandom.current().nextLong(floor, ceiling + 1L)
+    }
+
     private void safeScheduledRun(Map run) {
         String name = run.name.toString()
         AtomicBoolean guard = running.computeIfAbsent(name) { new AtomicBoolean(false) }
@@ -974,11 +984,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             // Runtime provider/messaging/transient failures never terminate the scheduler.
             int attempt = (retryAttempts[name] ?: 0) + 1
             retryAttempts[name] = attempt
-            long initial = (config.daemon.retryInitialDelay as Duration).toMillis()
-            long maximum = (config.daemon.retryMaxDelay as Duration).toMillis()
-            double multiplier = config.daemon.retryMultiplier as double
-            long delay = Math.min(maximum, Math.max(initial,
-                (long) (initial * Math.pow(multiplier, Math.min(attempt - 1, 30)))))
+            long delay = proposalRetryDelay(attempt - 1)
             runtimeStatus[name] = [state: 'RETRYABLE_FAILURE', at: clock.get().toString(),
                 error: safeError(t), retryAttempt: attempt, retryIn: Duration.ofMillis(delay).toString(),
                 nextRunAt: clock.get().plusMillis(delay).toString()]

@@ -140,6 +140,7 @@ planner:
     retry:
       initial_delay: PT5S
       max_delay: PT5M
+      proposal_max_delay: PT15M
       multiplier: 2
     planning_runs:
       - name: daily
