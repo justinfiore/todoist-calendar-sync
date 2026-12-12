@@ -143,10 +143,10 @@ final class ProjectionMembershipChange {
             if (baseline != null && !baseline.containsKey('transparent')) baseline = baseline + [transparent: false]
             return record?.status == 'current' && baseline == ProjectionMetadata.eventMap(source)
         }
-        if (live.lifecycleMarker.completedCount > previous) return false
-        if (live.lifecycleMarker.completedCount < previous) {
-            // Sync may have projected an intermediate native occurrence before lifecycle polling
-            // caught up. Only a committed, exact verified source can bridge that marker lag.
+        if (live.lifecycleMarker.completedCount > previous && state != LifecycleState.ADVANCED) return false
+        if (live.lifecycleMarker.completedCount != previous) {
+            // Either loop may be ahead of this source. Bridge a count gap only from an
+            // exact committed source; the classifier still requires native advancement.
             Map record = store.loadProjections()[ApplicationStateStore.projectionKey(source)]
             Map operation = store.loadSyncOperations()[record?.operationId]
             if (record?.status != 'current' || record.event != ProjectionMetadata.eventMap(source) ||

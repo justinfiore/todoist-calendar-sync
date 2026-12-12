@@ -58,6 +58,7 @@ class ProjectionMembershipE2ESpec extends Specification {
     List<String> itemCursors = []
     String unavailableDestination
     Closure afterCreate
+    Closure beforeInventoryRead
     ProjectionCalendarGateway calendar
     TodoistScheduleGateway todoist
     ApplicationStateStore store
@@ -113,9 +114,12 @@ class ProjectionMembershipE2ESpec extends Specification {
             }
             if (path == '/todoist/user') return okJson(JsonOutput.toJson([id: migrationAccount, email: 'test@example.test',
                 token: 'MUST-NOT-EXPORT-USER-TOKEN'])).build()
-            if (path == '/todoist/tasks') return okJson(JsonOutput.toJson([results: tasks.values().findAll {
-                !(it.checked in [true, 1]) && !(it.is_deleted in [true, 1])
-            }, next_cursor: null])).build()
+            if (path == '/todoist/tasks') {
+                beforeInventoryRead?.call()
+                return okJson(JsonOutput.toJson([results: tasks.values().findAll {
+                    !(it.checked in [true, 1]) && !(it.is_deleted in [true, 1])
+                }, next_cursor: null])).build()
+            }
             if (path == '/todoist/projects') return okJson(JsonOutput.toJson([results: [[id: 'p', name: 'Work']], next_cursor: null])).build()
             if (path.startsWith('/todoist/tasks/')) {
                 if (taskReadsUnavailable) return aResponse().withStatus(503).build()
@@ -1417,6 +1421,146 @@ class ProjectionMembershipE2ESpec extends Specification {
         successorCount << [2, 4]
     }
 
+    def 'marker ahead of a stale predecessor reuses a committed replacement successor across restart'() {
+        given:
+        events.clear()
+        tasks.keySet().retainAll(['a'])
+        tasks.a.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        tasks.a.completed_count = 1
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        Task initial = normalize(tasks.a)
+        Map markerFields = [taskId: 'a', completedCount: 1, deadlineMode: 'managed',
+            deadlineSource: 'initial_user_due', deadlineDate: '2026-12-01', lastVerifiedDue: initial.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(initial.todoistDue), markerGeneration: 1, lastCommandId: 'fixture']
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields))
+        sync().project(normalize(tasks.a))
+        tasks.a.completed_count = 2
+        tasks.a.due.date = '2026-11-26T10:00:00Z'
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields +
+            [completedCount: 2, lastVerifiedDue: tasks.a.due.date, markerGeneration: 2]))
+        sync().project(normalize(tasks.a))
+        CalendarEvent intermediate = liveEvents().find { ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:2'] }
+        tasks.a.completed_count = 3
+        tasks.a.due.date = '2026-11-28T13:17:00Z'
+        tasks.a.updated_at = '2026-11-24T12:00:00Z'
+        service().apply(intermediate, [normalize(tasks.a)])
+        CalendarEvent successor = liveEvents().find { ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:3'] }
+        tasks.a.updated_at = '2026-11-24T16:00:00Z'
+        feedItems = [new JsonSlurper().parseText(JsonOutput.toJson(tasks.a)) as Map]
+        Map root = runtimeRoot()
+        root.planner.mode = 'approval_required'
+        root.planner.tasks = [scheduling_eligible_labels: ['work'],
+            recurrence: [enabled: true, rollout_cutoff: '2026-01-01T00:00:00Z']]
+        def app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar)
+        mutations.clear()
+        interruptRetirement = true
+        allowTaskWrites = true
+
+        when: 'the old source retirement is interrupted after successor verification'
+        app.pollTodoistItems()
+
+        then:
+        thrown(RuntimeException)
+        interrupted
+        taskWrites.empty
+        ProjectionMetadata.eventMap(calendar.readResource(successor.calendarName, successor.id)) == ProjectionMetadata.eventMap(successor)
+
+        when: 'a new orchestrator resumes the durable operation and lifecycle inbox'
+        app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar)
+        PollResult result = app.pollTodoistItems()
+        List<CalendarEvent> actual = liveEvents()
+
+        then:
+        result.success
+        normalize(tasks.a).lifecycleMarker.completedCount == 3
+        tasks.a.deadline.date == '2026-11-28'
+        taskWrites == ['deadline', 'description']
+        actual.findAll { ProjectionMetadata.read(it).value.historical }.collect {
+            ProjectionMetadata.read(it).value.members[0].occurrenceKey
+        }.toSet() == ['a:1', 'a:2'] as Set
+        actual.findAll { !ProjectionMetadata.read(it).value.historical }*.id == [successor.id]
+        ProjectionMetadata.eventMap(calendar.readResource(successor.calendarName, successor.id)) == ProjectionMetadata.eventMap(successor)
+        mutations.count { it.startsWith('create:') } == 1
+        mutations.count { it.startsWith('delete:') } == 1
+
+        when: 'the same work is polled again'
+        app.pollTodoistItems()
+
+        then:
+        mutations.size() == 2
+        taskWrites == ['deadline', 'description']
+    }
+
+    def 'completion between sync inventories handles predecessor with competing edit #edit'() {
+        given:
+        events.clear()
+        tasks.keySet().retainAll(['a'])
+        tasks.a.due += [is_recurring: true, string: 'every day', lang: 'en', timezone: null]
+        tasks.a.labels = ['work', 'smartplanner-seen']
+        Task initial = normalize(tasks.a)
+        tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(
+            taskId: 'a', completedCount: 0, deadlineMode: 'managed', deadlineSource: 'initial_user_due',
+            deadlineDate: '2026-12-01', lastVerifiedDue: initial.todoistDue.date,
+            recurrenceFingerprint: LifecycleSupport.fingerprint(initial.todoistDue), markerGeneration: 1, lastCommandId: 'fixture'))
+        sync().project(normalize(tasks.a))
+        mutations.clear()
+        feedItems = [new JsonSlurper().parseText(JsonOutput.toJson(tasks.a)) as Map]
+        int reads = 0
+        beforeInventoryRead = {
+            if (++reads == 2) {
+                tasks.a.completed_count = 1
+                tasks.a.due.date = '2026-11-28T13:17:00Z'
+                tasks.a.updated_at = '2026-11-24T12:00:00Z'
+                if (edit == 'recurrence') tasks.a.due.string = 'every week'
+                if (edit == 'calendar') {
+                    Map moved = events.values().first()
+                    moved.putAll(start: [dateTime: '2026-11-24T14:00:00Z'],
+                        end: [dateTime: '2026-11-24T14:30:00Z'], etag: '"human-move"', updated: '2026-11-24T18:00:00Z')
+                }
+            }
+        }
+
+        when:
+        Map result = cliSync()
+        List<CalendarEvent> actual = liveEvents()
+
+        then:
+        result.code == expectedCode
+        taskWrites.empty
+        if (edit == 'none') {
+            assert result.result.status == 'synchronized'
+            assert actual.size() == 2
+            assert actual.find { ProjectionMetadata.read(it).value.historical }.with {
+                ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:0'] && start == initial.dueTime
+            }
+            assert actual.findAll { !ProjectionMetadata.read(it).value.historical }.collect {
+                ProjectionMetadata.read(it).value.members*.occurrenceKey
+            } == [['a:1']]
+            assert mutations.count { it.startsWith('create:') } == 2
+            assert mutations.count { it.startsWith('delete:') } == 1
+        } else {
+            assert actual.size() == 1
+            assert ProjectionMetadata.read(actual[0]).value.members*.occurrenceKey == ['a:0']
+            assert mutations.empty
+            assert new ItemsSyncStateStore(directory.resolve('sync')).load().pendingItems*.id == ['a']
+        }
+
+        when:
+        Map replay = cliSync()
+
+        then:
+        replay.code == expectedCode
+        mutations.size() == (edit == 'none' ? 3 : 0)
+
+        where:
+        edit         | expectedCode
+        'none'       | 0
+        'recurrence' | 2
+        'calendar'   | 1
+    }
+
     def 'settled lifecycle marker reconciles a migration baseline without task writes or invented history'() {
         given:
         tasks.keySet().retainAll(['a'])
@@ -1541,7 +1685,7 @@ class ProjectionMembershipE2ESpec extends Specification {
             'unverified due', 'deadline drift', 'missing sentinel', 'missing marker', 'foreign marker', 'changed transparency']
     }
 
-    def 'intermediate occurrence catch-up refuses #damage before provider mutation'() {
+    def 'intermediate occurrence catch-up refuses #damage with marker ahead #markerAhead before provider mutation'() {
         given:
         events.clear()
         tasks.keySet().retainAll(['a'])
@@ -1558,12 +1702,14 @@ class ProjectionMembershipE2ESpec extends Specification {
         CalendarEvent intermediate = liveEvents().first()
         tasks.a.completed_count = damage == 'count regression' ? 0 : 3
         tasks.a.due.date = '2026-11-28T13:17:00Z'
+        if (markerAhead) tasks.a.description = new LifecycleMarkerCodec().merge('Human note',
+            new LifecycleMarker(markerFields + [completedCount: 2]))
         if (damage == 'changed recurrence') tasks.a.due.string = 'every week'
         if (damage == 'missing sentinel') tasks.a.labels = ['work']
         if (damage == 'missing marker') tasks.a.description = 'Human note'
-        if (damage in ['marker ahead of source', 'foreign marker']) {
+        if (damage in ['marker ahead of live', 'foreign marker']) {
             tasks.a.description = new LifecycleMarkerCodec().merge('Human note', new LifecycleMarker(markerFields +
-                (damage == 'marker ahead of source' ? [completedCount: 2] : [taskId: 'another-task'])))
+                (damage == 'marker ahead of live' ? [completedCount: 4] : [taskId: 'another-task'])))
         }
         ApplicationStateStore evidenceStore = store
         if (damage in ['missing local proof', 'unjournaled local baseline']) {
@@ -1589,9 +1735,9 @@ class ProjectionMembershipE2ESpec extends Specification {
         liveEvents().size() == 1
 
         where:
-        damage << ['changed recurrence', 'missing sentinel', 'missing marker', 'foreign marker',
-            'marker ahead of source', 'count regression', 'missing local proof', 'unjournaled local baseline',
-            'changed source version', 'cancelled source']
+        [damage, markerAhead] << [['changed recurrence', 'missing sentinel', 'missing marker', 'foreign marker',
+            'marker ahead of live', 'count regression', 'missing local proof', 'unjournaled local baseline',
+            'changed source version', 'cancelled source'], [false, true]].combinations()
     }
 
     def 'native completion of an unscheduled marker records no invented work and uses only the fresh successor preference'() {

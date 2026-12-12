@@ -3,6 +3,8 @@ package todoistcaldavsync.planner.state
 import todoistcaldavsync.planner.domain.CalendarEvent
 import todoistcaldavsync.planner.domain.ProjectionMetadata
 
+import java.time.Instant
+
 /** A live journal capability, not a general bypass for duplicate identities. */
 final class ProjectionReplacementPermit {
     private final ApplicationStateStore store
@@ -63,19 +65,45 @@ final class ProjectionReplacementPermit {
         Map wanted = comparable(ProjectionMetadata.eventMap(target))
         List<Map> candidates = store.loadProjections().values().findAll { Map record ->
             if (record.status != 'current' || !(record.event instanceof Map) ||
-                record.event.id == target.id || comparable(record.event as Map) != wanted) return false
+                record.event.id == target.id || record.event.uid != target.uid ||
+                record.event.calendarName != target.calendarName) return false
             Map prior = store.loadSyncOperations()[record.operationId]
-            prior?.status == 'verified' && prior.intent.type == 'schedule-forward' &&
+            boolean committed = prior?.status == 'verified' &&
+                prior.intent.type in ['schedule-forward', 'projection-replacement'] &&
                 store.syncProjectionsCommitted(record.operationId as String) &&
                 prior.outcomes.values().any { it.state == 'verified' && it.evidence?.event == record.event }
+            if (!committed) return false
+            if (comparable(record.event as Map) == wanted) return true
+            ProjectionMetadata observed = ProjectionMetadata.read(ProjectionMetadata.eventFromMap(record.event as Map))
+            String expectedUpdated = metadata.value.members[0].taskUpdated
+            String observedUpdated = observed.value.members[0].taskUpdated
+            Map baseline = evidence.taskBaselines[taskId] as Map
+            // Only tolerate a stale bookkeeping timestamp on a proven successor. Fresh task
+            // preflight and exact live event/etag validation remain the caller's responsibility.
+            expectedUpdated && observedUpdated && baseline.updated_at == expectedUpdated &&
+                !Instant.parse(observedUpdated).isAfter(Instant.parse(expectedUpdated)) &&
+                comparable(record.event as Map, true) == comparable(ProjectionMetadata.eventMap(target), true)
         }.toList()
         if (candidates.size() > 1) throw new IllegalStateException('multiple verified successors require reconciliation')
         candidates ? ProjectionMetadata.eventFromMap(candidates[0].event as Map) : null
     }
 
-    private static Map comparable(Map event) {
+    private static Map comparable(Map event, boolean ignoreTaskUpdated = false) {
         Map result = new LinkedHashMap(event)
         result.remove('id'); result.remove('etag'); result.remove('lastModified')
+        if (ignoreTaskUpdated) {
+            ProjectionMetadata metadata = ProjectionMetadata.read(ProjectionMetadata.eventFromMap(event))
+            Map portable = new LinkedHashMap(metadata.value)
+            portable.members = metadata.value.members.collect { Map member ->
+                Map copy = new LinkedHashMap(member)
+                copy.remove('taskUpdated')
+                copy
+            }
+            String line = event.description.readLines().find { it.startsWith(ProjectionMetadata.PREFIX) }
+            result.description = event.description.replaceFirst('(?m)^' + java.util.regex.Pattern.quote(line),
+                ProjectionMetadata.PREFIX)
+            result.portableMembership = portable
+        }
         result
     }
 

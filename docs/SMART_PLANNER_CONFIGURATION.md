@@ -766,5 +766,11 @@ the complete applications directory with the other three state directories.
 | Missing, malformed, duplicate, moved, or unsupported marker | Preserve the raw description and stop writes until an explicit repair is reviewed. |
 | Recurrence removed | Stop lifecycle advancement and explicitly reconcile the task into ordinary non-recurring planning. |
 | `completed_count` jumps | Schedule only Todoist's current active occurrence; retain known history and review the reported unobserved gap. |
+| Marker is ahead of an older current Calendar occurrence but behind the live task | Sync can retain the old interval as history only from an exact, verified and committed source with intact native-advancement authority. A uniquely matching committed `schedule-forward` or `projection-replacement` successor can be reused without rewriting it; only an older task-update bookkeeping timestamp may differ. Changed rules, edited events and competing copies still stop recovery. |
 | Counter regression or incomplete recurrence tuple | Stop writes; capture provider state and investigate rather than rewriting authority. |
 | Todoist committed but Calendar failed, or response was ambiguous | Preserve receipts/state, re-read both providers, and resume only the same occurrence after postconditions are classified. |
+
+Forward sync checks for older current occurrences again after refreshing its task inventory, before
+creating a newer occurrence. Native completion between the two inventory reads therefore uses the
+same guarded history/replacement path. Conflicts still stop the cycle and retain its pending inbox;
+this does not enable per-task conflict isolation or reconstruct unobserved occurrence history.

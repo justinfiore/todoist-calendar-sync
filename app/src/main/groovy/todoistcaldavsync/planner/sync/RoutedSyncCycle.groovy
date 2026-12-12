@@ -185,8 +185,26 @@ final class RoutedSyncCycle {
         }
         if (!results.any { it.status in ['conflict', 'reverse_disabled'] }) {
             // A reverse edit/replacement may have changed task snapshots; never project the pre-write inventory.
-            if (!preview) tasks = todoist.fetchTasks().collect {
-                Task.fromTodoistMap(it, config.durationResolver, config.manualLabel, config.timezone)
+            if (!preview) {
+                tasks = todoist.fetchTasks().collect {
+                    Task.fromTodoistMap(it, config.durationResolver, config.manualLabel, config.timezone)
+                }
+                Map<String, Task> latest = tasks.collectEntries { [(it.id): it] }
+                // Native completion can happen between inventories. Retire its predecessor
+                // through normal guarded replacement before creating a newer current event.
+                store.loadProjections().values().findAll { it.status == 'current' }.each { Map record ->
+                    CalendarEvent previous = ProjectionMetadata.eventFromMap(record.event as Map)
+                    Map metadata = ProjectionMetadata.read(previous).value
+                    if (metadata.historical || !metadata.members.any { Map member ->
+                        Task task = latest[member.taskId]
+                        task != null && task.occurrenceIdentity().occurrenceKey() != member.occurrenceKey
+                    }) return
+                    CalendarEvent current = calendar.readResource(previous.calendarName, previous.id)
+                    Map result = current == null ? schedules.cancel(previous) :
+                        schedules.reconcile(current, tasks, config.calendarWritebackEnabled, false, evidence)
+                    results << result + [destination: previous.calendarName, resourceId: previous.id]
+                }
+                if (results.any { it.status in ['conflict', 'reverse_disabled'] }) return report('conflict', false, results)
             }
             tasks.each { Task task ->
                 if (preview && coverage.contains(task.occurrenceIdentity().occurrenceKey())) return
