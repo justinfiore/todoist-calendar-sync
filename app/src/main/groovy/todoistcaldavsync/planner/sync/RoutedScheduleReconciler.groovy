@@ -94,8 +94,11 @@ final class RoutedScheduleReconciler {
                 live.allDay || metadata.value.allDay || live.transparent != baseline.transparent ||
                 candidate.occurrenceIdentity().occurrenceKey() != saved.occurrenceKey ||
                 config.projectionDestination(candidate) != live.calendarName ||
-                candidate.todoistDue.snapshotMap().findAll { key, value -> !(key in ['date', 'instant']) } !=
-                    saved.due.findAll { key, value -> !(key in ['date', 'instant']) } ||
+                candidate.todoistDue.snapshotMap().findAll { key, value ->
+                    !(key in ['date', 'instant']) && (key != 'string' || candidate.todoistDue.recurring)
+                } != saved.due.findAll { key, value ->
+                    !(key in ['date', 'instant']) && (key != 'string' || candidate.todoistDue.recurring)
+                } ||
                 candidate.updatedAt == null || live.lastModified == null || saved.taskUpdated == null ||
                 baseline.lastModified == null || candidate.updatedAt == live.lastModified ||
                 !candidate.updatedAt.isAfter(Instant.parse(saved.taskUpdated.toString())) ||

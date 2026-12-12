@@ -2079,9 +2079,11 @@ class ProjectionMembershipE2ESpec extends Specification {
         given:
         allowTaskWrites = true
         if (recurring) tasks.a.due += [is_recurring: true, string: 'every day at 9am', lang: 'en', timezone: 'UTC']
+        else tasks.a.due += [string: 'Nov 24 9 AM', lang: 'en', timezone: 'UTC']
         events.clear()
         sync().project(normalize(tasks.a))
         tasks.a.due.date = moved ? '2026-11-24T20:00:00Z' : '2026-11-24T09:00:00Z'
+        if (!recurring && moved) tasks.a.due.string = 'Nov 24 8 PM'
         tasks.a.duration.amount = taskMinutes
         tasks.a.updated_at = todoistWins ? '2026-11-24T17:00:00Z' : '2026-11-24T15:00:00Z'
         Map edited = events.values().first()

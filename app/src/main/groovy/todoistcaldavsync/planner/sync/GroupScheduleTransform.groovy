@@ -50,8 +50,11 @@ final class GroupScheduleTransform {
                 if (task.occurrenceIdentity().occurrenceKey() != member.occurrenceKey ||
                     task.todoistDue == null || task.allDayDue ||
                     (scheduleChanged && (tasks.size() != 1 ||
-                        task.todoistDue.snapshotMap().findAll { key, value -> !(key in ['date', 'instant']) } !=
-                            member.due.findAll { key, value -> !(key in ['date', 'instant']) } ||
+                        task.todoistDue.snapshotMap().findAll { key, value ->
+                            !(key in ['date', 'instant']) && (key != 'string' || task.todoistDue.recurring)
+                        } != member.due.findAll { key, value ->
+                            !(key in ['date', 'instant']) && (key != 'string' || task.todoistDue.recurring)
+                        } ||
                         task.updatedAt == null || member.taskUpdated == null ||
                         !task.updatedAt.isAfter(Instant.parse(member.taskUpdated.toString())))) ||
                     config.projectionDestination(task) != edited.calendarName ||

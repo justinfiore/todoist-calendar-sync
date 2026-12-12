@@ -264,6 +264,8 @@ and duration**. The task must retain the same occurrence, Due semantics/recurren
 destination, and the local/portable membership baseline must agree. Both timestamps must advance
 their saved baselines. Missing/equal timestamps, groups, all-day changes, free/busy conversions and
 pending writes still require review. Calendar-winning writes require reverse writeback enablement.
+Non-recurring Due wording may change with a date/time move; it is descriptive text, not a recurrence
+rule. Recurring Due wording and the other protected Due fields must still match exactly.
 Existing journals, fresh task preflight, conditional event writes and readback verification still
 apply; restart resumes the saved intent rather than choosing again after sync changes timestamps.
 These are whole-object modification times: a later unrelated title, label or metadata edit can
