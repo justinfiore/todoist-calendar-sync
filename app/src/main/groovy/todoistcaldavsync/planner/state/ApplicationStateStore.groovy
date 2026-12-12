@@ -39,6 +39,7 @@ class ApplicationStateStore {
     private final Path directory
     private final Runnable beforeMoveHook
     private final ThreadLocal<Boolean> mutationHeld = ThreadLocal.withInitial { false }
+    private final ThreadLocal<Map> mutationReads = new ThreadLocal<>()
 
     /**
      * Process-wide mutex registry keyed by absolute lock-file path (cross-instance same JVM).
@@ -77,13 +78,15 @@ class ApplicationStateStore {
     Path projectionsPath() { directory.resolve('projections.json') }
 
     Map<String, Map> loadProjections() {
-        withStoreLock { immutableJson(loadProjectionsUnlocked()) }
+        withStoreLock { readSnapshot('projections') { immutableJson(loadProjectionsUnlocked()) } }
     }
 
     boolean syncProjectionsCommitted(String operationId) {
         withStoreLock {
-            loadProjectionsUnlocked()
-            committedProjectionOperationsUnlocked().contains(operationId)
+            readSnapshot('committedOperations') {
+                loadProjectionsUnlocked()
+                Collections.unmodifiableSet(new HashSet(committedProjectionOperationsUnlocked()))
+            }.contains(operationId)
         }
     }
 
@@ -328,7 +331,7 @@ class ApplicationStateStore {
     }
 
     Map<String, Map> loadSyncOperations() {
-        withStoreLock { immutableJson(loadSyncOperationsUnlocked()) }
+        withStoreLock { readSnapshot('operations') { immutableJson(loadSyncOperationsUnlocked()) } }
     }
 
     /** Hold across live preflight, mutation and verification; a second writer fails, not waits. */
@@ -347,9 +350,18 @@ class ApplicationStateStore {
             }
             if (lock == null) throw new IllegalStateException('another planner writer owns this application state')
             mutationHeld.set(true)
+            mutationReads.set([:])
             try { action.call() }
-            finally { mutationHeld.remove(); lock.release() }
+            finally { mutationReads.remove(); mutationHeld.remove(); lock.release() }
         }
+    }
+
+    /** Only the exclusive writer lease may reuse validated reads; writes invalidate them before replacement. */
+    private <T> T readSnapshot(String name, Closure<T> loader) {
+        Map reads = mutationReads.get()
+        if (reads == null) return loader.call()
+        if (!reads.containsKey(name)) reads[name] = loader.call()
+        reads[name]
     }
 
     private Map loadSyncOperationsUnlocked() {
@@ -804,6 +816,7 @@ class ApplicationStateStore {
     }
 
     private void atomicWriteJsonUnlocked(Path target, String json) {
+        if (target == projectionsPath() || target == syncOperationsPath()) mutationReads.get()?.clear()
         Path temp = null
         try {
             String stem = target.fileName.toString().replaceAll(/[^A-Za-z0-9._-]/, '_')

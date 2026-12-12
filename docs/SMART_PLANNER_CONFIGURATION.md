@@ -286,6 +286,18 @@ Corrupt state fails closed rather than being silently cleared. The projection fi
 retains verified-operation commit receipts so restart can finish a crash between remote verification
 and local membership commit without replaying older revisions.
 
+Google incremental sync reuses verified local events only when neither the Calendar change feed
+nor the current Todoist schedule reports a change. Task schedule changes force a fresh Calendar
+read, preserving human title/description edits even after their feed entries were consumed.
+Bootstrap, expired cursors and hourly full-resource audits also force fresh reads; other Calendar
+providers retain full reads. Audits advance only after successful reconciliation. Actual writes
+still require fresh preflight, conditional updates and verification.
+
+Validated immutable projection/journal reads are reused only within one exclusive writer lease.
+Projection/journal writes invalidate these snapshots, and releasing the lease discards them.
+Empty recurrence lifecycle polls skip routed reconciliation; nonempty batches, including replayed
+items, must reconcile schedules and pass the mutation guard before processing under the same lease.
+
 Exit status is 0 for successful/preview reconciliation, 1 for visible conflicts/pending recovery or
 provider failure, and 2 for invalid configuration/arguments. A cancelled event suppresses immediate
 recreation. Conflicts show the resource/destination and reason; inspect both live schedules and the

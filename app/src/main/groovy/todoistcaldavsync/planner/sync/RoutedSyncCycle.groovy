@@ -10,6 +10,7 @@ import todoistcaldavsync.planner.state.ApplicationStateStore
 import todoistcaldavsync.planner.migration.MigrationState
 import todoistcaldavsync.planner.writeback.CalendarWritebackStore
 
+import java.time.Duration
 import java.time.Instant
 
 /** Independent mirroring boundary. Feed checkpoints include a durable replay inbox, not just cursors. */
@@ -64,6 +65,8 @@ final class RoutedSyncCycle {
             state.pendingDeleted.each { if (!(it instanceof Map) || !it.id || !it.uid) throw new IllegalStateException('invalid cancellation inbox') }
         }
         Map<String, Map> staged = [:]
+        Instant auditAt = Instant.now()
+        Map<String, Boolean> audits = [:]
         // No cross-destination write can start unless every managed feed has been read successfully.
         config.routing.destinations.each { String destination ->
             Map previous = persisted.calendars[destination] ?: [pendingEvents: [], pendingDeleted: []]
@@ -93,6 +96,9 @@ final class RoutedSyncCycle {
             }
             page.deleted.each { Map tombstone -> deleted[tombstone.id] = tombstone; byId.remove(tombstone.id) }
             staged[destination] = page.state + [pendingEvents: byId.values().toList(), pendingDeleted: deleted.values().toList()]
+            Instant lastAudit = previous.lastFullAuditAt ? Instant.parse(previous.lastFullAuditAt.toString()) : null
+            audits[destination] = !google || bootstrap || lastAudit == null || lastAudit.isAfter(auditAt) ||
+                !lastAudit.isAfter(auditAt.minus(Duration.ofHours(1)))
             // The final bootstrap page replaces progress with a cursor and replay evidence atomically.
             if (bootstrap && !preview) feeds.saveCalendar(destination, staged[destination])
         }
@@ -140,10 +146,16 @@ final class RoutedSyncCycle {
         }
         Map records = store.loadProjections()
         Map<String, CalendarEvent> candidates = [:]
+        Set<String> changedResources = [] as Set
         staged.each { String destination, Map state ->
-            state.pendingEvents.each { Map event -> candidates[destination + '\u0000' + event.id] = ProjectionMetadata.eventFromMap(event) }
+            state.pendingEvents.each { Map event ->
+                String key = destination + '\u0000' + event.id
+                changedResources.add(key)
+                candidates[key] = ProjectionMetadata.eventFromMap(event)
+            }
             state.pendingDeleted.each { Map tombstone ->
                 String key = destination + '\u0000' + tombstone.id
+                changedResources.add(key)
                 if (!records.containsKey(key)) results << [status: 'conflict', reason: 'cancellation has no verified membership baseline', destination: destination, resourceId: tombstone.id]
             }
         }
@@ -154,7 +166,12 @@ final class RoutedSyncCycle {
         Set<String> coverage = [] as Set
         // Discover/adopt all existing groups before creating individuals; malformed/duplicate groups freeze creation.
         candidates.each { String key, CalendarEvent candidate ->
-            CalendarEvent current = calendar.readResource(candidate.calendarName, candidate.id)
+            // A complete Google delta feed confirms unchanged verified resources. Changed resources,
+            // bootstrap/recovery and hourly audits still read live; every actual write retains its preflight.
+            boolean unchanged = !audits[candidate.calendarName] && records[key]?.status == 'current' &&
+                !changedResources.contains(key) &&
+                !schedules.taskScheduleChanged(ProjectionMetadata.read(candidate), tasks, candidate.calendarName)
+            CalendarEvent current = unchanged ? candidate : calendar.readResource(candidate.calendarName, candidate.id)
             if (records[key]?.status in ['retired', 'cancelled']) {
                 if (current != null) results << [status: 'conflict', reason: 'retired/cancelled resource reappeared; review required',
                     destination: candidate.calendarName, resourceId: candidate.id]
@@ -211,7 +228,10 @@ final class RoutedSyncCycle {
                 results << schedules.project(task, preview)
             }
             if (!preview) {
-                staged.each { String destination, Map state -> feeds.saveCalendar(destination, state + [pendingEvents: [], pendingDeleted: []]) }
+                staged.each { String destination, Map state ->
+                    feeds.saveCalendar(destination, state + [pendingEvents: [], pendingDeleted: []] +
+                        (audits[destination] ? [lastFullAuditAt: auditAt.toString()] : [:]))
+                }
                 items.load().pendingItems.each { items.acknowledge(it.id.toString()) }
             }
         }

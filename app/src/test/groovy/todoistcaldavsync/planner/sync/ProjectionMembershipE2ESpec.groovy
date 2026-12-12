@@ -57,6 +57,7 @@ class ProjectionMembershipE2ESpec extends Specification {
     List<Map> feedItems = []
     List<String> itemCursors = []
     String unavailableDestination
+    boolean omitCalendarDelta
     Closure afterCreate
     Closure beforeInventoryRead
     ProjectionCalendarGateway calendar
@@ -145,6 +146,7 @@ class ProjectionMembershipE2ESpec extends Specification {
                     it.destination == destination && (iCalUid == null || it.iCalUID == iCalUid) &&
                         (uid == null || 'plannerUid=' + it.extendedProperties?.private?.plannerUid == uid)
                 }.toList()
+                if (omitCalendarDelta && request.queryParameter('syncToken').isPresent()) matches = []
                 return okJson(JsonOutput.toJson([items: matches, nextSyncToken: 'calendar-token'])).build()
             }
             String key = destination + ':' + (parts.size() > 5 ? parts[5] : '')
@@ -294,6 +296,76 @@ class ProjectionMembershipE2ESpec extends Specification {
             delays << unit.toMillis(delay)
             super.schedule({ } as Runnable, 1L, TimeUnit.DAYS)
         }
+    }
+
+    def 'Google delta sync avoids unchanged resource reads but refreshes changed resources and full audits'() {
+        given:
+        assert cliSync().code == 0
+        omitCalendarDelta = true
+        server.resetRequests()
+
+        when:
+        Map quiet = cliSync()
+
+        then:
+        quiet.code == 0
+        quiet.result.status == 'synchronized'
+        server.verify(0, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/work/events/' + source.id)))
+        mutations.empty
+        taskWrites.empty
+
+        when:
+        events.values().first().start.dateTime = '2026-11-24T10:00:00Z'
+        events.values().first().end.dateTime = '2026-11-24T11:45:00Z'
+        events.values().first().updated = '2026-11-24T16:00:00Z'
+        events.values().first().etag = '"human"'
+        if (trigger == 'changed feed') omitCalendarDelta = false
+        else {
+            def feeds = new todoistcaldavsync.planner.writeback.CalendarWritebackStore(directory.resolve('sync'))
+            Map state = feeds.load().calendars.Work as Map
+            feeds.saveCalendar('Work', trigger == 'expired audit' ?
+                state + [lastFullAuditAt: '2000-01-01T00:00:00Z'] : state + [cursor: null])
+        }
+        server.resetRequests()
+        Map checked = cliSync()
+
+        then:
+        checked.code == 1
+        checked.result.results.any { it.status == 'reverse_disabled' }
+        server.verify(1, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/work/events/' + source.id)))
+        mutations.empty
+        taskWrites.empty
+
+        where:
+        trigger << ['changed feed', 'expired audit', 'cursor reset']
+    }
+
+    def 'Todoist schedule edit refreshes Calendar human fields even after its delta was consumed'() {
+        given:
+        tasks.remove('b')
+        tasks.remove('c')
+        initializeSource()
+        assert cliSync().code == 0
+        events['work:' + source.id].summary = 'Human title'
+        events['work:' + source.id].description = events['work:' + source.id].description.replace('Calendar note', 'Edited note')
+        events['work:' + source.id].etag = '"human-note"'
+        events['work:' + source.id].updated = '2026-11-24T16:00:00Z'
+        assert cliSync().code == 0
+        omitCalendarDelta = true
+        tasks.a.due.date = '2026-11-24T12:00:00Z'
+        tasks.a.updated_at = '2026-11-24T17:00:00Z'
+        server.resetRequests()
+
+        when:
+        Map moved = cliSync()
+
+        then:
+        moved.code == 0
+        moved.result.status == 'synchronized'
+        events.values().first().start.dateTime == '2026-11-24T12:00:00Z'
+        events.values().first().summary == 'Human title'
+        events.values().first().description.contains('Edited note')
+        server.findAll(getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/work/events/' + source.id))).size() > 0
     }
 
     def 'daemon E2E sync cadence works without planning schedules and exposes outage backoff and separate authorities'() {

@@ -22,11 +22,11 @@ final class TodoistItemsPoller {
         this.gateway = gateway; this.store = store; this.processor = processor
     }
 
-    PollResult poll() {
+    PollResult poll(Closure beforeDrain = null) {
         ItemsSyncState current
         try { current = store.load() }
         catch (IllegalStateException ignored) { store.reset(); current = ItemsSyncState.bootstrap() }
-        if (current.pendingItems) return drain(current)
+        if (current.pendingItems) return drain(current, beforeDrain)
 
         TodoistSyncPage page
         try {
@@ -40,12 +40,12 @@ final class TodoistItemsPoller {
             return new PollResult(false, false, 0, 'transient_backoff')
         }
         store.checkpoint(page)
-        PollResult drained = drain(store.load())
+        PollResult drained = drain(store.load(), beforeDrain)
         if (page.fullSync) {
             TodoistSyncPage followup = fetch(page.syncToken)
             if (followup == null) return drained
             store.checkpoint(followup)
-            PollResult incremental = drain(store.load())
+            PollResult incremental = drain(store.load(), beforeDrain)
             return new PollResult(incremental.success, false,
                 drained.processed + incremental.processed,
                 incremental.processed == 0 ? 'bootstrap_caught_up' : 'bootstrap_and_incremental')
@@ -62,7 +62,8 @@ final class TodoistItemsPoller {
         }
     }
 
-    private PollResult drain(ItemsSyncState state) {
+    private PollResult drain(ItemsSyncState state, Closure beforeDrain) {
+        if (state.pendingItems) beforeDrain?.call()
         int processed = 0
         for (Map item : state.pendingItems) {
             processor.call(Collections.unmodifiableMap(new LinkedHashMap(item)))

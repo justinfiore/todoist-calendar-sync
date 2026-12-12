@@ -190,6 +190,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
     PollResult pollTodoistItems() {
         if (itemsPoller == null) throw new IllegalStateException('recurrence lifecycle is disabled')
         applicationState.withMutationLock {
+            new MigrationState(applicationState.directory).requireAuthority('planning')
             applicationState.loadSyncOperations().values().findAll {
                 it.intent.type == 'native-edit-adoption' &&
                     (it.status != 'verified' || !applicationState.syncProjectionsCommitted(it.id.toString()))
@@ -197,11 +198,15 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                 new todoistcaldavsync.planner.recurrence.NativeEditAdoption(plannerConfig, applicationState,
                     todoistRead as TodoistLifecycleGateway).resume(pending.id.toString())
             }
-            if (plannerConfig.routing != null && integrationConfig.sync.enabled == true) {
-                Map result = syncSchedules(clock.get(), clock.get().plusSeconds(86400))
-                if (result.status != 'synchronized') throw new IllegalStateException('resolve routed sync conflicts before lifecycle mutation')
+            itemsPoller.poll {
+                if (plannerConfig.routing != null && integrationConfig.sync.enabled == true) {
+                    Map result = syncSchedules(clock.get(), clock.get().plusSeconds(86400))
+                    if (result.status != 'synchronized') throw new IllegalStateException('resolve routed sync conflicts before lifecycle mutation')
+                }
+                // Empty polls need no schedule scan. A nonempty durable batch must pass the
+                // existing mutation guard before its processor runs under this same writer lease.
+                withReconciledMutation { null }
             }
-            withReconciledMutation { itemsPoller.poll() }
         }
     }
 

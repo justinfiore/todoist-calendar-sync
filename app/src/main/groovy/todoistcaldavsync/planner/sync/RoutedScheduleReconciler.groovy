@@ -64,13 +64,7 @@ final class RoutedScheduleReconciler {
             return conflict('portable and local membership baselines disagree')
         }
         List<Task> tasks = ids.collect { id -> inventory.find { it.id == id } }
-        boolean taskChanged = metadata.value.members.withIndex().any { Map member, int index ->
-            Task task = tasks[index]
-            task == null || task.occurrenceIdentity().occurrenceKey() != member.occurrenceKey ||
-                task.todoistDue?.snapshotMap() != member.due || task.nativeDuration?.toMinutes() != member.nativeMinutes ||
-                task.effectiveDuration.toMinutes() != member.effectiveMinutes ||
-                config.projectionDestination(task) != live.calendarName
-        }
+        boolean taskChanged = taskScheduleChanged(metadata, inventory, live.calendarName)
         boolean calendarChanged = live.start.toString() != metadata.value.members[0].start ||
             live.end.toString() != metadata.value.members[-1].end || live.allDay != metadata.value.allDay ||
             (metadata.value.schemaVersion == 2 && live.transparent != metadata.isDateMarker())
@@ -138,6 +132,16 @@ final class RoutedScheduleReconciler {
             description: next.description(ProjectionMetadata.humanDescription(live), live.uid, 'sync')])
         if (preview) return [status: 'preview_forward', event: ProjectionMetadata.eventMap(target)]
         forward(live, target, [task])
+    }
+
+    boolean taskScheduleChanged(ProjectionMetadata metadata, List<Task> inventory, String destination) {
+        metadata.value.members.any { Map member ->
+            Task task = inventory.find { it.id == member.taskId }
+            task == null || task.occurrenceIdentity().occurrenceKey() != member.occurrenceKey ||
+                task.todoistDue?.snapshotMap() != member.due || task.nativeDuration?.toMinutes() != member.nativeMinutes ||
+                task.effectiveDuration.toMinutes() != member.effectiveMinutes ||
+                config.projectionDestination(task) != destination
+        }
     }
 
     /** Exact cancellation receipts survive restart and suppress immediate creation loops. */

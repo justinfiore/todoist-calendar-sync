@@ -896,6 +896,43 @@ class RecurrenceLifecycleSpec extends Specification {
         pool.shutdownNow()
     }
 
+    def 'items poller guards nonempty batches before processing and retains rejected evidence'() {
+        given:
+        def dir = Files.createTempDirectory('items-batch-guard')
+        def store = new ItemsSyncStateStore(dir)
+        store.checkpoint(new TodoistSyncPage('next', false, null, [[id: 'a']]))
+        List<String> processed = []
+        boolean permitted = false
+        TodoistLifecycleGateway gateway = [syncItems: { String token ->
+            new TodoistSyncPage('empty', false, null, [])
+        }] as TodoistLifecycleGateway
+        def poller = new TodoistItemsPoller(gateway, store, { Map item ->
+            assert permitted
+            processed << item.id
+        })
+
+        when:
+        poller.poll { throw new IllegalStateException('schedule conflict') }
+
+        then:
+        thrown(IllegalStateException)
+        processed.empty
+        store.load().pendingItems*.id == ['a']
+
+        when:
+        def replay = poller.poll { permitted = true }
+        def empty = poller.poll { throw new AssertionError('empty poll must not reconcile schedules') }
+
+        then:
+        replay.processed == 1
+        processed == ['a']
+        empty.status == 'empty'
+        store.load().pendingItems.empty
+
+        cleanup:
+        dir.toFile().deleteDir()
+    }
+
     def "items poller replays a staged delta after processor failure without refetching"() {
         given:
         def dir = Files.createTempDirectory('items-poller-replay')

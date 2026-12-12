@@ -149,6 +149,38 @@ class ApplicationStateStoreSpec extends Specification {
         second.withMutationLock { 'released' } == 'released'
     }
 
+    def 'mutation lease reads observe every journal and membership write and refresh after release'() {
+        given:
+        def store = new ApplicationStateStore(dir)
+        CalendarEvent event = projection()
+        String key = 'calendar:Work:resource'
+
+        expect:
+        store.withMutationLock {
+            assert store.loadSyncOperations().isEmpty()
+            assert store.loadProjections().isEmpty()
+            assert !store.syncProjectionsCommitted('op')
+            store.beginSyncOperation('op', [taskIds: ['a'], resources: [
+                (key): [action: 'create', event: ProjectionMetadata.eventMap(event)]]])
+            assert store.loadSyncOperations().op.status == 'pending'
+            store.checkpointSyncResource('op', key, 'verified', [event: ProjectionMetadata.eventMap(event)])
+            assert store.loadSyncOperations().op.status == 'verified'
+            store.commitSyncProjections('op')
+            assert store.syncProjectionsCommitted('op')
+            assert store.loadProjections().values().first().status == 'current'
+            store.cancelProjection(event)
+            assert store.loadProjections().values().first().status == 'cancelled'
+            true
+        }
+
+        when: 'a new lease must validate state again rather than retaining an old snapshot'
+        Files.writeString(store.projectionsPath(), '{"schemaVersion":999,"records":{}}')
+        store.withMutationLock { store.loadProjections() }
+
+        then:
+        thrown(PlanStoreException)
+    }
+
     def "save and load mappings round-trip with schema version"() {
         given:
         def store = new ApplicationStateStore(dir)
