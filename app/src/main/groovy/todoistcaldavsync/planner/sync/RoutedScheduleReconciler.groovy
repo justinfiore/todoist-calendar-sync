@@ -84,12 +84,31 @@ final class RoutedScheduleReconciler {
             }
             return [status: preview ? 'preview_recover' : 'recovered']
         }
-        if (taskChanged && calendarChanged) return conflict('both schedules changed since verified baseline')
+        boolean todoistWinsConflict = false
+        if (taskChanged && calendarChanged) {
+            Task candidate = tasks.size() == 1 ? tasks[0] : null
+            Map saved = metadata.value.members[0]
+            CalendarEvent baseline = ProjectionMetadata.eventFromMap(record.event as Map)
+            // Whole-object timestamps arbitrate time/duration edits only, never recurrence or ownership changes.
+            if (candidate == null || candidate.todoistDue == null || candidate.allDayDue ||
+                live.allDay || metadata.value.allDay || live.transparent != baseline.transparent ||
+                candidate.occurrenceIdentity().occurrenceKey() != saved.occurrenceKey ||
+                config.projectionDestination(candidate) != live.calendarName ||
+                candidate.todoistDue.snapshotMap().findAll { key, value -> !(key in ['date', 'instant']) } !=
+                    saved.due.findAll { key, value -> !(key in ['date', 'instant']) } ||
+                candidate.updatedAt == null || live.lastModified == null || saved.taskUpdated == null ||
+                baseline.lastModified == null || candidate.updatedAt == live.lastModified ||
+                !candidate.updatedAt.isAfter(Instant.parse(saved.taskUpdated.toString())) ||
+                !live.lastModified.isAfter(baseline.lastModified)) {
+                return conflict('both schedules changed outside safe singleton timestamp resolution')
+            }
+            todoistWinsConflict = candidate.updatedAt.isAfter(live.lastModified)
+        }
         if (!taskChanged && !calendarChanged) return [status: 'unchanged']
         if (metadata.value.schemaVersion == 1 && metadata.value.allDay) {
             return conflict('legacy date-only projection requires reviewed representation upgrade before reconciliation')
         }
-        if (calendarChanged) {
+        if (calendarChanged && !todoistWinsConflict) {
             if (!reverseEnabled) return [status: 'reverse_disabled']
             if (live.allDay != metadata.value.allDay || live.allDay) return conflict('date-only calendar conversion/edit requires explicit review')
             if (preview) return [status: 'preview_reverse', event: ProjectionMetadata.eventMap(live)]

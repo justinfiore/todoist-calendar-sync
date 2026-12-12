@@ -2075,7 +2075,122 @@ class ProjectionMembershipE2ESpec extends Specification {
         taskWrites.empty
     }
 
-    def 'provider E2E competing edits cancellation and lost-state disagreements never choose a winner'() {
+    def 'provider E2E latest singleton edit wins time and duration and survives ambiguous writes'() {
+        given:
+        allowTaskWrites = true
+        if (recurring) tasks.a.due += [is_recurring: true, string: 'every day at 9am', lang: 'en', timezone: 'UTC']
+        events.clear()
+        sync().project(normalize(tasks.a))
+        tasks.a.due.date = moved ? '2026-11-24T20:00:00Z' : '2026-11-24T09:00:00Z'
+        tasks.a.duration.amount = taskMinutes
+        tasks.a.updated_at = todoistWins ? '2026-11-24T17:00:00Z' : '2026-11-24T15:00:00Z'
+        Map edited = events.values().first()
+        edited.start.dateTime = moved ? '2026-11-24T12:00:00Z' : '2026-11-24T09:00:00Z'
+        edited.end.dateTime = Instant.parse(edited.start.dateTime).plusSeconds(calendarMinutes * 60L).toString()
+        edited.updated = '2026-11-24T16:00:00Z'
+        edited.etag = '"human"'
+        if (interrupt) {
+            if (todoistWins) interruptUpgrade = true
+            else interruptDurationTask = 'a'
+        }
+
+        when: 'preview does not arbitrate by writing either provider'
+        Map preview = sync().reconcile(liveEvents().first(), [normalize(tasks.a)], true, true)
+
+        then:
+        preview.status == (todoistWins ? 'preview_forward' : 'preview_reverse')
+        mutations.size() == 1
+        taskWrites.empty
+
+        when:
+        Map result = null
+        Throwable failure = null
+        try { result = sync().reconcile(liveEvents().first(), [normalize(tasks.a)], true) }
+        catch (Throwable e) { failure = e }
+
+        then:
+        (failure != null) == interrupt
+
+        when: 'restart reconciles the saved intent rather than picking a different winner'
+        if (interrupt) {
+            Map pending = store.loadSyncOperations().values().find { it.status != 'verified' }
+            result = pending.intent.type == 'schedule-forward' ? sync().resume(pending.id) :
+                new GroupScheduleTransform(new ApplicationStateStore(directory), calendar, todoist, config).resume(pending.id)
+        }
+        Task observed = normalize(tasks.a)
+        CalendarEvent event = liveEvents().first()
+        Instant expectedStart = Instant.parse(!moved ? '2026-11-24T09:00:00Z' :
+            todoistWins ? '2026-11-24T20:00:00Z' : '2026-11-24T12:00:00Z')
+        int expectedMinutes = todoistWins ? taskMinutes : calendarMinutes
+
+        then:
+        result.status == 'verified'
+        observed.dueTime == expectedStart
+        observed.nativeDuration.toMinutes() == expectedMinutes
+        event.start == expectedStart
+        event.end == expectedStart.plusSeconds(expectedMinutes * 60L)
+        observed.completedCount == 0
+        observed.deadlineDate.toString() == '2026-12-01'
+        observed.description == 'Human note'
+        !recurring || observed.todoistDue.string == 'every day at 9am'
+        mutations.size() == 2
+        taskWrites.size() == (todoistWins ? 0 : moved ? 2 : 1)
+        store.loadSyncOperations().values().every { it.status == 'verified' }
+        sync().reconcile(event, [observed], true).status == 'unchanged'
+
+        where:
+        todoistWins | taskMinutes | calendarMinutes | recurring | interrupt | moved
+        true        | 45          | 80              | false     | false     | true
+        false       | 45          | 80              | false     | false     | true
+        false       | 45          | 30              | true      | false     | true
+        true        | 30          | 80              | true      | false     | true
+        true        | 45          | 80              | false     | true      | true
+        false       | 45          | 30              | false     | true      | true
+        true        | 45          | 80              | false     | false     | false
+        false       | 45          | 80              | false     | false     | false
+    }
+
+    def 'provider E2E competing singleton edits retain guards against unsafe authority changes'() {
+        given:
+        tasks.a.due += [is_recurring: true, string: 'every day at 9am', lang: 'en', timezone: 'UTC']
+        if (unsafeChange == 'group') {
+            initializeSource()
+            store.commitProjections([source])
+        } else {
+            events.clear()
+            sync().project(normalize(tasks.a))
+        }
+        tasks.a.due.date = '2026-11-24T20:00:00Z'
+        tasks.a.updated_at = '2026-11-24T15:00:00Z'
+        Map edited = events.values().first()
+        edited.start.dateTime = '2026-11-24T12:00:00Z'
+        edited.end.dateTime = '2026-11-24T12:50:00Z'
+        edited.updated = '2026-11-24T16:00:00Z'
+        edited.etag = '"human"'
+        switch (unsafeChange) {
+            case 'recurrence': tasks.a.due.string = 'every week'; break
+            case 'occurrence': tasks.a.completed_count = 1; break
+            case 'route': tasks.a.labels = ['family']; break
+            case 'missing timestamp': tasks.a.updated_at = null; break
+            case 'old task timestamp': tasks.a.updated_at = '2026-11-24T09:00:00Z'; break
+            case 'old calendar timestamp': edited.updated = '2026-11-24T12:00:00Z'; break
+            case 'free/busy': edited.transparency = 'transparent'; break
+        }
+
+        when:
+        Map result = sync().reconcile(liveEvents().first(), tasks.values().collect { normalize(it) }, true)
+
+        then:
+        result.status == 'conflict'
+        mutations.size() == (unsafeChange == 'group' ? 0 : 1)
+        taskWrites.empty
+
+        where:
+        unsafeChange << ['recurrence', 'occurrence', 'route', 'missing timestamp', 'old task timestamp',
+            'old calendar timestamp', 'free/busy', 'group']
+    }
+
+    def 'provider E2E tied edits cancellation and lost-state disagreements never choose a winner'() {
         given:
         events.clear()
         sync().project(normalize(tasks.a))
@@ -2086,7 +2201,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         events.values().first().updated = '2026-11-24T16:00:00Z'
         events.values().first().etag = '"human"'
         tasks.a.due = [date: '2026-11-24T20:00:00Z']
-        tasks.a.updated_at = '2026-11-24T17:00:00Z'
+        tasks.a.updated_at = '2026-11-24T16:00:00Z'
         Map result = sync().reconcile(liveEvents().first(), [normalize(tasks.a)], true)
 
         then:

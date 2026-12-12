@@ -258,6 +258,17 @@ writeback retains its due-only behavior outside routed mode. Standalone `capacit
 sync-preview remain read-only even when daemon sync is enabled; proposal-only is **not** read-only
 when independent sync or lifecycle writes are enabled.
 
+If both providers changed a single timed task's schedule since its verified projection, sync uses
+the strictly later Todoist `updated_at` or Calendar `updated` timestamp to choose **both start time
+and duration**. The task must retain the same occurrence, Due semantics/recurrence tuple and routed
+destination, and the local/portable membership baseline must agree. Both timestamps must advance
+their saved baselines. Missing/equal timestamps, groups, all-day changes, free/busy conversions and
+pending writes still require review. Calendar-winning writes require reverse writeback enablement.
+Existing journals, fresh task preflight, conditional event writes and readback verification still
+apply; restart resumes the saved intent rather than choosing again after sync changes timestamps.
+These are whole-object modification times: a later unrelated title, label or metadata edit can
+make that provider's older schedule win. This policy deliberately accepts that limitation.
+
 The daemon can use `planning_runs: []` when sync is enabled; its existing configured Slack control
 surface is still required. Sync runs independently at the configured interval, serializes with
 other mutation work, and exposes forward/reverse/lifecycle/planning authorities in status. Provider

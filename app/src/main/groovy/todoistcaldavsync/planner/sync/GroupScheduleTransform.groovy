@@ -44,14 +44,29 @@ final class GroupScheduleTransform {
             }
             baseline.value.members.each { Map member ->
                 Task task = byId[member.taskId]
-                if (task.occurrenceIdentity().occurrenceKey() != member.occurrenceKey ||
-                    task.todoistDue?.snapshotMap() != member.due || task.allDayDue ||
+                boolean scheduleChanged = task.todoistDue?.snapshotMap() != member.due ||
                     task.nativeDuration?.toMinutes() != member.nativeMinutes ||
-                    task.effectiveDuration != Duration.ofMinutes(member.effectiveMinutes as long) ||
+                    task.effectiveDuration != Duration.ofMinutes(member.effectiveMinutes as long)
+                if (task.occurrenceIdentity().occurrenceKey() != member.occurrenceKey ||
+                    task.todoistDue == null || task.allDayDue ||
+                    (scheduleChanged && (tasks.size() != 1 ||
+                        task.todoistDue.snapshotMap().findAll { key, value -> !(key in ['date', 'instant']) } !=
+                            member.due.findAll { key, value -> !(key in ['date', 'instant']) } ||
+                        task.updatedAt == null || member.taskUpdated == null ||
+                        !task.updatedAt.isAfter(Instant.parse(member.taskUpdated.toString())))) ||
                     config.projectionDestination(task) != edited.calendarName ||
                     task.updatedAt == null || member.taskUpdated == null || edited.lastModified == null ||
                     !edited.lastModified.isAfter(task.updatedAt)) {
                     throw new IllegalStateException('Member schedule/occurrence/route changed or timestamps are unsafe')
+                }
+                if (scheduleChanged) {
+                    Map record = store.loadProjections()[ApplicationStateStore.projectionKey(edited)]
+                    CalendarEvent verified = record == null ? null : ProjectionMetadata.eventFromMap(record.event as Map)
+                    if (record?.status != 'current' || ProjectionMetadata.read(verified).value != baseline.value ||
+                        verified.lastModified == null || !edited.lastModified.isAfter(verified.lastModified) ||
+                        edited.transparent != verified.transparent) {
+                        throw new IllegalStateException('Competing singleton edits require an intact verified baseline')
+                    }
                 }
                 writer.preflight(task)
             }
@@ -63,7 +78,8 @@ final class GroupScheduleTransform {
                 resources['task:' + member.taskId + ':due'] = [action: 'due', taskId: member.taskId,
                     start: member.start, commandId: UUID.randomUUID().toString()]
                 resources['task:' + member.taskId + ':duration'] = [action: 'duration', taskId: member.taskId,
-                    minutes: resize ? member.minutes : null, commandId: UUID.randomUUID().toString()]
+                    minutes: resize || byId[member.taskId].effectiveDuration != Duration.ofMinutes(member.minutes as long) ?
+                        member.minutes : null, commandId: UUID.randomUUID().toString()]
             }
             resources[ProjectionReplacementService.key(edited)] = [action: 'calendar', revision: baseline.value.revision + 1]
             String id = UUID.randomUUID().toString()
