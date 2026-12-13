@@ -2,6 +2,7 @@ package todoistcaldavsync.planner.state
 
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
@@ -81,11 +82,11 @@ final class ConversationStore {
         updateClaim(eventId, true, at)
     }
 
-    void releaseEvent(String eventId) {
-        updateClaim(eventId, false, null)
+    void releaseEvent(String eventId, Long retryGeneration = null, String waitingRun = null) {
+        updateClaim(eventId, false, null, retryGeneration, waitingRun)
     }
 
-    private void updateClaim(String eventId, boolean completed, Instant at) {
+    private void updateClaim(String eventId, boolean completed, Instant at, Long retryGeneration = null, String waitingRun = null) {
         if (!eventId) return
         withLock {
             Map root = loadUnlocked()
@@ -100,6 +101,8 @@ final class ConversationStore {
                 } else {
                     Map pending = new LinkedHashMap(existing)
                     pending.remove('ownerId')
+                    if (retryGeneration != null) pending.putAll([retryOwner: eventOwnerId, retryGeneration: retryGeneration])
+                    if (waitingRun != null) pending.waitingRun = waitingRun
                     events[eventId] = pending + [status: 'PENDING', failedAt: Instant.now().toString()]
                 }
                 root.events = events
@@ -109,14 +112,23 @@ final class ConversationStore {
         }
     }
 
-    List<Map> recoverableEventPayloads() {
+    List<Map> recoverableEventPayloads(int limit = Integer.MAX_VALUE, Long generation = null,
+                                       Set<String> waitingRuns = Collections.emptySet(), Closure eligible = null) {
         withLock {
             Map root = loadUnlocked()
             Map events = root.events instanceof Map ? root.events as Map : [:]
-            events.values().findAll { value ->
-                value instanceof Map && value.payload instanceof Map &&
-                    (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId))
-            }.collect { new LinkedHashMap((it as Map).payload as Map) }
+            List<Map> payloads = []
+            for (def value : events.values()) {
+                if (payloads.size() >= limit) break
+                if (value instanceof Map && value.payload instanceof Map &&
+                    (generation == null || value.retryOwner != eventOwnerId || value.retryGeneration != generation) &&
+                    !waitingRuns.contains(value.waitingRun) &&
+                    (value.status == 'PENDING' || (value.status == 'PROCESSING' && value.ownerId != eventOwnerId)) &&
+                    (eligible == null || eligible.call(value.payload))) {
+                    payloads.add(new LinkedHashMap(value.payload as Map))
+                }
+            }
+            payloads
         }
     }
 
@@ -168,10 +180,10 @@ final class ConversationStore {
         Files.createDirectories(directory)
         String k = lockPath().toString()
         Object monitor = PROCESS_LOCKS.computeIfAbsent(k) { new Object() }
-        synchronized (monitor) {
+        RunDiagnostics.withMonitor('conversation_monitor', monitor, 'state_access') {
             try (FileChannel channel = FileChannel.open(lockPath(), StandardOpenOption.CREATE,
-                StandardOpenOption.READ, StandardOpenOption.WRITE); FileLock ignored = channel.lock()) {
-                return action.call()
+                StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                return RunDiagnostics.withFileLock('conversation_file', lockPath(), channel, action)
             }
         }
     }

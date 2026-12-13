@@ -20,7 +20,7 @@ final class ItemsSyncStateStore {
         this.path = directory.resolve('todoist-items-sync.json')
     }
 
-    ItemsSyncState load() { synchronized (ItemsSyncStateStore) { readState() } }
+    ItemsSyncState load() { withInboxMonitor { readState() } }
 
     private ItemsSyncState readState() {
         if (!Files.exists(path)) return ItemsSyncState.bootstrap()
@@ -38,13 +38,13 @@ final class ItemsSyncStateStore {
         catch (Exception e) { throw new IllegalStateException('corrupt Todoist items Sync state', e) }
     }
 
-    void checkpoint(TodoistSyncPage page) { synchronized (ItemsSyncStateStore) {
+    void checkpoint(TodoistSyncPage page) { withInboxMonitor {
         if (page == null) throw new IllegalArgumentException('Sync page is required')
         ItemsSyncState current = readState()
         write(new ItemsSyncState(page.syncToken, current.pendingItems + page.items, page.fullSyncDateUtc))
     } }
 
-    void enqueue(Map item) { synchronized (ItemsSyncStateStore) {
+    void enqueue(Map item) { withInboxMonitor {
         if (!(item instanceof Map) || !(item.id ?: item.task_id)) {
             throw new IllegalArgumentException('item id is required')
         }
@@ -54,7 +54,7 @@ final class ItemsSyncStateStore {
         write(new ItemsSyncState(current.syncToken, pending, current.fullSyncDateUtc))
     } }
 
-    void acknowledge(String taskId) { synchronized (ItemsSyncStateStore) {
+    void acknowledge(String taskId) { withInboxMonitor {
         ItemsSyncState current = readState()
         List<Map> remaining = new ArrayList<>(current.pendingItems)
         int index = remaining.findIndexOf { (it.id ?: it.task_id)?.toString() == taskId }
@@ -62,7 +62,12 @@ final class ItemsSyncStateStore {
         write(new ItemsSyncState(current.syncToken, remaining, current.fullSyncDateUtc))
     } }
 
-    void reset() { synchronized (ItemsSyncStateStore) { Files.deleteIfExists(path) } }
+    void reset() { withInboxMonitor { Files.deleteIfExists(path) } }
+
+    private static <T> T withInboxMonitor(Closure<T> action) {
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('items_inbox_monitor', ItemsSyncStateStore,
+            'state_access', action)
+    }
 
     private void write(ItemsSyncState state) {
         Files.createDirectories(path.parent)

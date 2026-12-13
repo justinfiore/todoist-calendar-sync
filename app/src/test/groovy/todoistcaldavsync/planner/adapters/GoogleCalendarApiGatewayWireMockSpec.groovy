@@ -727,6 +727,59 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         429    | 'unknown'               | '9'                              | [9000, 9000, 9000]   | [9000, 9000, 9000]
     }
 
+    def 'another Google read honors cooldown while the quota warning is stalled'() {
+        given:
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited'))
+            .willReturn(aResponse().withStatus(429).withHeader('Retry-After', '9')))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other')).willReturn(notFound()))
+        def now = new AtomicReference<Instant>(Instant.parse('2026-12-07T00:00:00Z'))
+        def entered = new java.util.concurrent.CountDownLatch(1)
+        def release = new java.util.concurrent.CountDownLatch(1)
+        List<Long> waits = new java.util.concurrent.CopyOnWriteArrayList<>()
+        def api = gateway(clock: ({ now.get() } as java.util.function.Supplier<Instant>), sleeper: { long millis ->
+            waits << millis
+            now.updateAndGet { it.plusMillis(millis) }
+        })
+        def logger = java.util.logging.Logger.getLogger(GoogleCalendarApiGateway.name)
+        def handler = new java.util.logging.Handler() {
+            @Override void publish(java.util.logging.LogRecord record) {
+                if (record.message.startsWith('Google Calendar rate limit HTTP 429')) {
+                    entered.countDown()
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            @Override void flush() {}
+            @Override void close() {}
+        }
+        logger.addHandler(handler)
+        def workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+
+        when:
+        def limited = workers.submit({
+            try { api.readResource('Output', 'limited') }
+            catch (GoogleCalendarApiGateway.GoogleCalendarGatewayException failure) { return failure.classification }
+        } as java.util.concurrent.Callable)
+        assert entered.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        def other = workers.submit({ api.readResource('Output', 'other') } as java.util.concurrent.Callable)
+
+        then:
+        other.get(3, java.util.concurrent.TimeUnit.SECONDS) == null
+        waits == [9000L]
+        !limited.done
+        server.verify(1, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other')))
+
+        when:
+        release.countDown()
+
+        then:
+        limited.get(3, java.util.concurrent.TimeUnit.SECONDS) == 'RATE_LIMIT'
+
+        cleanup:
+        release?.countDown()
+        if (handler != null) logger.removeHandler(handler)
+        workers?.shutdownNow()
+    }
+
     def 'a Google mutation quota response blocks concurrent operations without replaying the write'() {
         given:
         String uid = ManagedEventIds.uidForBlock('quota-write')

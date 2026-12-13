@@ -241,12 +241,15 @@ final class AiSuggestionDecisionStore {
     private <T>T withLock(Closure<T> action){
         try{Files.createDirectories(directory)}catch(Exception e){throw new PlanStoreException('Failed to create AI decision directory',directory.toString(),'save',e)}
         String key=lockPath().toString();Object monitor=PROCESS_LOCKS.computeIfAbsent(key,{new Object()})
-        synchronized(monitor){
-            FileChannel channel=null;FileLock lock=null
-            try{channel=FileChannel.open(lockPath(),StandardOpenOption.CREATE,StandardOpenOption.READ,StandardOpenOption.WRITE);lock=channel.lock();action.call()}
+        todoistcaldavsync.planner.observability.RunDiagnostics.withMonitor('ai_decision_monitor', monitor, 'state_access') {
+            FileChannel channel=null
+            try {
+                channel = FileChannel.open(lockPath(),StandardOpenOption.CREATE,StandardOpenOption.READ,StandardOpenOption.WRITE)
+                todoistcaldavsync.planner.observability.RunDiagnostics.withFileLock('ai_decision_file', lockPath(), channel, action)
+            }
             catch(PlanStoreException|IllegalArgumentException e){throw e}
             catch(Exception e){throw new PlanStoreException('AI decision lock failure',lockPath().toString(),'lock',e)}
-            finally{if(lock!=null)try{lock.release()}catch(Exception ignored){};if(channel!=null)try{channel.close()}catch(Exception ignored){}}
+            finally{if(channel!=null)try{channel.close()}catch(Exception ignored){}}
         }
     }
     private Path contained(Path path){Path normalized=path.toAbsolutePath().normalize();if(!normalized.startsWith(directory))throw new IllegalArgumentException('decision path escapes store');normalized}
