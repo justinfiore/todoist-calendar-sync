@@ -393,6 +393,76 @@ class RunDiagnosticsSpec extends Specification {
         skipped.human.contains('unknown')
     }
 
+    def 'a publication-only export preserves the attempt total and the issuing phase delta'() {
+        given:
+        def nanos = new AtomicLong(1_000_000_000L)
+        def events = new java.util.concurrent.LinkedBlockingQueue<Map>()
+        def diagnostics = new RunDiagnostics(timer: false, nanoClock: nanos,
+            sink: ({ Map event -> if (event.event in ['phase_start', 'phase_end']) events.offer(event) } as Consumer<Map>))
+        def scope = diagnostics.open(kind: 'proposal', trigger: 'manual')
+        Closure dispatch = { String operation ->
+            scope.observeDispatch(provider: 'google_calendar', operation: operation).complete('success', 200, null, 5L)
+            nanos.addAndGet(5_000_000L)
+        }
+
+        when:
+        scope.phase('calendar_input_read') {
+            dispatch('events_range_list')
+            scope.phase('projection_identity_census') { 2.times { dispatch('proposal_identity_census') } }
+            nanos.addAndGet(7_000_000L)
+        }
+        scope.phase('projection_exact_reads') { dispatch('event_get') }
+        scope.phase('publish') { nanos.addAndGet(13_000_000L) }
+        def phases = (1..8).collect { events.poll(2, TimeUnit.SECONDS) }
+        def census = phases.findAll { it.phase == 'projection_identity_census' }
+        Map publication = phases.last()
+
+        then:
+        publication.event == 'phase_end'
+        publication.phase == 'publish'
+        publication.providers.google_calendar.http_attempts == 4
+        publication.elapsed_ms == 40
+        census.last().elapsed_ms - census.first().elapsed_ms == 10
+        census.last().providers.google_calendar.http_attempts - census.first().providers.google_calendar.http_attempts == 2
+
+        cleanup:
+        scope?.close()
+        diagnostics?.shutdown()
+    }
+
+    def 'a recaptured proposal keeps dispatch totals and reports the innermost failing phase'() {
+        given:
+        def diagnostics = new RunDiagnostics(timer: false)
+        def scope = diagnostics.open(kind: 'proposal', trigger: 'manual')
+        scope.notePreparationPass()
+        scope.setTotal(2)
+        scope.markChecked()
+        scope.observeDispatch(provider: 'google_calendar', operation: 'proposal_identity_census').complete('success', 200, null, 5L)
+
+        when:
+        scope.resetProgress()
+        scope.notePreparationPass()
+        scope.phase('calendar_input_read') {
+            scope.phase('projection_exact_reads') {
+                scope.observeDispatch(provider: 'google_calendar', operation: 'event_get').complete('success', 200, null, 5L)
+                throw new IllegalStateException('missing exact resource')
+            }
+        }
+
+        then:
+        thrown(IllegalStateException)
+        def result = scope.finishWork(true)
+        result.failed_phase == 'projection_exact_reads'
+        result.checked == 0
+        result.total == null
+        result.workload.preparation_passes == 2
+        result.providers.google_calendar.http_attempts == 2
+
+        cleanup:
+        scope?.close()
+        diagnostics?.shutdown()
+    }
+
     def "human and JSON reports share one snapshot and label request time as nonadditive"() {
         given:
         Map snapshot = [

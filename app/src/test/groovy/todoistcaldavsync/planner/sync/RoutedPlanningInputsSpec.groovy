@@ -1,7 +1,11 @@
 package todoistcaldavsync.planner.sync
 
+import com.github.tomakehurst.wiremock.WireMockServer
+import groovy.json.JsonOutput
 import spock.lang.Specification
 import spock.lang.TempDir
+import todoistcaldavsync.planner.CalendarProviderConfig
+import todoistcaldavsync.planner.adapters.GoogleCalendarApiGateway
 import todoistcaldavsync.planner.adapters.ProjectionCalendarGateway
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.*
@@ -11,6 +15,9 @@ import todoistcaldavsync.planner.state.ApplicationStateStore
 
 import java.nio.file.Path
 import java.time.Instant
+
+import static com.github.tomakehurst.wiremock.client.WireMock.*
+import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options
 
 class RoutedPlanningInputsSpec extends Specification {
     @TempDir Path directory
@@ -43,6 +50,102 @@ class RoutedPlanningInputsSpec extends Specification {
         event = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(event) + [etag: 'version-1'])
         events << event
         event
+    }
+
+    def 'Google proposal requires exact reads and one full census before it accepts live projections (#change)'() {
+        given:
+        def cfg = config()
+        def tasks = [task(cfg, 'inside'), task(cfg, 'outside', '2026-11-25T09:00:00Z')]
+        def inside = project(cfg, tasks[0])
+        def outside = project(cfg, tasks[1])
+        def store = new ApplicationStateStore(directory)
+        store.commitProjections([outside])
+        def server = new WireMockServer(options().dynamicPort())
+        server.start()
+        def googleConfig = new CalendarProviderConfig.GoogleCalendarApiConfig(
+            directory.resolve('client'), directory.resolve('token'), directory.resolve('qa-token'),
+            'owner@example.test', 8787, [[name: 'Work', id: 'work', role: 'hard_blocker', managed_destination: true],
+                [name: 'Personal', id: 'personal', role: 'hard_blocker']])
+        def google = new GoogleCalendarApiGateway(config: googleConfig, managedCalendarNames: ['Work'],
+            baseUrl: "http://localhost:${server.port()}/calendar/v3", allowInsecureHttp: true,
+            accessTokenSupplier: { 'test-token' })
+        def workPath = urlPathEqualTo('/calendar/v3/calendars/work/events')
+        def personalPath = urlPathEqualTo('/calendar/v3/calendars/personal/events')
+        def exactPath = urlPathEqualTo("/calendar/v3/calendars/work/events/${URLEncoder.encode(outside.id, 'UTF-8')}")
+        def exact = googleRow(outside, cfg)
+        if (change in ['exact title', 'stale disk']) exact += [summary: 'Cosmetic edit', etag: 'updated']
+        if (change == 'cancelled exact') exact = [id: outside.id, status: 'cancelled']
+        server.stubFor(get(exactPath).willReturn(change == 'missing exact' ? notFound() : okJson(JsonOutput.toJson(exact))))
+        def fromCensus = googleRow(inside, cfg) + drift
+        server.stubFor(get(workPath).withQueryParam('fields', containing('iCalUID'))
+            .willReturn(okJson(JsonOutput.toJson([items: [fromCensus, change == 'stale disk' ? exact : googleRow(outside, cfg)], nextSyncToken: 'work']))))
+        server.stubFor(get(personalPath).withQueryParam('fields', containing('iCalUID'))
+            .willReturn(okJson('{"nextSyncToken":"personal"}')))
+        def inputs = new RoutedPlanningInputs(cfg, store, google)
+        Map prepared = null
+        IllegalStateException failure = null
+
+        when:
+        try {
+            prepared = inputs.prepare(tasks, [inside], start, end, now)
+        } catch (IllegalStateException e) {
+            failure = e
+        }
+
+        then:
+        failure?.message == expected
+        if (expected == null) assert prepared.source.projections*.uid.toSet() == [inside.uid, outside.uid] as Set
+        server.verify(1, getRequestedFor(exactPath))
+        server.verify(censusCalls, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.*/events'))
+            .withQueryParam('fields', containing('iCalUID')))
+        server.allServeEvents.size() == 1 + censusCalls
+
+        and: 'apply independently reads the live source and refuses an edit after preparation'
+        if (change == 'unchanged') {
+            server.stubFor(get(workPath).withQueryParam('timeMin', equalTo(start.toString()))
+                .willReturn(okJson(JsonOutput.toJson([items: [googleRow(inside, cfg)]]))))
+            server.stubFor(get(personalPath).withQueryParam('timeMin', equalTo(start.toString()))
+                .willReturn(okJson('{"items":[]}')))
+            [workPath, personalPath].each { path ->
+                server.stubFor(get(path).withQueryParam('iCalUID', equalTo(inside.uid)).willReturn(okJson('{"items":[]}')))
+                def rows = path == workPath ? [googleRow(inside, cfg) + [etag: 'after-proposal']] : []
+                server.stubFor(get(path).withQueryParam('privateExtendedProperty', equalTo("plannerUid=${inside.uid}"))
+                    .willReturn(okJson(JsonOutput.toJson([items: rows]))))
+            }
+            def approved = Plan.builder().id('approved').createdAt(now).tasks(tasks)
+                .metrics([routedSource: prepared.source]).build()
+            try {
+                inputs.requireSource(approved, tasks)
+                assert false: 'apply must reject the edited projection'
+            } catch (IllegalStateException edited) {
+                assert edited.message == 'projection resource changed; reconciliation required'
+            }
+            server.verify(2, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.*/events'))
+                .withQueryParam('iCalUID', equalTo(inside.uid)))
+            server.verify(2, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.*/events'))
+                .withQueryParam('privateExtendedProperty', equalTo("plannerUid=${inside.uid}")))
+        }
+
+        cleanup:
+        server?.stop()
+
+        where:
+        change            | drift                                            | censusCalls | expected
+        'unchanged'       | [:]                                              | 2           | null
+        'census etag'     | [etag: 'later']                                   | 2           | 'projection resource changed; reconciliation required'
+        'census fields'   | [summary: 'Edited']                               | 2           | 'projection resource changed; reconciliation required'
+        'description'     | [description: 'Edited']                           | 2           | 'projection resource changed; reconciliation required'
+        'transparency'    | [transparency: 'transparent']                     | 2           | 'projection resource changed; reconciliation required'
+        'schedule'        | [start: [dateTime: '2026-11-24T09:15:00Z']]       | 2           | 'projection resource changed; reconciliation required'
+        'exact title'     | [:]                                              | 2           | 'projection resource changed; reconciliation required'
+        'stale disk'      | [:]                                              | 2           | null
+        'missing exact'   | [:]                                              | 0           | 'missing current projection; reconcile cancellation before planning'
+        'cancelled exact' | [:]                                              | 0           | 'missing current projection; reconcile cancellation before planning'
+    }
+
+    private static Map googleRow(CalendarEvent event, PlannerConfig cfg) {
+        GoogleCalendarApiGateway.toGoogleEvent(event, cfg.timezone) +
+            [id: event.id, iCalUID: event.id + '@google.test', etag: event.etag]
     }
 
     def 'ordinary overlapping current placements move with either hand-move protection setting'() {

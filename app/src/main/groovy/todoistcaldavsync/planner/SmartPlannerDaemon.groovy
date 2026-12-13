@@ -866,10 +866,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Message rendered = inPhase(RunDiagnostics.current(), 'render') { renderer().renderProposal(plan, startedAt, name, horizon) }
             .withDeliveryKey("daemon:${name}:${proposal.id}", [planningRun: name, horizon: horizon.toString()])
         requireOpenPublication()
-        PublishedMessage published = inPhase(RunDiagnostics.current(), 'publish') { surface.publishProposal(rendered) }
-        if (published == null || !published.delivered() || published.channelId != rendered.destination ||
-            published.messageTs != published.threadTs) {
-            throw new IllegalStateException(published?.error ?: 'proposal delivery failed or did not match the parent destination')
+        PublishedMessage published = inPhase(RunDiagnostics.current(), 'publish') {
+            PublishedMessage result = surface.publishProposal(rendered)
+            if (result == null || !result.delivered() || result.channelId != rendered.destination ||
+                result.messageTs != result.threadTs) {
+                throw new IllegalStateException(result?.error ?: 'proposal delivery failed or did not match the parent destination')
+            }
+            if (surface instanceof SlackSocketModeMessagingSurface) RunDiagnostics.current()?.workload('slack_delivery_confirmed', 1)
+            result
         }
         Map publishedOverrides = new LinkedHashMap(overrides ?: [:])
         if (rendered.metadata?.deadlineRisks) publishedOverrides.deadlineRisks = rendered.metadata.deadlineRisks
@@ -1019,7 +1023,13 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 work = revision.inFlight as Map
             }
             requireOpenPublication()
-            if (recoverCalendarReceipt(id, revision)) return
+            if (recoverCalendarReceipt(id, revision)) {
+                RunDiagnostics.current()?.workload('delivery_receipt_recovered', 1)
+                if (surface instanceof SlackSocketModeMessagingSurface) {
+                    RunDiagnostics.current()?.workload('slack_delivery_confirmed', 1)
+                }
+                return
+            }
             validateCalendarPublication(work)
             calendarJournal.edit { state ->
                 Map current = state.revisions[id].inFlight
@@ -1030,9 +1040,13 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             PublishedMessage receipt = inPhase(RunDiagnostics.current(), 'publish') {
                 requireOpenPublication()
-                surface.publishScheduledProposal(Message.fromMap(work.message as Map))
+                PublishedMessage result = surface.publishScheduledProposal(Message.fromMap(work.message as Map))
+                if (result == null || !result.delivered()) throw new IllegalStateException(result?.error ?: 'Calendar proposal delivery failed')
+                if (surface instanceof SlackSocketModeMessagingSurface && result.channelId == work.message.destination) {
+                    RunDiagnostics.current()?.workload('slack_delivery_confirmed', 1)
+                }
+                result
             }
-            if (receipt == null || !receipt.delivered()) throw new IllegalStateException(receipt?.error ?: 'Calendar proposal delivery failed')
             // Slack persists its receipt before returning. Retain it here too for provider-neutral recovery.
             calendarJournal.edit { state -> state.revisions[id].inFlight.receipt =
                 [channelId: receipt.channelId, messageTs: receipt.messageTs, threadTs: receipt.threadTs] }
@@ -1510,12 +1524,13 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private <T> T withScope(String kind, String trigger, int attempt, Closure<T> action, boolean[] retryPending = null) {
         RunDiagnostics.Scope scope = RunDiagnostics.boundOrShared().open(kind: kind, trigger: trigger, attempt: attempt, inherit: true)
+        if (kind == 'proposal') scope.workload('slack_delivery_confirmed', 0)
         try {
             T value = action.call()
             scope.finishWork(retryPending != null && retryPending[0])
             value
         } catch (Throwable failure) {
-            scope.end('failed', 'unknown', scope.phase)
+            scope.end('failed', 'unknown')
             scope.finishWork(true)
             throw failure
         }

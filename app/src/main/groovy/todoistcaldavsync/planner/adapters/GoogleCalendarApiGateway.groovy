@@ -256,6 +256,44 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             "Google Calendar ${calendar.name} exceeded the configured page bound")
     }
 
+    int getConfiguredCalendarCount() { calendars.size() }
+
+    /** Preparation-only: check the requested identities against every configured calendar. */
+    Map<String, CalendarEvent> censusProposalIdentities(Set<String> uids) {
+        Map<String, CalendarEvent> matches = [:]
+        calendars.each { CalendarMapping calendar ->
+            Map query = [singleEvents: 'false', fields: 'nextPageToken,nextSyncToken,items(id,iCalUID,extendedProperties/private/plannerUid,status,etag,summary,description,start,end,updated,transparency)']
+            readAllPages(calendar, query, maxPagesPerCalendar, maxEventsPerCalendar, 'proposal_identity_census').each { Map row ->
+                if (row.status == 'cancelled') return
+                if (!(row.id instanceof String) || row.id.isBlank() ||
+                    !(row.iCalUID instanceof String) || row.iCalUID.isBlank() ||
+                    (row.extendedProperties != null && !(row.extendedProperties instanceof Map)) ||
+                    (row.extendedProperties?.private != null && !(row.extendedProperties.private instanceof Map))) {
+                    throw malformed('Google Calendar census returned invalid identity fields')
+                }
+                Map privateFields = row.extendedProperties?.private as Map
+                def plannerUid = privateFields?.plannerUid
+                if (privateFields?.containsKey('plannerUid') && (!(plannerUid instanceof String) || plannerUid.isBlank())) {
+                    throw malformed('Google Calendar census returned an invalid planner UID')
+                }
+                // The same physical resource can match both keys. Keep the event's actual logical UID
+                // so a provider UID hit cannot hide a changed private planner UID.
+                ([row.iCalUID, plannerUid] as Set).findAll { uids.contains(it) }.each { String uid ->
+                    CalendarEvent event = fromGoogleEvent(row, calendar.name, timezone)
+                    CalendarEvent prior = matches.put(uid, event)
+                    if (prior != null) {
+                        if (prior.id != event.id || prior.calendarName != event.calendarName) {
+                            throw new GoogleCalendarGatewayException('UID_COLLISION',
+                                "Google Calendar iCalUID collision across configured calendars: ${uid}")
+                        }
+                        ProjectionMetadata.requireResourceUnchanged(prior, event)
+                    }
+                }
+            }
+        }
+        Collections.unmodifiableMap(matches)
+    }
+
     @Override
     CalendarEvent findEventByUid(String uid) {
         List<CalendarEvent> matches = findIdentityResources(uid)
@@ -647,6 +685,12 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             Map parsed = parseObject(response.body(), false)
             if (!(parsed.items instanceof List) && parsed.containsKey('items')) {
                 throw malformed('Google Calendar event list items must be an array')
+            }
+            if (operation == 'proposal_identity_census') {
+                def token = parsed.containsKey('nextPageToken') ? parsed.nextPageToken : parsed.nextSyncToken
+                if (!(token instanceof String) || token.isBlank()) {
+                    throw malformed('Google Calendar census omitted a valid continuation or final token')
+                }
             }
             List items = parsed.items instanceof List ? parsed.items as List : []
             if (rows.size() + items.size() > eventLimit) {
