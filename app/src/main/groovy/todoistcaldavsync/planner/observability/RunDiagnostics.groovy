@@ -638,6 +638,7 @@ final class RunDiagnostics {
 
         void phase(String name, Closure action) {
             String phaseName = requireEnum(name, PHASES, 'phase')
+            if (spans.isEmpty()) failedPhase = null
             long opened = owner.nanoClock.getAsLong()
             Span span = new Span(phaseName, spanSeq.incrementAndGet(), opened, currentSpan())
             String previous = this.phase
@@ -649,6 +650,7 @@ final class RunDiagnostics {
                 action.call()
             } catch (Throwable thrown) {
                 failure = thrown
+                if (failedPhase == null) failedPhase = phaseName
                 throw thrown
             } finally {
                 long closedAt = owner.nanoClock.getAsLong()
@@ -699,6 +701,13 @@ final class RunDiagnostics {
         void markChecked() { checked.incrementAndGet() }
 
         void setTotal(Integer value) { total.set(value == null ? -1L : value) }
+
+        void resetProgress() {
+            checked.set(0)
+            total.set(-1L)
+        }
+
+        void notePreparationPass() { workload.merge('preparation_passes', 1L, Long::sum) }
 
         void workload(String key, Number value) {
             if (!(key ==~ /[a-z0-9_]{1,40}/)) throw new IllegalArgumentException('workload key must be a fixed token')
@@ -800,7 +809,7 @@ final class RunDiagnostics {
             if (!closed.compareAndSet(false, true)) return snapshot(true)
             outcome = requireEnum(terminalOutcome, ['success', 'failed', 'interrupted', 'rejected'] as Set, 'outcome')
             failureClass = failure
-            failedPhase = failed ?: (outcome == 'success' ? null : phase)
+            failedPhase = outcome == 'success' ? null : (failed ?: failedPhase ?: phase)
             if (outcome != 'success') coverage = 'partial'
             closedElapsed = elapsedMs()
             heartbeat?.cancel(false)

@@ -430,6 +430,39 @@ class RunDiagnosticsSpec extends Specification {
         diagnostics?.shutdown()
     }
 
+    def 'a recaptured proposal keeps dispatch totals and reports the innermost failing phase'() {
+        given:
+        def diagnostics = new RunDiagnostics(timer: false)
+        def scope = diagnostics.open(kind: 'proposal', trigger: 'manual')
+        scope.notePreparationPass()
+        scope.setTotal(2)
+        scope.markChecked()
+        scope.observeDispatch(provider: 'google_calendar', operation: 'proposal_identity_census').complete('success', 200, null, 5L)
+
+        when:
+        scope.resetProgress()
+        scope.notePreparationPass()
+        scope.phase('calendar_input_read') {
+            scope.phase('projection_exact_reads') {
+                scope.observeDispatch(provider: 'google_calendar', operation: 'event_get').complete('success', 200, null, 5L)
+                throw new IllegalStateException('missing exact resource')
+            }
+        }
+
+        then:
+        thrown(IllegalStateException)
+        def result = scope.finishWork(true)
+        result.failed_phase == 'projection_exact_reads'
+        result.checked == 0
+        result.total == null
+        result.workload.preparation_passes == 2
+        result.providers.google_calendar.http_attempts == 2
+
+        cleanup:
+        scope?.close()
+        diagnostics?.shutdown()
+    }
+
     def "human and JSON reports share one snapshot and label request time as nonadditive"() {
         given:
         Map snapshot = [

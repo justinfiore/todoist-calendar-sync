@@ -306,7 +306,7 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
                 .withQueryParam('iCalUID', absent()).withQueryParam('privateExtendedProperty', absent())
                 .withQueryParam('timeMin', absent()).withQueryParam('timeMax', absent())
                 .withQueryParam('fields', containing('extendedProperties/private/plannerUid'))
-                .willReturn(okJson(eventsResponse((id == 'output-id' || (duplicate && id == 'extra-19')) ? [resource] : []))))
+                .willReturn(okJson(censusResponse((id == 'output-id' || (duplicate && id == 'extra-19')) ? [resource] : []))))
         }
 
         expect:
@@ -334,7 +334,8 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         if (problem == 'malformed planner UID') resource.extendedProperties.private.plannerUid = [uid: 'uid']
         if (problem == 'missing iCalUID') resource.remove('iCalUID')
         List items = problem == 'too many results' ? [resource, resource] : (problem == 'repeated token' ? [] : [resource])
-        server.stubFor(get(path).willReturn(okJson(eventsResponse(items, problem == 'repeated token' ? 'again' : null))))
+        server.stubFor(get(path).willReturn(okJson(problem == 'missing final token' ? '{}' :
+            censusResponse(items, problem == 'repeated token' ? 'again' : null))))
 
         when:
         gateway(maxEventsPerCalendar: 1).censusProposalIdentities(['uid'] as Set)
@@ -349,6 +350,26 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         'too many results'      | 'RESULT_LIMIT'
         'malformed planner UID' | 'MALFORMED_RESPONSE'
         'missing iCalUID'       | 'MALFORMED_RESPONSE'
+        'missing final token'  | 'MALFORMED_RESPONSE'
+    }
+
+    def 'census follows every page and indexes different UID keys for one physical resource'() {
+        given:
+        def output = urlPathEqualTo('/calendar/v3/calendars/output-id/events')
+        Map row = timed('resource', 'provider-uid', 'Owned', '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
+        row.extendedProperties.private.plannerUid = 'planner-uid'
+        server.stubFor(get(output).withQueryParam('pageToken', absent())
+            .willReturn(okJson(censusResponse([[id: 'cancelled', status: 'cancelled']], 'next'))))
+        server.stubFor(get(output).withQueryParam('pageToken', equalTo('next'))
+            .willReturn(okJson(censusResponse([row]))))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/blocker%2Fid/events'))
+            .willReturn(okJson('{"nextSyncToken":"empty"}')))
+
+        expect:
+        gateway().censusProposalIdentities(['provider-uid', 'planner-uid'] as Set).collectEntries { uid, event ->
+            [(uid): event.id]
+        } == ['provider-uid': 'resource', 'planner-uid': 'resource']
+        server.allServeEvents.size() == 3
     }
 
     def "global iCalUID lookup returns absent or one live event and detects cross-calendar collisions"() {
@@ -1046,6 +1067,10 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
 
     private static String eventsResponse(List<Map> items, String nextPageToken = null) {
         JsonOutput.toJson(nextPageToken ? [items: items, nextPageToken: nextPageToken] : [items: items])
+    }
+
+    private static String censusResponse(List<Map> items, String nextPageToken = null) {
+        nextPageToken ? eventsResponse(items, nextPageToken) : JsonOutput.toJson([items: items, nextSyncToken: 'complete'])
     }
 
     private static String encoded(String value) {

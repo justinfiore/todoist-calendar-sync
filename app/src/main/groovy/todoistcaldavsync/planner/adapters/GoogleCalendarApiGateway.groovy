@@ -262,7 +262,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
     Map<String, CalendarEvent> censusProposalIdentities(Set<String> uids) {
         Map<String, CalendarEvent> matches = [:]
         calendars.each { CalendarMapping calendar ->
-            Map query = [singleEvents: 'false', fields: 'nextPageToken,items(id,iCalUID,extendedProperties/private/plannerUid,status,etag,summary,description,start,end,updated,transparency)']
+            Map query = [singleEvents: 'false', fields: 'nextPageToken,nextSyncToken,items(id,iCalUID,extendedProperties/private/plannerUid,status,etag,summary,description,start,end,updated,transparency)']
             readAllPages(calendar, query, maxPagesPerCalendar, maxEventsPerCalendar, 'proposal_identity_census').each { Map row ->
                 if (row.status == 'cancelled') return
                 if (!(row.id instanceof String) || row.id.isBlank() ||
@@ -685,6 +685,12 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             Map parsed = parseObject(response.body(), false)
             if (!(parsed.items instanceof List) && parsed.containsKey('items')) {
                 throw malformed('Google Calendar event list items must be an array')
+            }
+            if (operation == 'proposal_identity_census') {
+                def token = parsed.containsKey('nextPageToken') ? parsed.nextPageToken : parsed.nextSyncToken
+                if (!(token instanceof String) || token.isBlank()) {
+                    throw malformed('Google Calendar census omitted a valid continuation or final token')
+                }
             }
             List items = parsed.items instanceof List ? parsed.items as List : []
             if (rows.size() + items.size() > eventLimit) {

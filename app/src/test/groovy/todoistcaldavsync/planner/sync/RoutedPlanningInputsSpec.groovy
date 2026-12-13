@@ -73,14 +73,14 @@ class RoutedPlanningInputsSpec extends Specification {
         def personalPath = urlPathEqualTo('/calendar/v3/calendars/personal/events')
         def exactPath = urlPathEqualTo("/calendar/v3/calendars/work/events/${URLEncoder.encode(outside.id, 'UTF-8')}")
         def exact = googleRow(outside, cfg)
-        if (change == 'exact title') exact.summary = 'Edited after capture'
+        if (change in ['exact title', 'stale disk']) exact += [summary: 'Cosmetic edit', etag: 'updated']
         if (change == 'cancelled exact') exact = [id: outside.id, status: 'cancelled']
         server.stubFor(get(exactPath).willReturn(change == 'missing exact' ? notFound() : okJson(JsonOutput.toJson(exact))))
         def fromCensus = googleRow(inside, cfg) + drift
         server.stubFor(get(workPath).withQueryParam('fields', containing('iCalUID'))
-            .willReturn(okJson(JsonOutput.toJson([items: [fromCensus, googleRow(outside, cfg)]]))))
+            .willReturn(okJson(JsonOutput.toJson([items: [fromCensus, change == 'stale disk' ? exact : googleRow(outside, cfg)], nextSyncToken: 'work']))))
         server.stubFor(get(personalPath).withQueryParam('fields', containing('iCalUID'))
-            .willReturn(okJson('{"items":[]}')))
+            .willReturn(okJson('{"nextSyncToken":"personal"}')))
         def inputs = new RoutedPlanningInputs(cfg, store, google)
         Map prepared = null
         IllegalStateException failure = null
@@ -101,7 +101,7 @@ class RoutedPlanningInputsSpec extends Specification {
         server.allServeEvents.size() == 1 + censusCalls
 
         and: 'apply independently reads the live source and refuses an edit after preparation'
-        if (expected == null) {
+        if (change == 'unchanged') {
             server.stubFor(get(workPath).withQueryParam('timeMin', equalTo(start.toString()))
                 .willReturn(okJson(JsonOutput.toJson([items: [googleRow(inside, cfg)]]))))
             server.stubFor(get(personalPath).withQueryParam('timeMin', equalTo(start.toString()))
@@ -137,7 +137,8 @@ class RoutedPlanningInputsSpec extends Specification {
         'description'     | [description: 'Edited']                           | 2           | 'projection resource changed; reconciliation required'
         'transparency'    | [transparency: 'transparent']                     | 2           | 'projection resource changed; reconciliation required'
         'schedule'        | [start: [dateTime: '2026-11-24T09:15:00Z']]       | 2           | 'projection resource changed; reconciliation required'
-        'exact title'     | [:]                                              | 0           | 'projection resource changed; reconciliation required'
+        'exact title'     | [:]                                              | 2           | 'projection resource changed; reconciliation required'
+        'stale disk'      | [:]                                              | 2           | null
         'missing exact'   | [:]                                              | 0           | 'missing current projection; reconcile cancellation before planning'
         'cancelled exact' | [:]                                              | 0           | 'missing current projection; reconcile cancellation before planning'
     }

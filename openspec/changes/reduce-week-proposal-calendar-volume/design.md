@@ -42,7 +42,7 @@ Quiet incremental syncs on the new path took 25.2 s and 24.2 s with 7 Google req
 
 The manual request used `SlackSocketModeMessagingSurface`'s three-attempt handler loop, with 100 ms and 200 ms sleeps, not the background scheduled-proposal retry. After attempt three it stopped. Conversation state stayed `PENDING` with `failedAt` `23:44:29.510768479Z` for restart recovery. No fourth automatic retry was scheduled. `retry_pending=true` did not prove a scheduled retry. No restart or extra manual trigger was issued.
 
-The checkpoint change on this master still resumes both per-UID branches. This proposal does not edit it. The required follow-up is below. Until that follow-up lands, implementation of this change must not call the old searches as a resume fallback.
+Fresh census preparation does not depend on checkpointing. The separate checkpoint change builds on this read path and owns durable recovery.
 
 ## Goals / Non-Goals
 
@@ -76,41 +76,30 @@ The checkpoint change on this master still resumes both per-UID branches. This p
 
 4. **Budget is pages plus exact reads, not "under 13,157".** For 21 calendars and one page each, identity listing is 21 requests instead of 42 per owned event. Exact reads stay one per recorded current projection absent from the range. Retries of those requests count. A run that skips the census, skips an exact read, or fails before Slack delivery does not pass, even if its attempt count is below the historical total.
 
-5. **Comparison sets stay separate.** Historical success: delivered, 13,157 Google attempts, 1,480,273 ms through publication. December 12: three failed preparations, 5,701 Google attempts, 27 `rateLimitExceeded` responses, no delivery. Quiet sync: 7 Google requests and about 25 s, a different operation. A matched proof of this change is a later delivered proposal with the same horizon, owned-projection count, calendar count, and pre-plan sync, whose Google attempts equal the census-page budget. A resumed run counts each new dispatch once. A reused committed page or exact read is avoided work, not a second attempt.
+5. **Comparison sets stay separate.** Historical success: delivered, 13,157 Google attempts, 1,480,273 ms through publication. December 12: three failed preparations, 5,701 Google attempts, 27 `rateLimitExceeded` responses, no delivery. Quiet sync: 7 Google requests and about 25 s, a different operation. Compare a fresh delivered run with the same horizon, owned-projection count, and calendar count. Report the build and pre-plan sync difference; do not attribute the removed sync calls to the census. Account for range and other calls separately from the verification budget. A future resumed run counts each new dispatch once and reports reused work separately.
 
 6. **Checkpoint reuse follows the census, or it does not resume.** This change does not add the checkpoint store. If `checkpoint-smartplanner-proposal-generation` is also applied, preparation and resume use only these units:
 
 | Saved unit | Reuse while | Refresh or invalidate when |
 | --- | --- | --- |
-| Committed census page | Same calendar, query, page size, and cumulative bounds, and the proposal's own full-scope change proof still covers it | Token repeats or expires, mapping or page size changes, proof is missing, filtered, truncated, or 410, or the proof reports an edit, deletion, or new collision |
+| Committed census page | Same calendar, query, page size, and cumulative bounds, and the proposal's own full-scope change proof still covers it | With valid proof, a repeated or expired cursor restarts the affected query from page one. Invalid or changed proof discards all dependent Calendar reads. |
 | Committed exact read | Same recorded calendar and resource id, under that same proof | Proof no longer covers it, resource is missing or cancelled, or the live fields differ from the baseline |
-| Uncommitted page or exact read | Never | Restart that unit from its first page. Do not mix old bytes into the fresh result |
+| Uncommitted page or exact read | Never | Repeat only that page or exact read if the committed cursor and proof still hold. Do not mix uncommitted bytes into the result. |
 | Per-event UID search pages | Never | Do not resume them and do not start them as a fallback |
 
 Partial pagination is not a complete census. A finished first identity key is not a finished check, because the census is one list carrying both keys, not two branches. Saved absence is not cancellation. Apply still rereads live resources and does not accept a checkpoint page as freshness.
 
-7. **Checkpoint follow-up, not edited here.** `checkpoint-smartplanner-proposal-generation` still requires both per-UID branches. Before either change is implemented, that change needs its own revision:
-
-- Gateway continuation: replace "both global UID search branches" and the interrupted iCalendar-then-private-UID scenario with census-page continuation. A resource matching both keys still counts once.
-- Recovery scenario "Restart midway through projection verification": replace "none of the 360 completed one-page identity searches" and "the remaining 40 verifications SHALL still perform both identity searches on every calendar" with reused committed census pages and exact reads, and remaining census pages plus required exact reads. No per-event search.
-- Design phase "Global projection verification" and acceptance item 1: replace the six identity-query branches, 360 avoided searches, and 240 remaining searches with the census-page and exact-read budget. The private-UID-page crash case becomes a crash mid-census-page: an uncommitted page repeats, and a committed page is not a reason to start per-event searches.
-- Tasks 3.1, 4.2, and 6.2: same substitution. Keep that change's anchors, 15-minute expiry, Todoist recollection, apply-time `requireSource`, and the rule that checkpoint data is not apply evidence.
-
-This proposal does not make those edits. Implementing this change against the checkpoint text as written would reintroduce the fan-out. That is the unresolved dependency.
+7. **Checkpoint implementation comes later.** The separately revised `checkpoint-smartplanner-proposal-generation` change owns the continuation tests, 15-minute expiry, change proof, and volume fixture. If its proof cannot be established, discard the dependent saved Calendar reads. A fresh fallback accepts zero saved reads and must pass the same gates as any fresh preparation. Both routes use zero per-event UID searches for routed Google preparation.
 
 ## Risks / Trade-offs
 
 - [Census lists every event, not one UID] → Bound it with the existing page and result limits and fail closed. A calendar over the bound blocks planning rather than returning a partial identity set.
-- [Census is larger per call than a filtered UID list] → One page per calendar in the measured runs. Extra pages are linear in calendar size, not in projections times calendars.
+- [Census is larger per call than a filtered UID list] → The historical runs did not measure census pagination. A one-page census costs one list per calendar; additional pages scale with calendar size rather than the number of owned projections times calendars.
 - [Provider edit during the census] → The unchanged-resource check still fails a projection whose live fields differ from the baseline. Apply rereads again. The census does not claim a distributed snapshot.
-- [Checkpoint change still requires per-UID resume] → This proposal forbids that fallback. The other change must be revised as in decision 7 before either implementation. That revision is not included here.
+- [Future checkpoint recovery] → Prove freshness independently before reusing reads. Never fall back to per-UID searches for routed Google preparation.
 - [Manual command stops after three handler attempts] → Documented as a follow-up. This change does not schedule another retry or treat `retry_pending` as proof that one exists.
 - [Read-set denominator 374 versus owned projections] → Report owned projections verified from the verification checks, and keep 374 labeled as the read-set size.
 
 ## Migration Plan
 
 No state migration and no change to stored cursors, journals, leases, or approval records. Deploy with the application. Rollback is reverting the preparation read path. Single-UID lookup, sync reuse rules, and cooldowns stay.
-
-## Open Questions
-
-The checkpoint follow-up in decision 7 is unresolved and blocks implementation of either change together. It does not change this proposal's census, collision rules, or budget. It does require a later edit to `checkpoint-smartplanner-proposal-generation`, which this task does not make.

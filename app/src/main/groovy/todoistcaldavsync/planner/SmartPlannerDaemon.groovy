@@ -1023,7 +1023,13 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 work = revision.inFlight as Map
             }
             requireOpenPublication()
-            if (recoverCalendarReceipt(id, revision)) return
+            if (recoverCalendarReceipt(id, revision)) {
+                RunDiagnostics.current()?.workload('delivery_receipt_recovered', 1)
+                if (surface instanceof SlackSocketModeMessagingSurface) {
+                    RunDiagnostics.current()?.workload('slack_delivery_confirmed', 1)
+                }
+                return
+            }
             validateCalendarPublication(work)
             calendarJournal.edit { state ->
                 Map current = state.revisions[id].inFlight
@@ -1524,7 +1530,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             scope.finishWork(retryPending != null && retryPending[0])
             value
         } catch (Throwable failure) {
-            scope.end('failed', 'unknown', scope.phase)
+            scope.end('failed', 'unknown')
             scope.finishWork(true)
             throw failure
         }

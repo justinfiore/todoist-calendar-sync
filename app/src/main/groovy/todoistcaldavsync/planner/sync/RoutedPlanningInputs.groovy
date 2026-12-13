@@ -64,7 +64,9 @@ final class RoutedPlanningInputs {
         GoogleCalendarApiGateway google = proposal && calendar instanceof GoogleCalendarApiGateway ?
             (GoogleCalendarApiGateway) calendar : null
         RunDiagnostics.Scope verification = RunDiagnostics.current()
+        verification?.resetProgress()
         if (google != null) {
+            verification?.notePreparationPass()
             verification?.workload('horizon_seconds', java.time.Duration.between(start, end).seconds)
             verification?.workload('configured_calendar_count', google.configuredCalendarCount)
             verification?.workload('pre_plan_sync', 0)
@@ -76,10 +78,13 @@ final class RoutedPlanningInputs {
             if (!reads.any { it.id == baseline.id && it.calendarName == baseline.calendarName }) {
                 if (!(calendar instanceof ProjectionCalendarGateway)) throw new IllegalStateException('exact routed reads required')
                 CalendarEvent live = inPhase('projection_exact_reads') {
-                    (calendar as ProjectionCalendarGateway).readResource(baseline.calendarName, baseline.id)
+                    CalendarEvent exact = (calendar as ProjectionCalendarGateway).readResource(baseline.calendarName, baseline.id)
+                    if (exact == null) throw new IllegalStateException('missing current projection; reconcile cancellation before planning')
+                    if (google != null && (exact.uid != baseline.uid || !isOwnedInput(exact))) {
+                        throw new IllegalStateException('projection resource changed; reconciliation required')
+                    }
+                    exact
                 }
-                if (live == null) throw new IllegalStateException('missing current projection; reconcile cancellation before planning')
-                if (google != null) ProjectionMetadata.requireUnchanged(baseline, live)
                 reads << live
             }
         }
@@ -89,7 +94,7 @@ final class RoutedPlanningInputs {
             google.censusProposalIdentities(identities)
         }
         int verifiedCount = 0
-        reads.each { CalendarEvent event ->
+        Closure verifyRead = { CalendarEvent event ->
             if (!isOwnedInput(event)) {
                 blockers << event
                 return
@@ -97,13 +102,11 @@ final class RoutedPlanningInputs {
             ProjectionMetadata metadata = ProjectionMetadata.read(event)
             String key = ApplicationStateStore.projectionKey(event)
             if (owned.containsKey(key)) throw new IllegalStateException('duplicate routed resource in planning inputs')
-            inPhase('projection_verification') {
-                CalendarEvent verified = census != null ? census[event.uid] : calendar.findEventByUid(event.uid)
-                ProjectionMetadata.requireUnchanged(event, verified)
-                verification?.markChecked()
-                verifiedCount++
-                if (google != null) verification?.workload('owned_projections_verified', verifiedCount)
-            }
+            CalendarEvent verified = census != null ? census[event.uid] : calendar.findEventByUid(event.uid)
+            ProjectionMetadata.requireUnchanged(event, verified)
+            verification?.markChecked()
+            verifiedCount++
+            if (google != null) verification?.workload('owned_projections_verified', verifiedCount)
             if (metadata.value.historical) {
                 if (metadata.isDateMarker() && event.transparent) return
                 blockers << event
@@ -152,6 +155,7 @@ final class RoutedPlanningInputs {
                 blockers << event.withClassification(EventRole.HARD_BLOCKER, 'retained_projection', 'Retained current task placement')
             }
         }
+        inPhase('projection_verification') { reads.each(verifyRead) }
         List<Task> candidates = inventory.findAll {
             config.planningEligible(it) && (planningIds == null || planningIds.contains(it.id))
         }
