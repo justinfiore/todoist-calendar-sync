@@ -202,6 +202,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 return null
             }
             return inProposalWorker { planAndPublish(run, latestForRun(runName), overrides ?: [:], 'manual') }
+        } catch (Throwable failure) {
+            runtimeStatus[run.name.toString()] = [state: 'FAILED', at: clock.get().toString(), error: safeError(failure)]
+            throw failure
         } finally {
             guard.set(false)
             schedulePending(run)
@@ -242,6 +245,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 uncertainAttempt: revision.inFlight.uncertainAttempt, deliveryKey: revision.inFlight.deliveryKey]] }
         if(runtimeStatus.ai!=null)copy.ai=new LinkedHashMap(runtimeStatus.ai)
         ['sync', 'todoist-items', 'calendar'].each { if (runtimeStatus[it] != null) copy[it] = new LinkedHashMap(runtimeStatus[it]) }
+        copy.slackRecovery = [retainedRequests: conversations.recoverableEventPayloads().size(),
+            retryTimerScheduled: recoveryTimerScheduled.get()]
         Map live = RunDiagnostics.shared().liveSnapshot()
         if (live) copy.diagnostics = live.collect { id, row ->
             [run_id: row.run_id, phase: row.phase, elapsed_ms: row.elapsed_ms, checked: row.checked,
@@ -413,7 +418,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
         } catch (Throwable t) {
             safeReply(event.channelId, requestThread, "Request failed safely: ${safeError(t)}", "command-error:${event.eventId}")
-            if (!(t instanceof IllegalArgumentException) && !(t instanceof ProposalRetryable)) throw t
+            // Busy writers and changed baselines are deferred work, not completed commands.
+            // Let the owning event handler retain them for the existing recovery drain.
+            if (!(t instanceof IllegalArgumentException)) throw t
         } finally {
             if (requestThread && !informational) safeClearStatus(event.channelId, requestThread)
         }
@@ -1494,17 +1501,20 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private String formatStatus() {
         String header = "Readiness: `${started.get() ? 'ready' : 'stopped'}`; Socket Mode: `${surface.isConnected() ? 'connected' : 'disconnected'}`."
+        Map snapshot = statusSnapshot()
         List<String> runs = config.planningRuns().collect { Map run ->
             String name = run.name.toString()
-            Map status = statusSnapshot()[name] as Map
+            Map status = snapshot[name] as Map
             String last = status.completedAt ?: status.at ?: 'never'
             String next = status.nextRunAt ?: 'not scheduled'
             if (run.calendar) return "• `${name}`: `${status.state}`; next calendar `${status.nextCalendarLocal}` (${status.nextCalendarRunAt}); occurrence `${status.occurrence ?: status.lastOccurrence}`; retry `${status.retryAt ?: 'none'}` attempt `${status.retryAttempt}`; skipped `${status.skippedCount}` `${status.skippedRange ?: ''}`; possible duplicate `${status.possibleDuplicate}` key `${status.deliveryKey ?: 'none'}`"
             "• `${name}`: `${status.state}`; active `${running[name]?.get() == true}`; pending `${pending[name]?.get() == true}`; last `${last}`; next `${next}`"
         }
-        Map authorities = statusSnapshot().authorities
+        Map authorities = snapshot.authorities
         String authority = "Authorities: forward sync `${authorities.forwardSync}`, reverse sync `${authorities.reverseSync}`, lifecycle `${authorities.lifecycle}`, plan mode `${authorities.planMode}`."
         String sync = "Sync: `${runtimeStatus['sync']?.state ?: 'DISABLED'}`; last success `${runtimeStatus['sync']?.lastSuccessAt ?: 'never'}`; next `${runtimeStatus['sync']?.nextRunAt ?: 'not scheduled'}`."
+        Map recovery = snapshot.slackRecovery
+        String slackRecovery = "Slack recovery: retained requests `${recovery.retainedRequests}`; retry timer scheduled `${recovery.retryTimerScheduled}`."
         String diagnostics = ''
         Map live = RunDiagnostics.shared().liveSnapshot()
         if (live) {
@@ -1512,7 +1522,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 "Progress: phase `${row.phase ?: 'waiting'}` checked `${row.checked}/${row.total ?: 'unknown'}` elapsed `${row.elapsed_ms} ms`."
             }.join('\n')
         }
-        ([header, authority, sync, diagnostics] + (runs ?: ['No planning runs configured.'])).findAll { it }.join('\n')
+        ([header, authority, sync, slackRecovery, diagnostics] + (runs ?: ['No planning runs configured.'])).findAll { it }.join('\n')
     }
 
     private static <T> T inPhase(RunDiagnostics.Scope scope, String phase, Closure<T> action) {

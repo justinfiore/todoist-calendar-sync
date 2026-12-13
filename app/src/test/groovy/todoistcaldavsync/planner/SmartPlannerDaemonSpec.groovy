@@ -1407,6 +1407,80 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon?.close()
     }
 
+    def 'manual Slack planning survives repeated #failure failures and reports an idle failure honestly'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-manual-retry-').toFile()
+        def now = new AtomicReference<>(initial)
+        def scheduler = new ManualScheduler()
+        def surface = new FlakySurface(remainingProposalFailures: failure == 'delivery' ? 4 : 0)
+        def parts = build(state, now, surface, null, null, null, scheduler, null,
+            [output_calendar: null, routing: [mode: 'legacy_rules', labelsToInclude: ['schedule'],
+                rules: [[rule: 'schedule', calendarName: 'Planned']]],
+                daemon: [enabled: true, startup_connectivity_check: false,
+                    planning_runs: [[name: 'daily', horizon: 'P1D', interval: 'PT10M', run_on_startup: false]]],
+                integration: [caldav: [calendars: [[name: 'Planned', url: 'https://calendar.example.test/planned',
+                    auth: [type: 'none'], managed_destination: true]]]]])
+        SmartPlannerDaemon daemon = parts[0]
+        def inbox = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        def event = new MessagingEvent(eventId: 'manual-retry', type: 'command', actorId: 'U1',
+            channelId: 'C123', messageTs: '9.1', text: 'plan daily')
+        daemon.start()
+        if (failure == 'writer busy') daemon.@mutationLock.lock()
+
+        when:
+        try { daemon.handleEvent(event) }
+        catch (IllegalStateException expected) { assert failure == 'delivery' }
+
+        then: 'the failed command remains durable rather than being marked complete'
+        inbox.recoverableEventPayloads()*.eventId == ['manual-retry']
+        daemon.statusSnapshot().daily.state == 'FAILED'
+        !daemon.statusSnapshot().daily.active
+        daemon.statusSnapshot().slackRecovery == [retainedRequests: 1, retryTimerScheduled: true]
+
+        when: 'status and unrelated completion signals must not bypass the retry timer'
+        daemon.handleEvent(new MessagingEvent(eventId: 'manual-status', type: 'command', actorId: 'U1',
+            channelId: 'C123', messageTs: '9.2', text: 'status'))
+
+        then:
+        surface.delegate.replies.last().text.contains('`FAILED`')
+        surface.delegate.replies.last().text.contains('Slack recovery: retained requests `1`; retry timer scheduled `true`')
+        inbox.recoverableEventPayloads()*.eventId == ['manual-retry']
+
+        when: 'four failures do not exhaust the retained request'
+        (1..3).each { attempt ->
+            new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+                assert scheduler.oneShot.size() == attempt
+            }
+            now.set(initial.plusSeconds(attempt * 5L))
+            scheduler.oneShot[attempt - 1].command.run()
+            new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+                assert scheduler.oneShot.size() == attempt + 1
+                assert inbox.recoverableEventPayloads()*.eventId == ['manual-retry']
+                assert daemon.statusSnapshot().daily.state == 'FAILED'
+                assert !daemon.statusSnapshot().daily.active
+            }
+        }
+        if (failure == 'writer busy') daemon.@mutationLock.unlock()
+        now.set(initial.plusSeconds(20))
+        scheduler.oneShot[3].command.run()
+
+        then: 'the same command eventually publishes once and is completed'
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert surface.delegate.proposals.size() == 1
+            assert inbox.recoverableEventPayloads().empty
+            assert daemon.statusSnapshot().daily.state == 'WAITING_FOR_FEEDBACK'
+            assert !daemon.statusSnapshot().daily.active
+            assert daemon.statusSnapshot().slackRecovery == [retainedRequests: 0, retryTimerScheduled: false]
+        }
+
+        cleanup:
+        if (daemon?.@mutationLock?.isHeldByCurrentThread()) daemon.@mutationLock.unlock()
+        daemon?.close()
+
+        where:
+        failure << ['writer busy', 'delivery']
+    }
+
     def 'transient scheduled failure records bounded retry and later succeeds without stopping daemon'() {
         given:
         File state = Files.createTempDirectory('smartplanner-retry-').toFile()
