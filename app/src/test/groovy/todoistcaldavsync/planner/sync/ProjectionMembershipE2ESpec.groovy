@@ -63,6 +63,7 @@ class ProjectionMembershipE2ESpec extends Specification {
     boolean omitCalendarDelta
     Closure afterCreate
     Closure beforeInventoryRead
+    Closure beforeCensusRead
     ProjectionCalendarGateway calendar
     TodoistScheduleGateway todoist
     ApplicationStateStore store
@@ -142,6 +143,9 @@ class ProjectionMembershipE2ESpec extends Specification {
             String destination = parts[3]
             if (method == 'GET' && parts.size() == 5) {
                 if (destination == unavailableDestination) return aResponse().withStatus(503).build()
+                if (request.queryParameter('fields').isPresent() && request.queryParameter('fields').firstValue().contains('plannerUid')) {
+                    beforeCensusRead?.call()
+                }
                 def parameter = request.queryParameter('privateExtendedProperty')
                 String uid = parameter.isPresent() ? parameter.firstValue() : null
                 String iCalUid = request.queryParameter('iCalUID').isPresent() ? request.queryParameter('iCalUID').firstValue() : null
@@ -171,7 +175,8 @@ class ProjectionMembershipE2ESpec extends Specification {
                 key = destination + ':' + body.id
                 if (events.containsKey(key) || tombstones.containsKey(key)) return aResponse().withStatus(409).build()
                 mutations << 'create:' + key
-                events[key] = body + [destination: destination, etag: '"created"', updated: '2026-11-24T13:00:00Z']
+                events[key] = body + [destination: destination, iCalUID: body.id + '@google.test',
+                    etag: '"created"', updated: '2026-11-24T13:00:00Z']
                 afterCreate?.call()
                 if (interruptAfterCreate == mutations.count { it.startsWith('create:') }) {
                     return aResponse().withStatus(503).build()
@@ -248,7 +253,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         source = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(target) + [etag: '"original"', lastModified: '2026-11-24T11:00:00Z'])
         events.clear()
         events['work:' + source.id] = [id: source.id, summary: source.title, description: source.description,
-            etag: source.etag, updated: source.lastModified.toString(), destination: 'work',
+            iCalUID: source.id + '@google.test', etag: source.etag, updated: source.lastModified.toString(), destination: 'work',
             extendedProperties: [private: [plannerUid: source.uid]],
             start: [dateTime: source.start.toString()], end: [dateTime: source.end.toString()]]
         // Reinitialization only occurs before a test starts provider mutation.
@@ -299,6 +304,51 @@ class ProjectionMembershipE2ESpec extends Specification {
             delays << unit.toMillis(delay)
             super.schedule({ } as Runnable, 1L, TimeUnit.DAYS)
         }
+    }
+
+    def 'routed proposal performs a fresh census outside the writer lease after an empty lifecycle poll'() {
+        given:
+        Map root = runtimeRoot()
+        root.planner.tasks = [scheduling_eligible_labels: ['work'],
+            recurrence: [enabled: true, rollout_cutoff: '2026-01-01T00:00:00Z']]
+        root.planner.daemon = [enabled: true, startup_connectivity_check: false,
+            planning_runs: [[name: 'daily', horizon: 'P1D', interval: 'PT10M', run_on_startup: false]]]
+        root.planner.messaging = [enabled: true, provider: 'slack', slack_mode: 'socket_mode', destination: 'C1',
+            bot_token_env: 'FIXTURE_BOT', app_token_env: 'FIXTURE_APP']
+        def app = application(root)
+        def scheduler = new ManualSyncScheduler()
+        def surface = new InMemoryMessagingSurface()
+        def daemon = new SmartPlannerDaemon(app, surface, { Instant.parse('2026-11-24T00:00:00Z') }, scheduler)
+        daemon.start()
+        def calendarLists = urlPathMatching('/calendar/v3/calendars/.+/events')
+        server.resetRequests()
+        beforeCensusRead = {
+            def lease = new ApplicationStateStore(directory).tryMutationLease()
+            assert lease.present
+            lease.get().call()
+        }
+
+        when:
+        scheduler.polls.last().run()
+
+        then:
+        itemCursors == ['*', 'items-1']
+        daemon.statusSnapshot()['todoist-items'].processed == 0
+        server.verify(0, getRequestedFor(calendarLists))
+
+        when:
+        def proposal = daemon.runNow('daily')
+
+        then:
+        proposal.status == 'ACTIVE'
+        server.verify(2, getRequestedFor(calendarLists).withQueryParam('fields', containing('plannerUid')))
+        server.verify(2, getRequestedFor(calendarLists).withQueryParam('timeMin', matching('.+')))
+        server.verify(4, getRequestedFor(calendarLists))
+        server.verify(1, getRequestedFor(urlPathEqualTo('/todoist/tasks')))
+        mutations.empty
+
+        cleanup:
+        daemon?.close()
     }
 
     def 'Google delta sync avoids unchanged resource reads but refreshes changed resources and full audits'() {

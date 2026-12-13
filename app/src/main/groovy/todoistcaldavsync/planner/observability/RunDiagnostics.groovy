@@ -49,14 +49,14 @@ final class RunDiagnostics {
     ] as Set
     static final Set<String> PHASES = [
         'pre_plan_reconciliation', 'todoist_input_read', 'calendar_input_read',
-        'projection_exact_reads', 'projection_verification', 'availability_weather',
+        'projection_exact_reads', 'projection_identity_census', 'projection_verification', 'availability_weather',
         'plan_build', 'plan_persist', 'render', 'publish', 'publication_finalize',
         'sync_read', 'sync_reconcile', 'sync_write', 'items_poll', 'maintenance',
         'queue_wait', 'lock_wait', 'application_retry_wait', 'slack_delivery'
     ] as Set
     static final Set<String> OPERATIONS = [
         'events_range_list', 'events_changes_list', 'identity_icaluid_list',
-        'identity_planneruid_list', 'event_get', 'event_create', 'event_update',
+        'identity_planneruid_list', 'proposal_identity_census', 'event_get', 'event_create', 'event_update',
         'event_delete', 'event_import', 'calendar_list', 'calendar_create',
         'tasks_list', 'projects_list', 'task_get', 'account_get', 'items_sync',
         'task_due_update', 'item_update'
@@ -643,7 +643,7 @@ final class RunDiagnostics {
             String previous = this.phase
             this.phase = phaseName
             spans.addLast(span)
-            emit('phase_start', baseEvent() + [phase: phaseName, span: span.sequence])
+            emit('phase_start', baseEvent() + [phase: phaseName, span: span.sequence] + providerSnapshot())
             Throwable failure = null
             try {
                 action.call()
@@ -657,7 +657,8 @@ final class RunDiagnostics {
                 completedPhases << span.toMap()
                 spans.removeLast()
                 this.phase = spans.isEmpty() ? previous : spans.peekLast().name
-                emit('phase_end', baseEvent() + span.toMap() + providerSnapshot())
+                emit('phase_end', baseEvent() + span.toMap() + providerSnapshot() +
+                    [checked: checked.get(), total: total.get() < 0 ? null : total.get(), workload: new LinkedHashMap(workload)])
             }
         }
 

@@ -1,6 +1,7 @@
 package todoistcaldavsync.planner.sync
 
 import todoistcaldavsync.planner.adapters.CalendarReadGateway
+import todoistcaldavsync.planner.adapters.GoogleCalendarApiGateway
 import todoistcaldavsync.planner.adapters.ProjectionCalendarGateway
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.*
@@ -35,13 +36,18 @@ final class RoutedPlanningInputs {
         if (ids.size() != source.tasks.size() || ids != (plan.tasks*.id as Set) || !end.isAfter(start)) {
             throw new IllegalStateException('routed source does not bind the planned tasks/range')
         }
-        Map fresh = prepare(inventory, calendar.fetchEvents(start, end), start, end, plan.createdAt,
-            [] as Set, ids).source as Map
+        Map fresh = collectInputs(inventory, calendar.fetchEvents(start, end), start, end, plan.createdAt,
+            [] as Set, ids, null, false).source as Map
         if (fresh != source) throw new IllegalStateException('routed source changed after proposal; request fresh review')
     }
 
     Map prepare(List<Task> inventory, List<CalendarEvent> events, Instant start, Instant end, Instant now,
                 Set<String> frozenIds = [] as Set, Set<String> planningIds = null, Map capturedState = null) {
+        collectInputs(inventory, events, start, end, now, frozenIds, planningIds, capturedState, true)
+    }
+
+    private Map collectInputs(List<Task> inventory, List<CalendarEvent> events, Instant start, Instant end, Instant now,
+                              Set<String> frozenIds, Set<String> planningIds, Map capturedState, boolean proposal) {
         Map captured = capturedState == null ? store.capturePlanningState() : capturedState
         if (ApplicationStateStore.hasPendingPlanningOperations(captured)) {
             throw new IllegalStateException('pending routed operation blocks planning; reconcile first')
@@ -55,6 +61,15 @@ final class RoutedPlanningInputs {
         List<ScheduledBlock> current = []
         Set<String> coverage = [] as Set
         List<CalendarEvent> reads = new ArrayList<>(events)
+        GoogleCalendarApiGateway google = proposal && calendar instanceof GoogleCalendarApiGateway ?
+            (GoogleCalendarApiGateway) calendar : null
+        RunDiagnostics.Scope verification = RunDiagnostics.current()
+        if (google != null) {
+            verification?.workload('horizon_seconds', java.time.Duration.between(start, end).seconds)
+            verification?.workload('configured_calendar_count', google.configuredCalendarCount)
+            verification?.workload('pre_plan_sync', 0)
+            verification?.workload('owned_projections_verified', 0)
+        }
         // A bounded list may omit an existing projection of a task that planning could move into the horizon.
         records.values().findAll { it.status == 'current' }.each { Map record ->
             CalendarEvent baseline = ProjectionMetadata.eventFromMap(record.event as Map)
@@ -64,24 +79,31 @@ final class RoutedPlanningInputs {
                     (calendar as ProjectionCalendarGateway).readResource(baseline.calendarName, baseline.id)
                 }
                 if (live == null) throw new IllegalStateException('missing current projection; reconcile cancellation before planning')
+                if (google != null) ProjectionMetadata.requireUnchanged(baseline, live)
                 reads << live
             }
         }
+        verification?.setTotal(reads.size())
+        Set<String> identities = google == null ? null : reads.findAll { isOwnedInput(it) }*.uid as Set<String>
+        Map<String, CalendarEvent> census = google == null ? null : inPhase('projection_identity_census') {
+            google.censusProposalIdentities(identities)
+        }
+        int verifiedCount = 0
         reads.each { CalendarEvent event ->
-            if (!config.routing.destinations.contains(event.calendarName) ||
-                !(ManagedEventIds.isPlannerUid(event.uid) || ManagedEventIds.hasOwnershipMarker(event.description) ||
-                    (event.description ?: '').contains(ProjectionMetadata.PREFIX))) {
+            if (!isOwnedInput(event)) {
                 blockers << event
                 return
             }
             ProjectionMetadata metadata = ProjectionMetadata.read(event)
             String key = ApplicationStateStore.projectionKey(event)
             if (owned.containsKey(key)) throw new IllegalStateException('duplicate routed resource in planning inputs')
-            RunDiagnostics.Scope verification = RunDiagnostics.current()
-            verification?.setTotal((verification.snapshot(false).total ?: reads.size()) as Integer)
-            CalendarEvent verified = inPhase('projection_verification') { calendar.findEventByUid(event.uid) }
-            ProjectionMetadata.requireUnchanged(event, verified)
-            verification?.markChecked()
+            inPhase('projection_verification') {
+                CalendarEvent verified = census != null ? census[event.uid] : calendar.findEventByUid(event.uid)
+                ProjectionMetadata.requireUnchanged(event, verified)
+                verification?.markChecked()
+                verifiedCount++
+                if (google != null) verification?.workload('owned_projections_verified', verifiedCount)
+            }
             if (metadata.value.historical) {
                 if (metadata.isDateMarker() && event.transparent) return
                 blockers << event
@@ -177,6 +199,12 @@ final class RoutedPlanningInputs {
                 },
                 projections: owned.keySet().toSorted().collect { ProjectionMetadata.eventMap(owned[it]) },
                 projectionState: records]]
+    }
+
+    private boolean isOwnedInput(CalendarEvent event) {
+        config.routing.destinations.contains(event.calendarName) &&
+            (ManagedEventIds.isPlannerUid(event.uid) || ManagedEventIds.hasOwnershipMarker(event.description) ||
+                (event.description ?: '').contains(ProjectionMetadata.PREFIX))
     }
 
     private static <T> T inPhase(String phase, Closure<T> action) {

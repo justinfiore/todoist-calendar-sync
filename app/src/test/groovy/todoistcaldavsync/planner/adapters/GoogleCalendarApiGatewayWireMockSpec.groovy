@@ -292,6 +292,65 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         noMutations()
     }
 
+    def 'one census reads 21 calendars without UID filters and counts a dual key once'() {
+        given:
+        def extra = (1..19).collect { [name: "Extra ${it}".toString(), id: "extra-${it}".toString(), role: 'hard_blocker'] }
+        def api = gateway(config: googleConfig(extra))
+        def paths = ['output-id', 'blocker/id'] + extra*.id
+        paths.each { id ->
+            def resource = timed('same-resource-id', 'shared-uid', 'Owned',
+                '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
+            // The duplicate uses only the provider UID, and has the same id on another calendar.
+            if (id != 'output-id') resource.remove('extendedProperties')
+            server.stubFor(get(urlPathEqualTo("/calendar/v3/calendars/${encoded(id)}/events"))
+                .withQueryParam('iCalUID', absent()).withQueryParam('privateExtendedProperty', absent())
+                .withQueryParam('timeMin', absent()).withQueryParam('timeMax', absent())
+                .withQueryParam('fields', containing('extendedProperties/private/plannerUid'))
+                .willReturn(okJson(eventsResponse((id == 'output-id' || (duplicate && id == 'extra-19')) ? [resource] : []))))
+        }
+
+        expect:
+        if (duplicate) {
+            try {
+                api.censusProposalIdentities(['shared-uid'] as Set)
+                assert false: 'expected duplicate to block the census'
+            } catch (GoogleCalendarApiGateway.GoogleCalendarGatewayException failure) {
+                assert failure.classification == 'UID_COLLISION'
+            }
+        } else {
+            assert api.censusProposalIdentities(['shared-uid'] as Set)['shared-uid'].id == 'same-resource-id'
+        }
+        paths.each { server.verify(1, getRequestedFor(urlPathEqualTo("/calendar/v3/calendars/${encoded(it)}/events"))) }
+        server.allServeEvents.size() == 21
+
+        where:
+        duplicate << [false, true]
+    }
+
+    def 'census fails closed on #problem'() {
+        given:
+        def path = urlPathEqualTo('/calendar/v3/calendars/output-id/events')
+        Map resource = timed('id', 'uid', 'Owned', '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
+        if (problem == 'malformed planner UID') resource.extendedProperties.private.plannerUid = [uid: 'uid']
+        if (problem == 'missing iCalUID') resource.remove('iCalUID')
+        List items = problem == 'too many results' ? [resource, resource] : (problem == 'repeated token' ? [] : [resource])
+        server.stubFor(get(path).willReturn(okJson(eventsResponse(items, problem == 'repeated token' ? 'again' : null))))
+
+        when:
+        gateway(maxEventsPerCalendar: 1).censusProposalIdentities(['uid'] as Set)
+
+        then:
+        def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
+        failure.classification == classification
+
+        where:
+        problem                 | classification
+        'repeated token'        | 'PAGINATION_LIMIT'
+        'too many results'      | 'RESULT_LIMIT'
+        'malformed planner UID' | 'MALFORMED_RESPONSE'
+        'missing iCalUID'       | 'MALFORMED_RESPONSE'
+    }
+
     def "global iCalUID lookup returns absent or one live event and detects cross-calendar collisions"() {
         given:
         stubUidLookup('output-id', 'planner-uid', [])
@@ -301,6 +360,8 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         gateway().findEventByUid('planner-uid') == null
         server.verify(2, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.*/events'))
             .withQueryParam('iCalUID', equalTo('planner-uid')))
+        server.verify(2, getRequestedFor(urlPathMatching('/calendar/v3/calendars/.*/events'))
+            .withQueryParam('privateExtendedProperty', equalTo('plannerUid=planner-uid')))
         noMutations()
 
         when:
@@ -683,7 +744,7 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         def response = aResponse().withStatus(status).withBody(JsonOutput.toJson(
             [error: [errors: [[reason: reason]]]]))
         if (hint != null) response.withHeader('Retry-After', hint)
-        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited')).willReturn(response))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events')).willReturn(response))
         server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other')).willReturn(notFound()))
         Instant now = Instant.parse('2026-12-07T00:00:00Z')
         List<Long> waits = []
@@ -694,12 +755,12 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         def scope = diagnostics.open(kind: 'lifecycle', trigger: 'items_poll', workId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
 
         when:
-        api.readResource('Output', 'limited')
+        api.censusProposalIdentities(['uid'] as Set)
 
         then:
         def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
         failure.classification == 'RATE_LIMIT'
-        server.verify(3, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events/limited')))
+        server.verify(3, getRequestedFor(urlPathEqualTo('/calendar/v3/calendars/output-id/events')))
 
         when:
         def other = api.readResource('Output', 'other')
@@ -854,7 +915,7 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
 
     def 'an unrelated forbidden response never establishes a Google quota cooldown'() {
         given:
-        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/forbidden'))
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events'))
             .willReturn(aResponse().withStatus(403).withHeader('Retry-After', '90')
                 .withBody('{"error":{"errors":[{"reason":"notACalendarUser"}]}}')))
         server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/output-id/events/other')).willReturn(notFound()))
@@ -862,7 +923,7 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         def api = gateway(readAttempts: 3, sleeper: { long millis -> waits << millis })
 
         when:
-        api.readResource('Output', 'forbidden')
+        api.censusProposalIdentities(['uid'] as Set)
 
         then:
         def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
@@ -945,13 +1006,13 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         new GoogleCalendarApiGateway(options)
     }
 
-    private static CalendarProviderConfig.GoogleCalendarApiConfig googleConfig() {
+    private static CalendarProviderConfig.GoogleCalendarApiConfig googleConfig(List extra = []) {
         new CalendarProviderConfig.GoogleCalendarApiConfig(
             Path.of('/ignored/client.json'), Path.of('/ignored/token'), Path.of('/ignored/qa-token'),
             'owner@example.test', 8787, [
                 [name: 'Output', id: 'output-id', role: 'managed_output'],
                 [name: 'Blockers', id: 'blocker/id', role: 'hard_blocker']
-            ])
+            ] + extra)
     }
 
     private void stubUidLookup(String calendarId, String uid, List<Map> items) {
