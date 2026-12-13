@@ -638,7 +638,9 @@ A matched proof requires the same horizon, owned projections verified, configure
 
 The manual Slack handler stopped after three attempts. Its `retry_pending=true` status did not schedule a fourth attempt. Changing that handler is a separate follow-up, as is durable census resume. Fresh preparation never falls back to Google per-event UID searches; apply still reads live resources independently.
 
-The census uses the existing limits of 20 pages or 5,000 event rows per calendar by default, including unrelated events returned by Google. A calendar over either limit, or a list without a valid final token, blocks proposal preparation. Diagnostics keep provider calls cumulative through a baseline recapture, while `preparation_passes` counts gathers and checked/total describe the current gather. For failed verification, use the failed phase's matched end snapshot rather than a later terminal summary to measure phase cost. An attempt with `delivery_receipt_recovered=1` confirms prior delivery when the surface is Slack; it is not a fresh publication benchmark.
+The full-history census has separate limits of 200 pages or 50,000 event rows per calendar, including unrelated events returned by Google. These are adapter guards, not YAML settings; ordinary reads retain their existing default limits of 20 pages or 5,000 rows. The census processes each page as it arrives and retains only matching identities instead of accumulating unrelated calendar history. A calendar over either census limit, or a list without a valid final token, still blocks proposal preparation; finding every requested identity does not justify accepting an incomplete scan.
+
+Diagnostics keep provider calls cumulative through a baseline recapture, while `preparation_passes` counts gathers and checked/total describe the current gather. For failed verification, use the failed phase's matched end snapshot rather than a later terminal summary to measure phase cost. An attempt with `delivery_receipt_recovered=1` confirms prior delivery when the surface is Slack; it is not a fresh publication benchmark.
 
 Example success report:
 
