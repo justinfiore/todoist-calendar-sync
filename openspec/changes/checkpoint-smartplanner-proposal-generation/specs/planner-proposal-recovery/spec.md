@@ -7,23 +7,23 @@ Recover costly calendar-scheduled proposal generation after process or host inte
 ## ADDED Requirements
 
 ### Requirement: Scheduled generation recovers committed read work
-Calendar-scheduled proposal generation SHALL preserve committed read-only progress on persistent storage across OOM, process termination, service deployment restart and host restart. Recovery SHALL retain the admitted occurrence and delivery identity. It SHALL reuse complete safe units, not repeat all completed projection verification, and SHALL NOT depend on shutdown handlers.
+Calendar-scheduled proposal generation SHALL preserve committed read-only progress on persistent storage across OOM, process termination, service deployment restart and host restart. Recovery SHALL retain the admitted occurrence and delivery identity, reuse safe committed read units, and SHALL NOT depend on shutdown handlers.
 
-#### Scenario: Restart midway through projection verification
-- **WHEN** 60 of 100 projection verifications are durably completed for three configured calendars and unchanged saved inputs pass recovery validation
-- **THEN** none of the 360 completed one-page identity searches SHALL be reissued, and the remaining 40 verifications SHALL still perform both identity searches on every calendar
-- **AND** validation, pagination, retry and startup requests SHALL be counted separately from avoided searches and included in total request comparisons
+#### Scenario: Restart midway through the identity census
+- **WHEN** committed range and census pages and exact reads pass recovery validation but census pagination is unfinished
+- **THEN** recovery SHALL reuse those committed units and dispatch only remaining preparation pages and required exact reads, with no per-event UID searches
+- **AND** proof, retry and startup dispatches SHALL be counted separately from avoided logical reads and included in total request comparisons
 
 #### Scenario: Process dies between commit boundaries
-- **WHEN** termination occurs after a page or verification result is written but before its progress reference is durable
+- **WHEN** termination occurs after a page or exact-read result is written but before its progress reference is durable
 - **THEN** recovery SHALL use the last fully committed dependency set and SHALL repeat at most that uncommitted read unit without accepting partial results
 
 ### Requirement: Recovery validates complete source dependencies
 Before reusing unprepared generation work, the system SHALL validate its source, authenticated principal, local state and complete dependency identity. Google reuse SHALL require complete change evidence for all configured input and identity scopes. Todoist task/project inventory SHALL be recollected and compared on restart; a REST cursor or elapsed-age bound SHALL NOT prove unchanged inputs.
 
 #### Scenario: New collision outside the planning horizon
-- **WHEN** a saved verification exists and a same-identity resource is subsequently created on another configured calendar outside the horizon
-- **THEN** full-scope change evidence SHALL invalidate saved Calendar-dependent work, and fresh lookup SHALL retain collision refusal
+- **WHEN** a saved census page or exact read exists and a same-identity resource is subsequently created on another configured calendar outside the horizon
+- **THEN** full-scope change evidence SHALL invalidate saved Calendar-dependent work, and a fresh census SHALL retain collision refusal
 
 #### Scenario: Todoist task or local sync baseline changes
 - **WHEN** task Due, native duration, recurrence, project, eligibility or membership changes, or local projection/operation/commit evidence no longer matches the saved baseline
@@ -64,11 +64,11 @@ Accepted inputs and completed plans SHALL have recoverable boundaries, but unpre
 
 #### Scenario: OOM during scheduling
 - **WHEN** scheduling dies after inputs were durably accepted
-- **THEN** restart SHALL validate saved inputs and restart computation using safe inputs, not repeat completed Google verification solely because scheduling was interrupted
+- **THEN** restart SHALL validate saved inputs and restart computation using safe inputs without repeating their census pages or exact reads solely because scheduling was interrupted
 
 #### Scenario: Edit after acceptance
 - **WHEN** either provider changes after accepted capture and the informational proposal is subsequently delivered and explicitly approved
-- **THEN** apply SHALL perform the existing fresh exact stale-source checks and refuse changed inputs before dependent writes; generation recovery SHALL confer no approval
+- **THEN** apply SHALL perform the existing fresh exact stale-source checks and refuse changed inputs before dependent writes; neither a saved census page nor a saved exact read SHALL count as apply-time evidence
 
 ### Requirement: Prepared publication takes precedence over checkpoint recovery
 Once the complete PREPARED message is durable, recovery SHALL retain its exact payload, plan binding and delivery key regardless of sidecar expiry or later edits. Existing Slack receipt adoption, uncertain-send/duplicate handling, conversation selection and supersession SHALL remain authoritative. Sidecar loss SHALL NOT regenerate a possibly sent proposal.
@@ -93,5 +93,5 @@ Proposal network reads, checkpoint I/O, validation and computation SHALL run out
 Recovery SHALL distinguish resumed units, invalidated units and avoided logical reads from actual provider requests including proof, retries and failures. Concurrent sync traffic SHALL have separate attribution. Operational logging SHALL exclude provider identities, payloads, page/sync tokens and credentials; stored snapshots SHALL be service-user-only and SHALL NOT contain access credentials.
 
 #### Scenario: Restart saves work but performs validation calls
-- **WHEN** recovery reuses 60 completed projection units but performs change and inventory validation while independent sync also runs
-- **THEN** actual Google and Todoist requests SHALL include recovery validation/retry traffic, separate sync traffic, and exclude reused units from physical request totals without leaking source data
+- **WHEN** recovery reuses committed pages or exact reads but performs change and inventory validation while independent sync also runs
+- **THEN** actual provider totals SHALL count each recovery dispatch once, identify sync separately, and report reused units as avoided work without counting them as new HTTP attempts or leaking source data

@@ -3,16 +3,21 @@
 ## ADDED Requirements
 
 ### Requirement: Proposal reads support bounded safe continuation
-Proposal input pagination SHALL expose durable continuation boundaries bound to exact provider/calendar/query identity and cumulative limits. Continuation SHALL retain existing range expansion, both global UID search branches, physical-resource deduplication and collision refusal. Partial pages or partially searched scopes SHALL NOT become a complete lookup.
+Ranged reads and the preparation identity census SHALL expose durable page boundaries bound to provider, calendar, exact query, page size and cumulative bounds. Partial collections SHALL NOT become complete inputs. Preparation and resume SHALL NOT issue per-event UID searches. Single-UID lookup outside preparation SHALL keep its existing semantics.
 
-#### Scenario: Projection identity search is interrupted
-- **WHEN** a proposal completes the iCalendar UID search but is interrupted midway through private planner UID pagination
-- **THEN** recovery SHALL finish every required branch/calendar before treating identity verification as complete, subject to source validation
-- **AND** a resource matching both branches SHALL be counted once by physical calendar/resource identity
+#### Scenario: Identity census is interrupted
+- **WHEN** a proposal is interrupted after a census page is committed and its coverage proof still holds at recovery
+- **THEN** recovery SHALL continue from the next unseen page and finish every configured calendar before verifying identities
+- **AND** a resource matching both keys SHALL count once by physical calendar/resource identity and cross-calendar collisions SHALL still fail closed
 
 #### Scenario: Cursor fails or query changes
-- **WHEN** a saved page token expires or its query, calendar mapping or page size differs
+- **WHEN** a saved page token expires or repeats, its query, calendar mapping, page size or bounds differ, or its committed page chain is incomplete or corrupt
 - **THEN** the incomplete query SHALL restart from page one without mixing old pages with fresh results or resetting cumulative bounds to bypass limits
+
+#### Scenario: Exact resource verification resumes
+- **WHEN** a committed exact projection read is recovered with valid change proof
+- **THEN** it SHALL be reusable only for the same recorded calendar and resource ID and SHALL pass the live-field comparison required in preparation
+- **AND** missing or cancelled resources SHALL still block preparation; saved absence SHALL NOT count as cancellation
 
 ### Requirement: Proposal reuse has independent complete change coverage
 Google proposal recovery SHALL obtain its own full-scope change anchors for every configured input/UID calendar before dependent reads. Coverage SHALL include arbitrary creations, edits and deletions, including recurring masters and outside-range resources. It SHALL NOT reuse or mutate routed sync cursor/inbox state, filtered ownership evidence or bounded-range reads as global change proof.
