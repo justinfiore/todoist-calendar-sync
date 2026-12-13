@@ -780,6 +780,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
 
     /** One cooldown for all reads and writes sharing this production Google gateway. */
     private void observeRateLimit(int status, String reason, java.net.http.HttpHeaders headers) {
+        Long cooldownMillis = null
         synchronized (cooldownLock) {
             Instant now = clock.get()
             if (status == 429 || reason != null) {
@@ -789,10 +790,13 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
                 long delay = Math.max(fallback, seconds == null ? 0L : seconds * 1000L)
                 Instant next = now.plusMillis(delay)
                 if (next.isAfter(retryAt)) retryAt = next
-                LOG.warning("Google Calendar rate limit HTTP ${status}${reason ? ' (' + reason + ')' : ''}; shared cooldown ${Duration.between(now, retryAt).toMillis()} ms".toString())
+                cooldownMillis = Duration.between(now, retryAt).toMillis()
             } else if (status >= 200 && status < 300 && !now.isBefore(retryAt)) {
                 rateLimitStreak = 0
             }
+        }
+        if (cooldownMillis != null) {
+            LOG.warning("Google Calendar rate limit HTTP ${status}${reason ? ' (' + reason + ')' : ''}; shared cooldown ${cooldownMillis} ms".toString())
         }
     }
 
