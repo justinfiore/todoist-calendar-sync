@@ -1,0 +1,355 @@
+package todoistcaldavsync.planner.messaging
+
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import spock.lang.Specification
+import todoistcaldavsync.planner.domain.*
+import todoistcaldavsync.planner.scheduling.DeadlinePolicy
+import todoistcaldavsync.planner.state.*
+
+import java.nio.file.Files
+import java.time.*
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+class ProposalReviewSpec extends Specification {
+    final Instant start = Instant.parse('2026-12-21T05:00:00Z')
+    final ZoneId zone = ZoneId.of('America/New_York')
+
+    /** Authored retained candidates, translated from design/review-popup.html. Never call the scheduler here. */
+    private Message candidate(int revision) {
+        String html = new File('../openspec/changes/redesign-proposal-review/design/review-popup.html').text
+        List titles = new JsonSlurper().parseText((html =~ /const titles=(\[.*?\]);/)[0][1].replace("'", '"'))
+        List<Task> tasks = titles.withIndex().collect { String title, int i ->
+            Task.builder().id("example-${i + 1}").content(title).priority(3)
+                .deadline(i == 1 ? Instant.parse('2026-12-23T04:59:59Z') : null)
+                .nativeDuration(Duration.ofMinutes(i == 2 ? 60 : 30))
+                .effectiveDuration(Duration.ofMinutes(i == 0 && revision >= 2 ? 90 : i == 2 && revision != 3 ? 60 : 30))
+                .durationSource('authored-fixture')
+                .build()
+        }
+        tasks += (0..<32).collect { Task.builder().id("kept-${it}").content("Existing placement ${it + 1}")
+            .effectiveDuration(Duration.ofMinutes(30)).durationSource('authored-fixture').build() }
+        tasks += ['Prepare quarterly tax estimate', 'Renew parking permit', 'Review insurance options', 'Update portfolio'].withIndex().collect { String title, int i ->
+            Task.builder().id("risk-${i}").content(title).priority(4 - i)
+                .deadline(Instant.parse('2026-12-25T04:59:59Z')).effectiveDuration(Duration.ofMinutes(30)).durationSource('authored-fixture').build()
+        }
+        List<ScheduledBlock> blocks = []
+        List<PlanChange> changes = []
+        tasks.take(56).eachWithIndex { Task task, int i ->
+            if (i == 1 && revision == 2) return
+            Instant at = i < 24 ? start.plusSeconds(([0, 2, 3, 4][i.intdiv(6)] * 24 + 9 + i % 6) * 3600) : start.plusSeconds((9 + i) * 3600)
+            if (i < 3) at = start.plusSeconds((24 + (i == 2 ? 15 : 9)) * 3600 + (i == 1 ? (revision == 3 ? 6 * 3600 + 1800 : 1800) : 0))
+            Duration duration = task.effectiveDuration
+            blocks << ScheduledBlock.builder().id("b-${i}").taskIds([task.id]).title(task.content).start(at).end(at.plus(duration)).build()
+            changes << PlanChange.builder().id("c-${i}").type(i >= 24 ? 'keep' : 'move').taskId(task.id)
+                .previousStart(i >= 24 ? at : start.plusSeconds((72 + 10 + i) * 3600)).previousEnd(i >= 24 ? at.plus(duration) : start.plusSeconds((72 + 10 + i) * 3600 + 1800))
+                .newStart(at).newEnd(at.plus(duration)).reason('Authored retained fixture; not scheduler output').build()
+        }
+        Plan plan = Plan.builder().id("authored-${revision}").version(1).createdAt(start).tasks(tasks)
+            .scheduledBlocks(blocks).changes(changes).build()
+        new MessageRenderer(zone, 'C123', 7, new DeadlinePolicy('hard', null, null, 7, 7, 7, 7, zone))
+            .renderProposal(plan, start, 'weekly', Duration.ofDays(7), null, revision)
+    }
+
+    def 'approved three-candidate fixture exposes displacement recovery and persistent risks independently of scheduler'() {
+        given:
+        def messages = (1..3).collect { candidate(it) }
+        def facts = messages*.metadata*.reviewFacts
+
+        when:
+        def second = ReviewComparison.compare(facts[0], facts[1])
+        def third = ReviewComparison.compare(facts[1], facts[2])
+
+        then:
+        facts*.changeCount == [24, 23, 24]
+        facts.collect { it.risks.size() } == [4, 5, 4]
+        facts*.unchangedCount == [32, 32, 32]
+        facts[0].risks[0].number == 1
+        facts[1].risks[0].number == 1
+        facts[0].risks[0].taskId != facts[1].risks[0].taskId
+        SlackReviewViews.view([message: messages[1].toMap(), status: 'ACTIVE'], [section: 'risks'], 'risk').blocks.toString()
+            .contains("proposal ${messages[1].proposalId}")
+        second.entries.find { it.taskId == 'example-1' }.effect == 'Changed placement'
+        second.entries.findAll { it.taskId == 'example-2' }*.effect == ['Removed placement', 'New Deadline risk']
+        third.entries.findAll { it.taskId == 'example-2' }*.effect == ['Added placement', 'No longer in risk inventory']
+        third.entries.find { it.taskId == 'example-3' }.end == '2026-12-22T20:30:00Z'
+        !third.entries.any { it.taskId == 'example-1' }
+        third.remainingRisks == 4
+        second.unchanged == 54
+        third.unchanged == 54
+
+        and: 'first proposals and verified successors open on different baselines'
+        Map firstState = [:], nextState = [:]
+        SlackReviewViews.view([message: messages[0].toMap(), status: 'ACTIVE'], firstState, 'first')
+        SlackReviewViews.view([message: messages[1].toMap(), status: 'ACTIVE', comparison: second], nextState, 'next')
+        firstState.section == 'changes'
+        nextState.section == 'comparison'
+    }
+
+    def 'comparison preserves repeated identities intervals and scope rather than matching titles or treating missing evidence as zero'() {
+        given:
+        Map original = [rangeStart: start.toString(), rangeEnd: start.plusSeconds(86400).toString(), risks: [], agenda: [
+            [taskId: 'a', title: 'Same title', start: start.plusSeconds(3600).toString(), end: start.plusSeconds(5400).toString()],
+            [taskId: 'a', title: 'Same title', start: start.plusSeconds(7200).toString(), end: start.plusSeconds(9000).toString()],
+            [taskId: 'b', title: 'Same title', start: start.plusSeconds(10800).toString(), end: start.plusSeconds(12600).toString()]]]
+        Map next = new LinkedHashMap(original) + [agenda: [original.agenda[0], original.agenda[2],
+            original.agenda[1] + [end: start.plusSeconds(9900).toString()]]]
+
+        expect:
+        ReviewComparison.compare(original, next).entries*.taskId == ['a']
+        ReviewComparison.compare(original, next).unchanged == 2
+        ReviewComparison.compare(original, next + [rangeEnd: start.plusSeconds(172800).toString()]).rangeChanged
+        ReviewComparison.compare(original, next + [rangeStart: start.plusSeconds(6000).toString()]).entries.any { it.effect.contains('outside shared scope') }
+        !ReviewComparison.compare(null, next).available
+        !ReviewComparison.compare(original, next + [rangeEnd: null]).available
+    }
+
+    def 'publication range lineage and old candidate text survive restart while prepared sends and legacy records confer no evidence'() {
+        given:
+        def directory = Files.createTempDirectory('review-store-')
+        def store = new ConversationStore(directory)
+        def first = candidate(1), second = candidate(2)
+        Map saved = store.retainReview(first.toMap())
+        def record = new ConversationRecord(channelId: 'C123', threadTs: '1000.1', runName: 'weekly',
+            planId: first.planId, planVersion: first.planVersion, planHash: first.planHash, proposalId: first.proposalId,
+            createdAt: start, updatedAt: start)
+
+        expect:
+        !store.reviewByCandidate('C123', '1000.1', first.proposalId, first.planHash)
+
+        when:
+        store.save(record)
+        def successor = store.retainReview(second.withDeliveryKey('successor', [threadTs: '1000.1']).toMap(), first.proposalId)
+        store.save(record.next(planId: second.planId, planVersion: second.planVersion, planHash: second.planHash, proposalId: second.proposalId))
+        store = new ConversationStore(directory)
+
+        then:
+        store.review(saved.reference).activated
+        store.reviewByCandidate('C123', '1000.1', first.proposalId, first.planHash.take(12)).message == first.toMap()
+        store.reviewPredecessor(store.review(successor.reference)).reference == saved.reference
+        store.review(successor.reference).message.metadata.reviewFacts.rangeEnd == '2026-12-28T05:00:00Z'
+        !store.reviewByCandidate('C999', '1000.1', first.proposalId, first.planHash)
+        !store.reviewByCandidate('C123', '1000.1', first.proposalId, 'abcd')
+        !store.reviewByCandidate('C123', '1000.1', first.proposalId, 'f' * 12)
+        !store.reviewPredecessor([channelId: 'C123', threadTs: 'legacy', previousProposalId: first.proposalId])
+
+        cleanup:
+        directory?.toFile()?.deleteDir()
+    }
+
+    def 'native views retain complete long reasons dates empty states and explicit application without hidden authority'() {
+        given:
+        Map message = new JsonSlurper().parseText(JsonOutput.toJson(candidate(1).toMap()))
+        Map review = [message: message, status: 'ACTIVE']
+        Map row = message.metadata.reviewFacts.changes[0] + [title: 'Repeated title ' * 400, reason: 'Long explanation ' * 600]
+        Map state = [section: 'agenda', page: 0, date: '2026-12-28']
+
+        expect:
+        SlackReviewViews.view(review, state, 'agenda').blocks*.text*.text.join('\n').contains('No entries for this section/date')
+        SlackReviewViews.view(review, [screen: 'apply'], 'apply').blocks.toString().contains('4 unresolved risks remain')
+        !SlackReviewViews.view(review + [status: 'APPLIED'], [screen: 'apply'], 'applied').blocks.toString().contains('review_apply')
+        SlackReviewViews.chunks(SlackReviewViews.detail(row, zone.id)).join('').contains(row.reason)
+        SlackReviewViews.chunks(SlackReviewViews.detail(row, zone.id)).every { it.length() <= 2800 }
+        SlackReviewViews.view(review, [screen: 'detail', entry: row, detailPage: 4], 'detail').blocks.findAll { it.type == 'section' }.every { it.text.text.length() <= 3000 }
+
+        and: 'all dates and pages expose their complete candidate entries within native block limits'
+        (0..7).every { int offset ->
+            Map dayState = [section: 'agenda', date: LocalDate.parse('2026-12-21').plusDays(offset).toString(), includeUnchanged: true]
+            Map dayView = SlackReviewViews.view(review, dayState, "day-${offset}")
+            assert dayView.blocks.size() < 100
+            assert dayView.blocks.findAll { it.type == 'section' }.every { it.text.text.length() <= 3000 }
+            assert dayView.blocks.toString().contains(dayState.date)
+            true
+        }
+
+        when:
+        message.metadata.reviewFacts = message.metadata.reviewFacts + [changes: [], risks: [], changeCount: 0, safeCount: 0]
+        def empty = SlackReviewViews.view(review, [section: 'changes', page: 999], 'empty')
+
+        then:
+        empty.blocks.toString().contains('0 entries · Page 1 of 1')
+        empty.blocks.toString().contains('0 unresolved Deadline risks')
+    }
+
+    def 'installed Bolt handlers acknowledge promptly and injected view transport keeps actor workspace location and intent bound'() {
+        given:
+        def calls = new LinkedBlockingQueue<Map>()
+        def intents = new LinkedBlockingQueue<MessagingEvent>()
+        def surface = new SlackSocketModeMessagingSurface([channel: 'C123'], null, { String method, Map apiPayload, String token ->
+            calls.add([method: method, payload: apiPayload])
+            [ok: true, view: [id: 'V1', hash: 'H1']]
+        })
+        surface.@teamId = 'T1'
+        surface.@handler = { intents.add(it) } as java.util.function.Consumer<MessagingEvent>
+        Map review = [message: candidate(1).toMap(), status: 'ACTIVE']
+        surface.configureReview { ref, actor, channel, thread ->
+            ref == 'retained' && actor == 'U1' && channel == 'C123' && thread == '1000.1' ? review : null
+        }
+        def app = surface.createSlackApp()
+        Map payload = [type: 'block_actions', team: [id: 'T1'], user: [id: 'U1'], channel: [id: 'C123'],
+            message: [ts: '1000.1'], trigger_id: 'trigger', actions: [[type: 'button', action_id: 'review_open', value: 'retained']]]
+        def headers = new com.slack.api.bolt.request.RequestHeaders([:])
+        def req = new com.slack.api.bolt.request.builtin.BlockActionRequest('', JsonOutput.toJson(payload), headers)
+
+        when:
+        long began = System.nanoTime()
+        def ack = app.@blockActionHandlers.values().first().apply(req, new com.slack.api.bolt.context.builtin.ActionContext())
+        long elapsed = System.nanoTime() - began
+        Map opened = calls.poll(2, TimeUnit.SECONDS)
+        // The fake transport observes dispatch before the serialized callback has stored its response.
+        new spock.util.concurrent.PollingConditions(timeout: 2).eventually {
+            assert surface.@reviewSessions.containsKey(opened.payload.view.private_metadata)
+        }
+
+        then:
+        ack.statusCode == 200
+        elapsed < 2_000_000_000L
+        opened.method == 'views.open'
+        opened.payload.trigger_id == 'trigger'
+
+        when: 'navigate to page 2, inspect a task, and return to the same page'
+        Closure interact = { String action, Map extra = [:] ->
+            surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: 'U1'],
+                view: [id: 'V1', hash: 'H1', private_metadata: opened.payload.view.private_metadata],
+                actions: [[action_id: 'review_' + action] + extra]])
+            opened = calls.poll(2, TimeUnit.SECONDS)
+            opened
+        }
+        interact('next')
+        interact('task_1')
+        interact('back')
+
+        then:
+        opened.method == 'views.update'
+        opened.payload.hash == 'H1'
+        opened.payload.view.blocks.toString().contains('Page 2 of 6')
+        intents.empty
+
+        when: 'the installed submission handler keeps the form open and sends only a candidate-bound interpretation request'
+        interact('feedback')
+        Map submission = [type: 'view_submission', team: [id: 'T1'], user: [id: 'U1'],
+            view: [id: 'V1', hash: 'H1', callback_id: 'review_feedback', private_metadata: opened.payload.view.private_metadata,
+                state: [values: [feedback: [request: [type: 'plain_text_input', value: 'Give this task 45 minutes']]]]]]
+        def submissionReq = new com.slack.api.bolt.request.builtin.ViewSubmissionRequest('', JsonOutput.toJson(submission), headers)
+        def submissionAck = app.@viewSubmissionHandlers.values().first().apply(submissionReq,
+            new com.slack.api.bolt.context.builtin.ViewSubmissionContext())
+        def preview = intents.poll(2, TimeUnit.SECONDS)
+
+        then:
+        submissionAck.statusCode == 200
+        new JsonSlurper().parseText(submissionAck.body).response_action == 'errors'
+        preview.review.intent == 'preview'
+        preview.text == 'Give this task 45 minutes'
+        preview.review.reference == 'retained'
+        calls.empty
+
+        when: 'an asynchronous canonical interpretation preserves the prior page when returning'
+        surface.reviewResult(preview, [screen: 'confirm_feedback', interpretation: 'Temporary duration: 45 minutes. Scope: this candidate.', confirmationHash: 'exact'])
+        opened = calls.poll(2, TimeUnit.SECONDS)
+        interact('back')
+
+        then:
+        opened.payload.view.blocks.toString().contains('Page 2 of 6')
+        intents.empty
+
+        when: 'reviewing application grants nothing until the explicit confirmation'
+        interact('confirm_apply')
+
+        then:
+        intents.empty
+        opened.payload.view.blocks.toString().contains('Apply revision 1?')
+
+        when:
+        interact('apply')
+        def intent = intents.poll(2, TimeUnit.SECONDS)
+
+        then:
+        intent.review.intent == 'apply'
+        intent.review.reference == 'retained'
+        intent.actorId == 'U1'
+        intent.channelId == 'C123'
+        intent.threadTs == '1000.1'
+        intent.review.workspace == 'T1'
+
+        when: 'forged actor and workspace cannot inspect candidate data or enqueue writes'
+        surface.handleReview(payload + [user: [id: 'OTHER']])
+        surface.handleReview(payload + [team: [id: 'OTHER']])
+
+        then:
+        intents.empty
+        calls.poll(2, TimeUnit.SECONDS).method == 'chat.postEphemeral'
+        calls.empty
+
+        when: 'expired triggers do not attempt an open and lost sessions do not retarget'
+        surface.handleReview(payload + [reviewDeadline: System.nanoTime() - 1])
+        surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: 'U1'],
+            view: [id: 'V1', hash: 'H1', private_metadata: 'lost'], actions: [[action_id: 'review_apply']]])
+
+        then:
+        calls.poll(2, TimeUnit.SECONDS).method == 'chat.postEphemeral'
+        calls.poll(2, TimeUnit.SECONDS).payload.view.title.text == 'Review unavailable'
+        intents.empty
+
+        cleanup:
+        surface?.close()
+    }
+
+    def 'reviewers have independent dates and filters and a rejected stale hash cannot change their binding'() {
+        given:
+        List<Map> calls = []
+        boolean rejectUpdate = false
+        def surface = new SlackSocketModeMessagingSurface([channel: 'C123'], null, { String method, Map body, String token ->
+            calls << [method: method, payload: body]
+            method == 'views.update' && rejectUpdate ? [ok: false, error: 'hash_conflict'] :
+                [ok: true, view: [id: body.view_id ?: 'V-' + body.trigger_id, hash: 'current-hash']]
+        })
+        Map review = [message: candidate(1).toMap(), status: 'ACTIVE']
+        surface.@teamId = 'T1'
+        surface.configureReview { ref, actor, channel, thread -> ref == 'retained' && actor in ['U1', 'U2'] ? review : null }
+        Closure open = { String actor ->
+            surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: actor], channel: [id: 'C123'],
+                message: [ts: '1000.1'], trigger_id: actor, actions: [[action_id: 'review_open', value: 'retained']]])
+            calls.last()
+        }
+        Map first = open('U1'), second = open('U2')
+        Closure navigate = { String actor, Map previous, String name, Map extra = [:] ->
+            surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: actor],
+                view: [id: 'V-' + actor, hash: 'current-hash', private_metadata: previous.payload.view.private_metadata],
+                actions: [[action_id: 'review_' + name] + extra]])
+            calls.last()
+        }
+
+        when:
+        first = navigate('U1', first, 'section', [selected_option: [value: 'agenda']])
+        first = navigate('U1', first, 'date', [selected_date: '2026-12-24'])
+        first = navigate('U1', first, 'unchanged')
+        second = navigate('U2', second, 'section', [selected_option: [value: 'agenda']])
+
+        then:
+        first.payload.view.blocks.toString().contains('2026-12-24')
+        first.payload.view.blocks.toString().contains('Hide unchanged context')
+        second.payload.view.blocks.toString().contains('2026-12-21')
+        second.payload.view.blocks.toString().contains('Show unchanged context')
+
+        when:
+        rejectUpdate = true
+        navigate('U1', first, 'next')
+
+        then:
+        thrown(SlackSocketModeMessagingSurface.SlackSurfaceException)
+        calls.last().payload.hash == 'current-hash'
+
+        when: 'a retry with the same exact session still has its date and filter'
+        rejectUpdate = false
+        first = navigate('U1', first, 'back')
+
+        then:
+        first.payload.view.blocks.toString().contains('2026-12-24')
+        first.payload.view.blocks.toString().contains('Hide unchanged context')
+        calls.every { it.method in ['views.open', 'views.update'] }
+
+        cleanup:
+        surface?.close()
+    }
+}
