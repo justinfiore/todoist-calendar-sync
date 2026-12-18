@@ -22,11 +22,11 @@ The system SHALL warn about tasks within the applicable hard/soft warning window
 - **THEN** the proposal SHALL NOT assert that those Deadlines are at risk
 
 ### Requirement: Slack warnings expose numbered task context in a table
-Slack proposals SHALL show at-risk tasks in a native Slack table. Each row SHALL include a proposal-specific number, task name linked to Todoist, project, native Deadline date, effective hard/soft mode, and user-facing P1–P4 priority. The proposal SHALL ask whether the user wants to change Deadline or raise priority and show a concise multi-task reply example.
+Complete-text Slack proposals SHALL show at-risk tasks in a native Slack table. Interactive review SHALL expose the risk count and direct inspection in its brief, with complete numbered entries available on demand rather than mandatory pushed tables. Each row or review entry SHALL include a proposal-specific number, task name linked to Todoist, project, native Deadline date, effective hard/soft mode, user-facing P1–P4 priority and reason. Risk inspection SHALL ask whether the user wants to change Deadline or raise priority and show a concise multi-task reply example, explicitly distinguishing these source edits from temporary planning feedback.
 
 #### Scenario: Multiple warnings need context
 - **WHEN** a proposal has several at-risk tasks, including similarly named tasks in different projects
-- **THEN** each row SHALL expose the required fields and a distinct number
+- **THEN** each row or review entry SHALL expose the required fields and a distinct number
 - **AND** links SHALL resolve to the corresponding task identities without relying on title slugs
 
 ### Requirement: Numbered replies accept concise natural language and fuzzy dates

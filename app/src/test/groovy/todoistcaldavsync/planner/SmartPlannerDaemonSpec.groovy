@@ -915,6 +915,378 @@ class SmartPlannerDaemonSpec extends Specification {
         }
     }
 
+    /** Real daemon/SDK gateway with an offline transport. No Slack connection or provider installation. */
+    private SlackSocketModeMessagingSurface reviewSocket(File state, List<Map> calls, Map faults = [:],
+                                                        java.util.concurrent.ExecutorService callbacks = null) {
+        Closure api = { String method, Map payload, String token ->
+            calls << [method: method, payload: payload]
+            if (method == 'chat.postMessage' && faults.proposalOnce && !payload.thread_ts) {
+                faults.proposalOnce = false
+                return [ok: false, error: 'ratelimited']
+            }
+            if (method == 'chat.update' && faults.rootUpdate) return [ok: false, error: 'message_not_found']
+            if (method == 'chat.postMessage' && faults.resultOnce && payload.text.startsWith('Revision ')) {
+                faults.resultOnce = false
+                return [ok: false, error: 'ratelimited']
+            }
+            [ok: true, channel: 'C123', ts: "7000.${calls.count { it.method == 'chat.postMessage' }}",
+                message: [thread_ts: payload.thread_ts], view: [id: 'V1', hash: 'H1']]
+        }
+        def socket = new SlackSocketModeMessagingSurface([channel: 'C123'], { 'fixture' }, api, callbacks,
+            new todoistcaldavsync.planner.state.DeliveryLedger(state.toPath().resolve('deliveries')))
+        socket.@botToken = 'fixture'
+        socket.@teamId = 'T1'
+        socket.@outbound = new SlackMessagingGateway(mode: 'chat_api', destination: 'C123', botTokenOverride: 'fixture', transport: { call ->
+            new SlackMessagingGateway.HttpResult(200, JsonOutput.toJson(api.call('chat.postMessage', new JsonSlurper().parseText(call.body), 'fixture')))
+        })
+        socket.metaClass.start = { java.util.function.Consumer<MessagingEvent> handler ->
+            socket.@handler = handler
+            socket.@connected = true
+        }
+        socket
+    }
+
+    def 'popup revisions use exact validated temporary overrides repeatedly without source edits or old-candidate authority'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-loop-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = []
+        def socket = reviewSocket(state, calls, [rootUpdate: true])
+        boolean omitDuration = false
+        def parts = build(state, now, socket, validatedOverrides(now, [], { rows ->
+            omitDuration ? rows.findAll { it.overrideType != 'duration_minutes' } : rows
+        }), null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map original = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        Closure intent = { String eventId, String operation, Map retained, String text = '', String confirmationHash = null ->
+            daemon.handleEvent(new MessagingEvent(eventId: eventId, type: 'review_intent', actorId: 'U1', channelId: 'C123',
+                threadTs: first.threadTs, text: text, review: [reference: retained.reference, intent: operation, workspace: 'T1', confirmationHash: confirmationHash]))
+        }
+
+        expect:
+        calls.find { it.method == 'chat.postMessage' }.payload.text.contains('Nothing applied')
+        calls.find { it.method == 'chat.postMessage' }.payload.text.length() < 1500
+
+        when: 'explicitly re-confirm the temporary duration and context for each successor, including a fourth revision'
+        (1..3).each { int n ->
+            def current = store.find('C123', first.threadTs)
+            Map retained = store.reviewByCandidate('C123', first.threadTs, current.proposalId, current.planHash)
+            intent("preview-${n}", 'preview', retained, 'Give Target report 45 minutes and retain planning-only deep-focus for this candidate')
+            def pending = store.find('C123', first.threadTs).pendingConfirmation
+            assert pending.contentHash
+            if (n == 1) {
+                def busy = daemon.@running['daily']
+                assert busy.compareAndSet(false, true)
+                try {
+                    try {
+                        intent("generate-${n}", 'generate', retained, '', pending.contentHash.toString())
+                        assert false: 'busy accepted work must remain recoverable'
+                    } catch (IllegalStateException expected) {
+                        assert expected.message.contains('retained interactive intent')
+                    }
+                    assert store.recoverableEventPayloads()*.eventId == ['generate-1']
+                } finally { busy.set(false) }
+            }
+            intent("generate-${n}", 'generate', retained, '', pending.contentHash.toString())
+            assert store.find('C123', first.threadTs).iteration == n + 1
+        }
+        def latest = store.find('C123', first.threadTs)
+
+        then:
+        latest.iteration == 4
+        parts[1].planStore.load(latest.planId).tasks.find { it.id == 't1' }.effectiveDuration.toMinutes() == 45
+        parts[2].fetchTasks()[0].duration.amount == 30
+        !parts[2].fetchTasks()[0].labels.contains('deep-focus')
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+        calls.any { it.method == 'chat.update' }
+        daemon.resolveReview(original.reference, 'U1', 'C123', first.threadTs).status == 'SUPERSEDED'
+        !daemon.resolveReview(original.reference, 'OTHER', 'C123', first.threadTs)
+        calls.any { it.method == 'chat.postMessage' && it.payload.text.contains('no placement or risk inventory changed') }
+
+        when: 'old application intent and old interpretation cannot retarget the successor'
+        intent('old-apply', 'apply', original)
+        def retainedLatest = store.reviewByCandidate('C123', first.threadTs, latest.proposalId, latest.planHash)
+        intent('old-confirmation', 'generate', retainedLatest, '', 'not-the-confirmation')
+
+        then:
+        store.find('C123', first.threadTs).iteration == 4
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+        new todoistcaldavsync.planner.state.DecisionStore(parts[5].decisionsDir).listIds().empty
+
+        when: 'full text is readable for a superseded candidate and repeated reads reference the same delivery'
+        daemon.handleEvent(new MessagingEvent(eventId: 'details-first', type: 'thread_reply', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, text: "details ${first.proposalId} ${first.planHash.take(12)}"))
+        int deliveredPages = calls.count { it.method == 'chat.postMessage' && it.payload.text.contains('Structured actions:') }
+        daemon.handleEvent(new MessagingEvent(eventId: 'details-repeat', type: 'thread_reply', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, text: "details ${first.proposalId} ${first.planHash.take(12)}"))
+
+        then:
+        deliveredPages > 0
+        calls.count { it.method == 'chat.postMessage' && it.payload.text.contains('Structured actions:') } == deliveredPages
+        calls.last().payload.text.contains('already in this thread')
+
+        when: 'a later context-only request does not silently inherit the previous temporary duration'
+        omitDuration = true
+        intent('context-preview', 'preview', retainedLatest, 'Only add deep-focus context this time')
+        intent('context-generate', 'generate', retainedLatest, '', store.find('C123', first.threadTs).pendingConfirmation.contentHash)
+        def reset = store.find('C123', first.threadTs)
+
+        then:
+        reset.iteration == 5
+        parts[1].planStore.load(reset.planId).tasks[0].effectiveDuration.toMinutes() == 30
+        parts[1].planStore.load(reset.planId).tasks[0].labels.contains('deep-focus')
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'popup application recovers #checkpoint without a duplicate approval or provider write'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-apply-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = []
+        boolean armed = false
+        def store = new ConversationStore(state.toPath().resolve('deliveries/conversations'), { Map root ->
+            Map work = root.reviewWork?.get('popup-apply') ?: [:]
+            boolean fail = checkpoint == 'after_decision' ? work.state == 'APPLYING' :
+                checkpoint == 'after_application' ? work.state == 'COMPLETE' :
+                checkpoint == 'after_result' ? root.conversations.values().any { it.status == 'APPLIED' } : false
+            if (armed && fail) {
+                armed = false
+                throw new IOException('injected application interruption')
+            }
+        })
+        def parts = build(state, now, reviewSocket(state, calls), null, null, null, new ManualScheduler(), store)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        def event = new MessagingEvent(eventId: 'popup-apply', type: 'review_intent', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, review: [reference: retained.reference, intent: 'apply', workspace: 'T1'])
+        armed = true
+
+        when:
+        daemon.handleEvent(event)
+
+        then:
+        thrown(IOException)
+
+        when: 'restart reclaims the exact retained intent and reconciles already written application receipts'
+        daemon.close()
+        def restarted = build(state, now, reviewSocket(state, calls), null, parts[2], parts[2], new ManualScheduler(), null, [:], parts[3])
+        SmartPlannerDaemon recovered = restarted[0]
+        recovered.start()
+        recovered.handleEvent(event)
+        recovered.handleEvent(event)
+        def decisions = new todoistcaldavsync.planner.state.DecisionStore(parts[5].decisionsDir)
+
+        then:
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert store.find('C123', first.threadTs).status == 'APPLIED'
+            assert calls.any { it.method == 'chat.postMessage' && it.payload.text.contains('Application outcome: `APPLIED`') }
+        }
+        decisions.listForCorrelation('popup-apply').findAll { it.status == 'ACCEPTED' }.size() == 1
+        parts[2].dueUpdates.size() == 1
+        parts[3].upserts.size() == 1
+        calls.any { it.method == 'chat.postMessage' && it.payload.text.contains('Application outcome: `APPLIED`') && it.payload.text.contains('unresolved Deadline risks remain') }
+        recovered.resolveReview(retained.reference, 'U1', 'C123', first.threadTs).status == 'APPLIED'
+
+        cleanup:
+        daemon?.close()
+        recovered?.close()
+
+        where:
+        checkpoint << ['after_decision', 'after_application', 'after_result']
+    }
+
+    def 'popup revision recovers #checkpoint with only one published successor and a durable result'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-revision-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = []
+        boolean armed = false
+        def store = new ConversationStore(state.toPath().resolve('deliveries/conversations'), { Map root ->
+            Map work = root.reviewWork?.get('popup-generate') ?: [:]
+            boolean fail = checkpoint == 'before_preparation' ? work.state == 'PREPARED' :
+                checkpoint == 'after_publication' ? root.conversations.values().any { it.iteration == 2 } :
+                checkpoint == 'after_activation' ? work.state == 'COMPLETE' :
+                root.events?.get('popup-generate')?.status == 'COMPLETED'
+            if (armed && fail) {
+                armed = false
+                throw new IOException('injected revision interruption')
+            }
+        })
+        def parts = build(state, now, reviewSocket(state, calls), null, null, null, new ManualScheduler(), store)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        daemon.handleEvent(new MessagingEvent(eventId: 'popup-preview', type: 'review_intent', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, text: 'try again', review: [reference: retained.reference, intent: 'preview', workspace: 'T1']))
+        def event = new MessagingEvent(eventId: 'popup-generate', type: 'review_intent', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, review: [reference: retained.reference, intent: 'generate', workspace: 'T1',
+                confirmationHash: store.find('C123', first.threadTs).pendingConfirmation.contentHash])
+        armed = true
+
+        when:
+        daemon.handleEvent(event)
+
+        then:
+        thrown(IOException)
+
+        when:
+        daemon.close()
+        def restarted = build(state, now, reviewSocket(state, calls), null, null, null, new ManualScheduler())
+        SmartPlannerDaemon recovered = restarted[0]
+        recovered.start()
+        recovered.handleEvent(event)
+        recovered.handleEvent(event)
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert store.find('C123', first.threadTs).iteration == 2
+            assert store.recoverableEventPayloads().empty
+        }
+        def next = store.find('C123', first.threadTs)
+
+        then:
+        next.status == 'ACTIVE'
+        next.iteration == 2
+        next.previousProposalId == first.proposalId
+        restarted[1].planStore.load(next.planId).tasks[0].priority == 4
+        calls.count { it.method == 'chat.postMessage' && it.payload.text.contains('Revision 2 · Awaiting review') } == 1
+        calls.count { it.method == 'chat.postMessage' && it.payload.text.startsWith('Revision 2 published.') } == 1
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+        restarted[2].dueUpdates.empty
+        restarted[3].upserts.empty
+        store.recoverableEventPayloads().empty
+
+        cleanup:
+        daemon?.close()
+        recovered?.close()
+
+        where:
+        checkpoint << ['before_preparation', 'after_publication', 'after_activation', 'after_receipt']
+    }
+
+    def 'popup reports #outcome without claiming full success or retrying unknown writes'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-incomplete-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = []
+        def parts = build(state, now, reviewSocket(state, calls), null, null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        if (outcome == 'PARTIAL') parts[2].failDueOnCall = 1
+        else parts[1].metaClass.applyDecision = { String plan, String decision -> throw new IOException('interrupted after applying checkpoint') }
+        def event = new MessagingEvent(eventId: 'incomplete', type: 'review_intent', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, review: [reference: retained.reference, intent: 'apply', workspace: 'T1'])
+
+        when:
+        try { daemon.handleEvent(event) } catch (IOException ignored) { }
+        daemon.handleEvent(event)
+        daemon.handleEvent(new MessagingEvent(eventId: 'new-click', type: 'review_intent', actorId: 'U1', channelId: 'C123',
+            threadTs: first.threadTs, review: event.review))
+
+        then:
+        store.find('C123', first.threadTs).status == 'APPLY_' + outcome
+        calls.any { it.method == 'chat.postMessage' && it.payload.text.contains("Application outcome: `${outcome}`") &&
+            it.payload.text.contains('no automatic retry is authorized') }
+        parts[3].upserts.size() == (outcome == 'PARTIAL' ? 1 : 0)
+        parts[2].dueUpdates.size() == (outcome == 'PARTIAL' ? 1 : 0)
+        new todoistcaldavsync.planner.state.DecisionStore(parts[5].decisionsDir).listForCorrelation('new-click').empty
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        outcome << ['PARTIAL', 'UNKNOWN']
+    }
+
+    def 'temporary popup feedback cannot edit numbered source risks and expired or superseded confirmations cannot apply'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-refusals-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = []
+        def source = new InMemoryTodoistGateway([[id: 't1', content: 'Deadline task', labels: ['schedule'], priority: 2,
+            deadline: [date: '2026-08-07'], duration: [amount: 30, unit: 'minute']]])
+        def parts = build(state, now, reviewSocket(state, calls), null, source, source, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        Closure intent = { String id, String operation, String text = '', String hash = null ->
+            daemon.handleEvent(new MessagingEvent(eventId: id, type: 'review_intent', actorId: 'U1', channelId: 'C123',
+                threadTs: first.threadTs, text: text, review: [reference: retained.reference, intent: operation, workspace: 'T1', confirmationHash: hash]))
+        }
+
+        when: 'a numbered source-edit request in the temporary form is refused with AI disabled'
+        intent('source-preview', 'preview', '1 elevate to P2')
+
+        then:
+        first.overrides.deadlineRisks.size() == 1
+        source.priorityUpdates.empty
+        source.deadlineUpdates.empty
+        source.dueUpdates.empty
+        calls.any { it.method == 'chat.postMessage' && it.payload.text.contains('AI is disabled') }
+        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
+
+        when: 'an expired interpretation grants no revision and does not block fresh review'
+        intent('valid-preview', 'preview', 'try again')
+        String confirmation = store.find('C123', first.threadTs).pendingConfirmation.contentHash
+        now.set(initial.plusSeconds(901))
+        intent('expired-generate', 'generate', '', confirmation)
+
+        then:
+        store.find('C123', first.threadTs).iteration == 1
+        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
+
+        when: 'a newly published same-run parent leaves the old candidate read-only'
+        def latest = daemon.runNow('daily')
+        intent('superseded-apply', 'apply')
+        Map oldReview = daemon.resolveReview(retained.reference, 'U1', 'C123', first.threadTs)
+
+        then:
+        oldReview.status == 'SUPERSEDED'
+        oldReview.latestThread == latest.threadTs
+        oldReview.latestReference != retained.reference
+        store.find('C123', latest.threadTs).status == 'ACTIVE'
+        source.priorityUpdates.empty
+        source.dueUpdates.empty
+        parts[3].upserts.empty
+        new todoistcaldavsync.planner.state.DecisionStore(parts[5].decisionsDir).listIds().empty
+
+        when: 'changed policy blocks even an exact active-candidate application before persisting approval'
+        daemon.close()
+        def restarted = build(state, now, reviewSocket(state, calls), null, source, source, new ManualScheduler(), null,
+            [tasks: [scheduling_eligible_labels: ['schedule'], default_duration_minutes: 30, default_deadline_mode: 'soft']])
+        SmartPlannerDaemon recovered = restarted[0]
+        recovered.start()
+        Map active = store.reviewByCandidate('C123', latest.threadTs, latest.proposalId, latest.planHash)
+        recovered.handleEvent(new MessagingEvent(eventId: 'blocked-policy', type: 'review_intent', actorId: 'U1', channelId: 'C123',
+            threadTs: latest.threadTs, review: [reference: active.reference, intent: 'apply', workspace: 'T1']))
+
+        then:
+        calls.any { it.method == 'chat.postMessage' && it.payload.text.contains('Deadline policy changed') }
+        new todoistcaldavsync.planner.state.DecisionStore(parts[5].decisionsDir).listIds().empty
+        source.dueUpdates.empty
+        restarted[3].upserts.empty
+
+        cleanup:
+        daemon?.close()
+        recovered?.close()
+    }
+
     def 'LLM feedback requires deterministic confirmation before a replan and never writes providers'() {
         given:
         File state = Files.createTempDirectory('smartplanner-ai-confirm-').toFile()
@@ -2707,6 +3079,106 @@ class SmartPlannerDaemonSpec extends Specification {
         parts[3].upserts.empty && parts[2].dueUpdates.empty
 
         cleanup:
+        daemon?.close()
+    }
+
+    def 'immediate receipt recovery completes the queued replan before coalesced manual publication'() {
+        given:
+        File state = Files.createTempDirectory('calendar-immediate-recovery-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2027-03-07T10:00:00Z'))
+        def scheduler = new ManualScheduler()
+        List<Map> calls = []
+        Map faults = [proposalOnce: true]
+        // Run recovered callbacks inline: receipt recovery cannot rely on winning a thread race.
+        def surface = reviewSocket(state, calls, faults, new SteppedProposals())
+        def parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        calendarCycle(daemon, scheduler)
+        Map preparedPayload = calls.find { it.method == 'chat.postMessage' && !it.payload.thread_ts }.payload
+        daemon.close()
+        scheduler = new ManualScheduler()
+        surface = reviewSocket(state, calls, faults, new SteppedProposals())
+        parts = build(state, now, surface, null, null, null, scheduler, null, [daemon: weeklyDaemon()])
+        daemon = parts[0]
+        daemon.start()
+
+        when: 'the exact retained publication retries with both a command and a manual run waiting'
+        now.set(Instant.parse('2027-03-07T10:00:05Z'))
+        daemon.runNow('eight-day')
+        daemon.handleEvent(new MessagingEvent(eventId: 'immediate-command-replan', type: 'command', actorId: 'U1',
+            channelId: 'C123', threadTs: 'command.1', messageTs: 'command.2', text: 'replan eight-day'))
+        calendarCycle(daemon, scheduler)
+        List<Map> parents = calls.findAll { it.method == 'chat.postMessage' && !it.payload.thread_ts }
+        List<String> commandReplies = calls.findAll { it.method == 'chat.postMessage' && it.payload.thread_ts == 'command.1' }*.payload*.text
+        int commandReceipt = calls.findIndexOf { it.method == 'chat.postMessage' && it.payload.text.contains('Replanned `eight-day`') }
+
+        then:
+        parents.size() == 3 // failed eight-day, successful thirty-day, exact eight-day retry
+        parents.last().payload == preparedPayload
+        commandReplies.any { it.contains('Replanned `eight-day`') }
+        !calls.any { it.method == 'chat.postMessage' && it.payload.text.contains('Planning run is already active') }
+        new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).recoverableEventPayloads().empty
+        scheduler.oneShot.last().delayMillis == 0L
+
+        when: 'the coalesced manual run is separately dispatched after the recovered command'
+        scheduler.oneShot.last().command.run()
+        parents = calls.findAll { it.method == 'chat.postMessage' && !it.payload.thread_ts }
+
+        then:
+        parents.size() == 4
+        parents.last().payload.text != preparedPayload.text
+        calls.indexOf(parents.last()) > commandReceipt
+        calls.count { it.method == 'chat.postMessage' && it.payload.text.contains('Replanned `eight-day`') } == 1
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'a replan racing another publisher remains deferred and wakes on guard release without a retry timer'() {
+        given:
+        File state = Files.createTempDirectory('calendar-replan-admission-').toFile()
+        def now = new AtomicReference<>(initial)
+        def surface = new FlakySurface()
+        def parts = build(state, now, surface, null, null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        daemon.runNow('daily')
+        def entered = new CountDownLatch(1)
+        def release = new CountDownLatch(1)
+        surface.beforeProposal = { Message ignored ->
+            entered.countDown()
+            assert release.await(5, TimeUnit.SECONDS)
+        }
+        Thread publisher = Thread.start { daemon.runNow('daily') }
+        assert entered.await(3, TimeUnit.SECONDS)
+
+        when: 'a replan arrives while publication holds the run guard'
+        daemon.handleEvent(new MessagingEvent(eventId: 'publisher-race-replan', type: 'command', actorId: 'U1',
+            channelId: 'C123', threadTs: 'command.1', messageTs: 'command.2', text: 'replan daily'))
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+
+        then:
+        store.recoverableEventPayloads()*.eventId == ['publisher-race-replan']
+        !surface.delegate.replies.any { it.idempotencyKey == 'command-error:publisher-race-replan' }
+
+        when: 'releasing the publisher wakes the retained command without advancing the fake scheduler'
+        release.countDown()
+        publisher.join(3000)
+
+        then:
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            assert surface.delegate.replies.any { it.idempotencyKey == 'command-replan:publisher-race-replan' && it.text.contains('Replanned') }
+            assert store.recoverableEventPayloads().empty
+        }
+        surface.delegate.proposals.size() == 2 // the recovered revision stays in the second parent's thread
+        store.list().find { it.status == 'ACTIVE' }.iteration == 2
+        parts[3].upserts.empty && parts[2].dueUpdates.empty
+
+        cleanup:
+        release?.countDown()
+        publisher?.join(3000)
         daemon?.close()
     }
 

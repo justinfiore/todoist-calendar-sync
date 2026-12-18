@@ -397,7 +397,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             throw new IllegalArgumentException('reviewed planning range is no longer valid')
         List<Task> inventory = normalizedInventory()
         List<Task> source = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, conversation.overrides)
-        if (PlanningInputHash.taskSetHash(source) != PlanningInputHash.taskSetHash(plan.tasks))
+        if (PlanningInputHash.taskSetHash(source) != ConfirmedOverrideApplier.sourceTaskSetHash(plan))
             throw new IllegalArgumentException('source tasks changed; request fresh review')
         List<CalendarEvent> events = calendarRead.fetchEvents(start, end)
         def restored = new LlmSchemaValidator().restore(pending.canonicalJson?.toString(),
@@ -434,6 +434,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                 "Confirmed temporary ${o.overrideType}: ${o.value}", 'task', o.taskIds.join(','),
                 [suggestionId: o.suggestionId, rangeStart: start.toString(), rangeEnd: end.toString()])
         }
+        // Preserve source identity, not prior temporary authority. Every new transformation starts from fresh source copies.
+        explanations << PlanningExplanation.of('AI_SOURCE_TASK_SNAPSHOT', PlanningInputHash.taskSetHash(source), 'plan', null)
         propose(transformed, events, start, end, plan.id, conversation.overrides, now, explanations,
             pending.successorPlanId.toString(), inventory, captured, validateCapture)
     }

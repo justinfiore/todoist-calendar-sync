@@ -36,8 +36,85 @@ final class ConversationStore {
             Map conversations = root.conversations instanceof Map ? new LinkedHashMap(root.conversations as Map) : [:]
             conversations[key(record.channelId, record.threadTs)] = record.toMap()
             root.conversations = conversations
+            // Activation and publication binding commit together. Prepared/uncertain sends are never browsable.
+            (root.reviews ?: [:]).values().findAll { it.message.planId == record.planId &&
+                it.message.planHash == record.planHash && it.message.proposalId == record.proposalId }.each {
+                it.channelId = record.channelId
+                it.threadTs = record.threadTs
+                it.activated = true
+            }
             writeUnlocked(root)
             record
+        }
+    }
+
+    /** Immutable publication evidence. The random reference conveys identity, never write authority. */
+    Map retainReview(Map message, String previousProposalId = null) {
+        withLock {
+            Map root = loadUnlocked()
+            if (!(root.reviews instanceof Map)) root.reviews = [:]
+            Map existing = root.reviews.values().find { it.message.idempotencyKey == message.idempotencyKey } as Map
+            if (existing) {
+                if (existing.message.planHash != message.planHash) throw new IllegalStateException('review publication identity changed')
+                return existing
+            }
+            String reference = UUID.randomUUID().toString()
+            Map retained = [reference: reference, message: message, previousProposalId: previousProposalId,
+                channelId: message.destination, threadTs: message.metadata?.threadTs, activated: false]
+            root.reviews[reference] = retained
+            writeUnlocked(root)
+            retained
+        }
+    }
+
+    Map review(String reference) {
+        withLock { loadUnlocked().reviews?.get(reference) as Map }
+    }
+
+    Map reviewPredecessor(Map review) {
+        withLock {
+            (loadUnlocked().reviews ?: [:]).values().find { it.activated &&
+                it.channelId == review.channelId && it.threadTs == review.threadTs &&
+                it.message.proposalId == review.previousProposalId } as Map
+        }
+    }
+
+    Map reviewWork(String eventId, Map changes = null) {
+        withLock {
+            Map root = loadUnlocked()
+            if (!(root.reviewWork instanceof Map)) root.reviewWork = [:]
+            Map existing = root.reviewWork[eventId] instanceof Map ? root.reviewWork[eventId] as Map : [:]
+            if (changes != null) {
+                existing = new LinkedHashMap(existing) + changes
+                root.reviewWork[eventId] = existing
+                writeUnlocked(root)
+            }
+            existing
+        }
+    }
+
+    void reserveRevision(ConversationRecord prior, ConversationRecord next, Map message, String eventId) {
+        withLock {
+            Map root = loadUnlocked()
+            String k = key(prior.channelId, prior.threadTs)
+            Map current = root.conversations[k] as Map
+            if (current?.status != 'ACTIVE' || current.planHash != prior.planHash ||
+                current.proposalId != prior.proposalId || current.pendingConfirmation != prior.pendingConfirmation)
+                throw new IllegalStateException('predecessor changed before publication; successor discarded')
+            if (!(root.reviewWork instanceof Map)) root.reviewWork = [:]
+            root.reviewWork[eventId] = [state: 'PREPARED', prior: prior.toMap(), next: next.toMap(), message: message]
+            root.conversations[k] = prior.withStatus('PUBLISHING_REVISION').toMap()
+            writeUnlocked(root)
+            null
+        }
+    }
+
+    Map reviewByCandidate(String channel, String thread, String proposal, String hashPrefix) {
+        if (!hashPrefix || hashPrefix.length() < 12) return null
+        withLock {
+            (loadUnlocked().reviews ?: [:]).values().find { it.activated && it.channelId == channel &&
+                it.threadTs == thread && it.message.proposalId == proposal &&
+                it.message.planHash?.startsWith(hashPrefix) } as Map
         }
     }
 

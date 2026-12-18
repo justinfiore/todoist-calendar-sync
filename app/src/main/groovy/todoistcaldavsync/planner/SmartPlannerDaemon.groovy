@@ -146,6 +146,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             if (surface instanceof SlackSocketModeMessagingSurface) {
                 ((SlackSocketModeMessagingSurface) surface).onWorkCompletion(this.&signalRecoveryDrain as Runnable)
+                ((SlackSocketModeMessagingSurface) surface).configureReview(this.&resolveReview)
             }
             surface.start(this.&handleEvent)
             calendarJournal.snapshot().revisions.each { id, revision ->
@@ -283,9 +284,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private void handleOwnedEvent(MessagingEvent event) {
         if (!started.get() || closed.get() || event == null || event.bot || !event.channelId || event.channelId != config.slack.channel) return
+        if (event.review.intent == 'preview') {
+            // Interpretation grants no authority. Retain only the validated interpretation, never the raw prompt.
+            previewReviewFeedback(event)
+            return
+        }
         Map payload = [eventId: event.eventId, type: event.type, actorId: event.actorId,
             channelId: event.channelId, messageTs: event.messageTs, threadTs: event.threadTs,
-            text: event.text, bot: event.bot]
+            text: event.text, bot: event.bot, review: event.review]
         if (!conversations.claimEvent(event.eventId, event.channelId, event.messageTs, clock.get(), payload)) return
         boolean completed = false
         String waitingRun = null
@@ -310,6 +316,20 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 return // feedback is thread-only
             }
             ConversationRecord conversation = conversations.find(event.channelId, event.threadTs)
+            if (event.review) {
+                handleReviewIntent(event, conversation)
+                completed = true
+                return
+            }
+            if (event.text.trim().toLowerCase(Locale.ROOT).startsWith('details ')) {
+                List<String> parts = event.text.trim().split(/\s+/) as List<String>
+                Map retained = parts.size() == 3 ? conversations.reviewByCandidate(event.channelId, event.threadTs, parts[1], parts[2]) : null
+                if (retained && resolveReview(retained.reference.toString(), event.actorId, event.channelId, event.threadTs)) {
+                    deliverReviewText(event, retained)
+                } else safeReply(event.channelId, event.threadTs, 'Candidate detail is unavailable or its identity does not match.', "details-refused:${event.eventId}")
+                completed = true
+                return
+            }
             Map deadlineReceipt = deadlineReceipt(event.eventId)
             if (deadlineReceipt.refusal) {
                 if (deadlineReceipt.actorId != event.actorId || deadlineReceipt.channelId != event.channelId ||
@@ -350,9 +370,20 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             handleFeedback(event, conversation)
             completed = true
+        } catch (PlanningRunBusy deferred) {
+            waitingRun = deferred.runName
         } catch (ProposalRetryable deferred) {
             // A Deadline post-write receipt must remain recoverable. Requeue only
             // through the backed-off drain, not the SDK's immediate handler retry.
+        } catch (IllegalArgumentException refused) {
+            if (!event.review) throw refused
+            reviewReceipt(event, "Review request refused: ${safeError(refused)}. No new authority was granted.", "review-refused:${event.eventId}")
+            completed = true
+        } catch (Throwable failure) {
+            if (event.review) safeReply(event.channelId, event.threadTs,
+                'Review work did not finish. Its retained intent will be reconciled; no successful revision or application is implied. Use status or reopen review.',
+                "review-interrupted:${event.eventId}")
+            throw failure
         } finally {
             if (completed) conversations.completeEvent(event.eventId, clock.get())
             else {
@@ -363,6 +394,216 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private Message reviewDelivery(Message complete, ConversationRecord previous = null) {
+        if (!(surface instanceof SlackSocketModeMessagingSurface) || !complete.metadata.reviewFacts) return complete
+        Map retained = conversations.retainReview(complete.toMap(), previous?.proposalId)
+        SlackReviewViews.brief(Message.fromMap(retained.message as Map), retained.reference.toString())
+    }
+
+    /** Retained snapshots only. No writer guard, provider reads, inference or scheduling on this path. */
+    Map resolveReview(String reference, String actor, String channel, String thread) {
+        if (!allowedActors.contains(actor) || channel != config.slack.channel) return null
+        Map retained = conversations.review(reference)
+        if (!retained?.activated || retained.channelId != channel || retained.threadTs != thread) return null
+        Message message = Message.fromMap(retained.message as Map)
+        Plan plan = orchestrator.planStore.load(message.planId)
+        if (!plan || plan.version != message.planVersion || PlanHash.compute(plan) != message.planHash ||
+            Proposal.fromPlan(plan).id != message.proposalId) return null
+        ConversationRecord current = conversations.find(channel, thread)
+        String status = current?.planHash == message.planHash && current?.proposalId == message.proposalId ? current.status : 'SUPERSEDED'
+        Map predecessor = conversations.reviewPredecessor(retained)
+        Map comparison = [available: false]
+        if (predecessor) {
+            Plan old = orchestrator.planStore.load(predecessor.message.planId.toString())
+            if (old && old.version == predecessor.message.planVersion && PlanHash.compute(old) == predecessor.message.planHash &&
+                Proposal.fromPlan(old).id == predecessor.message.proposalId)
+                comparison = ReviewComparison.compare(predecessor.message.metadata.reviewFacts as Map, message.metadata.reviewFacts as Map)
+        }
+        ConversationRecord latestConversation = current ? latestForRun(current.runName) : null
+        Map latest = latestConversation ? conversations.reviewByCandidate(latestConversation.channelId, latestConversation.threadTs,
+            latestConversation.proposalId, latestConversation.planHash) : null
+        new LinkedHashMap(retained) + [status: status, comparison: comparison,
+            latestReference: latest?.reference != reference ? latest?.reference : null,
+            latestChannel: latest?.channelId, latestThread: latest?.threadTs]
+    }
+
+    private void deliverReviewText(MessagingEvent event, Map retained) {
+        String key = "review-details:${retained.reference}"
+        Map delivered = conversations.reviewWork(key)
+        if (delivered.messageTs) {
+            safeReply(event.channelId, event.threadTs,
+                "Complete text for `${retained.message.proposalId}` is already in this thread: https://slack.com/archives/${event.channelId}/p${delivered.messageTs.toString().replace('.', '')}",
+                "details-reference:${event.eventId}")
+            return
+        }
+        Message complete = Message.fromMap(retained.message as Map).withDeliveryKey(key, [threadTs: event.threadTs])
+        PublishedMessage sent = surface.publishProposal(complete)
+        if (!sent?.delivered() || sent.channelId != event.channelId || sent.threadTs != event.threadTs)
+            throw new IllegalStateException('Full-text delivery incomplete; retry resumes the same candidate pages')
+        conversations.reviewWork(key, [messageTs: sent.messageTs])
+    }
+
+    private void previewReviewFeedback(MessagingEvent event) {
+        if (!(surface instanceof SlackSocketModeMessagingSurface)) return
+        def socket = (SlackSocketModeMessagingSurface) surface
+        Map retained = resolveReview(event.review.reference?.toString(), event.actorId, event.channelId, event.threadTs)
+        if (!retained || retained.status != 'ACTIVE') return
+        ConversationRecord conversation = conversations.find(event.channelId, event.threadTs)
+        try {
+            if (conversation.pendingConfirmation.confirmedAt) throw new IllegalArgumentException('A confirmed revision is already running')
+            def match = regexFeedback.match(event.text)
+            Map pending
+            String interpretation
+            if (match?.action == 'replan' && (match.overrides || !match.captures.feedback)) {
+                Plan plan = orchestrator.planStore.load(conversation.planId)
+                Map normalized = validateOverrides(plan, match.overrides ?: [:])
+                String contentHash = java.security.MessageDigest.getInstance('SHA-256')
+                    .digest(JsonOutput.toJson([conversation.planHash, normalized, event.eventId]).getBytes('UTF-8')).encodeHex().toString()
+                pending = [kind: 'deterministic_review', action: 'replan', actor: event.actorId,
+                    planId: conversation.planId, planHash: conversation.planHash, contentHash: contentHash,
+                    overrides: normalized, expiresAt: clock.get().plusSeconds(900).toString()]
+                interpretation = "Supported deterministic replan. Temporary overrides: ${JsonOutput.toJson(match.overrides)}. " +
+                    "Scope: this planning run's next candidate only. Confirmation expires ${pending.expiresAt}. Acceptance may have no schedule effect."
+            } else {
+                if (!orchestrator.plannerConfig.ai.enabled) throw new IllegalArgumentException('AI is disabled; that request has no supported deterministic interpretation')
+                def suggestion = aiSuggestion(conversation.planId, 'temporary_planning_overrides', "review-${event.eventId}", event.text)
+                if (!suggestion?.accepted || !suggestion.bundle?.suggestions)
+                    throw new IllegalArgumentException('No supported, schema-valid temporary override was returned')
+                pending = orchestrator.prepareAiPending(suggestion.bundle, conversation, event.eventId)
+                Plan plan = orchestrator.planStore.load(conversation.planId)
+                interpretation = suggestion.bundle.suggestions.collect { s ->
+                    s.taskIds.collect { id ->
+                        Task task = plan.tasks.find { it.id == id }
+                        "${task.content} (${todoistcaldavsync.planner.recurrence.LifecycleSupport.taskLink(id)}): ${s.overrideType} = ${s.value}"
+                    }.join('; ')
+                }.join('\n') + "\nScope: ${pending.rangeStart} to ${pending.rangeEnd}. Confirmation expires ${pending.expiresAt}. " +
+                    'These overrides apply only to the next candidate; source durations, labels, Deadline and priority stay unchanged.'
+                Map included = conversation.overrides.findAll { k, v -> k in ['priority_overrides', 'exclude_task_ids', 'freeze_task_ids', 'horizon'] }
+                if (included) interpretation += "\nExisting deterministic settings explicitly included in this confirmation: ${JsonOutput.toJson(included)}"
+            }
+            withWriter('review_interpretation') {
+                if (!activeProposal(conversation) || conversations.find(event.channelId, event.threadTs).pendingConfirmation.confirmedAt)
+                    throw new IllegalArgumentException('The proposal changed; request fresh review')
+                conversations.save(conversation.withPendingConfirmation(pending, clock.get()))
+            }
+            safeReply(event.channelId, event.threadTs, interpretation + '\nNothing applied. Confirm Generate revision in this popup; reopening requires a fresh interpretation.',
+                "review-interpretation:${event.eventId}")
+            socket.reviewResult(event, [screen: 'confirm_feedback', interpretation: interpretation, confirmationHash: pending.contentHash])
+        } catch (Throwable failure) {
+            String refusal = "Temporary feedback was not accepted: ${safeError(failure)}. No source fields or Calendar entries changed."
+            safeReply(event.channelId, event.threadTs, refusal, "review-refused:${event.eventId}")
+            socket.reviewResult(event, [screen: 'feedback', notice: refusal])
+        }
+    }
+
+    private void handleReviewIntent(MessagingEvent event, ConversationRecord current) {
+        Map retained = resolveReview(event.review.reference?.toString(), event.actorId, event.channelId, event.threadTs)
+        if (!retained) return
+        if (event.review.intent in ['details', 'full_text']) { deliverReviewText(event, retained); return }
+        Map work = conversations.reviewWork(event.eventId)
+        if (work.result) {
+            if (work.resultingStatus && retained.status == 'ACTIVE') withWriter {
+                if (activeProposal(current)) conversations.save(current.withStatus(work.resultingStatus.toString(), clock.get()))
+            }
+            reviewReceipt(event, work.result.toString(), "review-result:${event.eventId}")
+            refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
+            return
+        }
+        if (work.next && work.prior) {
+            finishRevision(event, ConversationRecord.fromMap(work.prior as Map), work)
+            return
+        }
+        if (retained.status != 'ACTIVE') {
+            reviewReceipt(event, 'This candidate is no longer active. No action was taken; open the latest candidate explicitly.', "review-stale:${event.eventId}")
+            return
+        }
+        if (event.review.intent == 'apply') { applyReview(event, current); return }
+        if (event.review.intent != 'generate') return
+        Map pending = current.pendingConfirmation
+        if (!pending.contentHash || pending.contentHash != event.review.confirmationHash ||
+            !Instant.parse(pending.expiresAt.toString()).isAfter(clock.get())) {
+            if (pending.contentHash == event.review.confirmationHash && pending.expiresAt &&
+                !Instant.parse(pending.expiresAt.toString()).isAfter(clock.get())) withWriter {
+                ConversationRecord fresh = conversations.find(event.channelId, event.threadTs)
+                if (activeProposal(current) && fresh.pendingConfirmation.contentHash == pending.contentHash)
+                    conversations.save(fresh.withPendingConfirmation([:], clock.get()))
+            }
+            reviewReceipt(event, 'That interpretation expired or changed. Request and confirm a fresh interpretation.', "review-expired:${event.eventId}")
+            return
+        }
+        if (pending.kind == 'deterministic_review' && pending.actor != event.actorId)
+            throw new IllegalArgumentException('That interpretation belongs to another reviewer; request your own interpretation')
+        reviewReceipt(event, 'Revision request accepted. Generating a candidate; nothing applied. Closing review does not cancel this request.',
+            "review-accepted:${event.eventId}")
+        if (pending.kind == 'deterministic_review') {
+            replanInThread(event, current, pending.overrides as Map)
+        } else {
+            // Existing exact AI confirmation and retained successor identity; never reuse predecessor authority.
+            MessagingEvent confirm = new MessagingEvent(eventId: event.eventId, type: event.type, actorId: event.actorId,
+                channelId: event.channelId, threadTs: event.threadTs, text: '', review: event.review)
+            handleFeedback(confirm, current)
+        }
+    }
+
+    private void applyReview(MessagingEvent event, ConversationRecord candidate) {
+        String result = withWriter {
+            requireOpenPublication()
+            if (!activeProposal(candidate)) throw new IllegalArgumentException('The proposal changed before confirmation')
+            if (candidate.overrides.deadlinePolicyIdentity != todoistcaldavsync.planner.scheduling.DeadlinePolicy.from(orchestrator.plannerConfig).identity())
+                throw new IllegalArgumentException('Deadline policy changed; request a fresh proposal')
+            Map work = conversations.reviewWork(event.eventId)
+            def decisions = new todoistcaldavsync.planner.state.DecisionStore(config.decisionsDir)
+            def decision = decisions.listForCorrelation(event.eventId).find { it.status == 'ACCEPTED' && it.action == 'APPROVE' &&
+                it.actorId == event.actorId && it.planId == candidate.planId && it.planHash == candidate.planHash }
+            if (!decision) {
+                def parsed = orchestrator.feedback(candidate.planId, "approve ${candidate.proposalId} ${candidate.planHash}", event.actorId, event.eventId)
+                if (!parsed.accepted || !parsed.approval) throw new IllegalArgumentException(parsed.message ?: 'Approval refused')
+                decision = parsed.decision
+            }
+            String outcome
+            def applicationReceipt
+            if (work.state == 'APPLYING') {
+                applicationReceipt = new todoistcaldavsync.planner.state.ApplicationStateStore(config.applicationsDir).listReceipts().find {
+                    it.planHash == candidate.planHash && it.approvalId == decision.toApproval().id }
+                outcome = applicationReceipt ? MessagingService.ApplyDecisionResult.fromReceipt(applicationReceipt, decision).status.name() : 'UNKNOWN'
+            } else {
+                conversations.reviewWork(event.eventId, [state: 'APPLYING', decisionId: decision.id])
+                def applied = orchestrator.applyDecision(candidate.planId, decision.id)
+                outcome = applied.status.name()
+                applicationReceipt = applied.receipt
+            }
+            String text = "Application outcome: `${outcome}` for revision ${candidate.iteration}. " +
+                "${(candidate.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks remain. " +
+                (outcome == 'APPLIED' ? 'Application does not resolve these risks.' : 'Application is incomplete or unverified; no automatic retry is authorized. Inspect the application receipt.')
+            if (applicationReceipt) {
+                text += "\nReceipt `${applicationReceipt.id}`: Calendar item outcomes ${applicationReceipt.items.countBy { it.calendarStatus?.wire ?: 'unavailable' }}; " +
+                    "Todoist item outcomes ${applicationReceipt.items.countBy { it.todoistStatus?.wire ?: 'unavailable' }}."
+                if (applicationReceipt.errors) text += "\n${safeError(new IllegalStateException(applicationReceipt.errors.join('; ')))}"
+            } else text += '\nNo verified application receipt is available.'
+            String status = outcome == 'APPLIED' ? 'APPLIED' : 'APPLY_' + outcome
+            conversations.reviewWork(event.eventId, [state: 'COMPLETE', result: text, resultingStatus: status])
+            conversations.save(candidate.withStatus(status, clock.get()))
+            text
+        }
+        reviewReceipt(event, result, "review-result:${event.eventId}")
+        refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
+    }
+
+    private void reviewReceipt(MessagingEvent event, String text, String key) {
+        PublishedMessage sent = surface.reply(event.channelId, event.threadTs, text, key)
+        if (!sent?.delivered() || sent.channelId != event.channelId || sent.threadTs != event.threadTs)
+            throw new IllegalStateException('Shared review receipt is incomplete; retain the intent for recovery')
+    }
+
+    private void refreshReviewRoot(ConversationRecord current) {
+        if (!(surface instanceof SlackSocketModeMessagingSurface)) return
+        Map retained = conversations.reviewByCandidate(current.channelId, current.threadTs, current.proposalId, current.planHash)
+        if (!retained) return
+        try { ((SlackSocketModeMessagingSurface) surface).refreshReview(Message.fromMap(retained.message as Map),
+            retained.reference.toString(), current.channelId, current.threadTs, current.status) }
+        catch (Throwable ignored) { /* confirmed successor and outcome receipts remain reachable */ }
     }
 
     private void handleCommand(MessagingEvent event) {
@@ -417,6 +658,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     safeReply(event.channelId, requestThread, "Unknown command `${verb}`. Try `help`.", "command-unknown:${event.eventId}")
             }
         } catch (Throwable t) {
+            if (t instanceof PlanningRunBusy) throw t
             safeReply(event.channelId, requestThread, "Request failed safely: ${safeError(t)}", "command-error:${event.eventId}")
             // Busy writers and changed baselines are deferred work, not completed commands.
             // Let the owning event handler retain them for the existing recovery drain.
@@ -430,7 +672,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
         safeStatus(event.channelId, event.threadTs)
         try {
             RegexFeedbackEngine.FeedbackMatch match = regexFeedback.match(event.text)
-            String action = match?.action
+            String action = event.review.intent == 'generate' ? 'replan' : match?.action
             Map overrides = new LinkedHashMap(conversation.overrides ?: [:])
             if (match?.overrides) overrides.putAll(match.overrides)
             String structuredCommand = null
@@ -598,7 +840,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
                             return "Approval did not complete: `${result}`. ${reason}. Request a fresh proposal if inputs changed.".toString()
                         }
                     }
-                    safeReply(event.channelId, event.threadTs, approvalReply, "feedback-approve:${event.eventId}")
+                    safeReply(event.channelId, event.threadTs, approvalReply +
+                        " ${(conversation.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks remain; application does not resolve them.", "feedback-approve:${event.eventId}")
                     break
                 case 'apply_safe':
                     def receipt = withWriter {
@@ -608,7 +851,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
                         conversations.save(conversation.withStatus('SAFE_CHANGES_APPLIED', clock.get()))
                         applied
                     }
-                    safeReply(event.channelId, event.threadTs, "Safe changes processed with status `${receipt.overallStatus.wire}`; protected changes remain withheld.", "feedback-safe:${event.eventId}")
+                    safeReply(event.channelId, event.threadTs, "Safe changes processed with status `${receipt.overallStatus.wire}`; protected changes remain withheld. " +
+                        "${(conversation.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks remain.", "feedback-safe:${event.eventId}")
                     break
                 case 'replan':
                     replanInThread(event, conversation, validateOverrides(plan, overrides))
@@ -626,6 +870,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 default:
                     throw new IllegalArgumentException("Unsupported feedback action: ${action}")
             }
+            if (action in ['acknowledge', 'reject', 'approve', 'apply_safe'])
+                refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
         } catch (Throwable t) {
             safeReply(event.channelId, event.threadTs, "Feedback failed safely: ${safeError(t)}", "feedback-error:${event.eventId}")
             if (!(t instanceof IllegalArgumentException) &&
@@ -767,7 +1013,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             throw new IllegalStateException('Deadline revision state is invalid; manual review required')
         }
         requireOpenPublication()
-        PublishedMessage sent = surface.publishProposal(message)
+        PublishedMessage sent = surface.publishProposal(reviewDelivery(message, conversation))
         if (sent == null || !sent.delivered() || sent.channelId != event.channelId || sent.threadTs != event.threadTs) {
             throw new IllegalStateException('Deadline successor delivery failed or did not match the proposal thread')
         }
@@ -778,6 +1024,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             conversations.save(next)
         }
+        refreshReviewRoot(next)
     }
 
     private def aiSuggestion(String planId,String type,String correlationId,String feedback) {
@@ -800,15 +1047,21 @@ final class SmartPlannerDaemon implements AutoCloseable {
     private void replanInThread(MessagingEvent event, ConversationRecord prior, Map overrides, Closure<Plan> confirmedPreview = null) {
         AtomicBoolean guard = running.get(prior.runName)
         if (!guard.compareAndSet(false, true)) {
+            if (event.review) throw new IllegalStateException('Planning run is active; the retained interactive intent will retry')
             if (confirmedPreview != null) {
                 safeReply(event.channelId, event.threadTs,
                     'That confirmation is already resolving or already resolved; no additional revision was created.',
                     "feedback-confirm-resolved:${event.eventId}")
                 return
             }
-            throw new IllegalArgumentException('Planning run is already active; retry shortly')
+            throw new PlanningRunBusy(prior.runName)
         }
         try {
+        Map recovered = conversations.reviewWork(event.eventId)
+        if (recovered.next && recovered.prior) {
+            finishRevision(event, ConversationRecord.fromMap(recovered.prior as Map), recovered)
+            return
+        }
         if (calendarWorkPending(prior.runName)) throw new IllegalArgumentException('Scheduled publication is retrying; request replanning after it completes')
         if (!activeProposal(prior)) throw new IllegalArgumentException('The proposal changed; request a fresh review')
         Map run = findRun(prior.runName)
@@ -816,28 +1069,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Duration horizon = overrideHorizon(run.horizon as Duration, overrides)
         Plan plan = confirmedPreview == null ? prepareProposal(now, now.plus(horizon), prior.planId, overrides) : confirmedPreview.call()
         Proposal proposal = Proposal.fromPlan(plan)
-        Message message = renderer().renderProposal(plan, now, prior.runName, horizon, null, prior.iteration + 1)
-        // Preparation stays process-local. The publishing barrier is persisted only
-        // after the exact predecessor is still ACTIVE, and before any successor send.
-        withWriter {
-            requireOpenPublication()
-            ConversationRecord current = conversations.find(prior.channelId, prior.threadTs)
-            if (!sameProposal(current, prior, 'ACTIVE') || current.pendingConfirmation != prior.pendingConfirmation ||
-                    (confirmedPreview != null && !Instant.parse(prior.pendingConfirmation.expiresAt.toString()).isAfter(clock.get()))) {
-                throw new IllegalStateException('predecessor changed before publication; successor discarded')
-            }
-            conversations.save(current.withStatus('PUBLISHING_REVISION', now))
-        }
+        Instant rangeStart = confirmedPreview == null ? now : Instant.parse(prior.pendingConfirmation.rangeStart.toString())
+        Duration reviewedHorizon = confirmedPreview == null ? horizon : Duration.between(rangeStart, Instant.parse(prior.pendingConfirmation.rangeEnd.toString()))
+        Message message = renderer().renderProposal(plan, rangeStart, prior.runName, reviewedHorizon, null, prior.iteration + 1)
         Map revised = message.toMap()
         revised.destination = event.channelId
         revised.idempotencyKey = "replan:${event.eventId}:${proposal.id}"
         revised.metadata = new LinkedHashMap(message.metadata ?: [:])
         revised.metadata.threadTs = event.threadTs
-        requireOpenPublication()
-        PublishedMessage reply = surface.publishProposal(Message.fromMap(revised))
-        if (reply == null || !reply.delivered() || reply.channelId != event.channelId || reply.threadTs != event.threadTs) {
-            throw new IllegalStateException('revised proposal delivery failed or did not match the proposal thread')
-        }
         Map nextOverrides = new LinkedHashMap(overrides ?: [:])
         nextOverrides.deadlineRisks = message.metadata?.deadlineRisks ?: []
         if (message.metadata?.deadlinePolicyIdentity != null) {
@@ -848,15 +1087,47 @@ final class SmartPlannerDaemon implements AutoCloseable {
             overrides: nextOverrides, status: 'ACTIVE')
         withWriter {
             requireOpenPublication()
-            if (!sameProposal(conversations.find(prior.channelId, prior.threadTs), prior, 'PUBLISHING_REVISION')) {
-                throw new IllegalStateException('publishing predecessor changed; successor not activated')
-            }
-            conversations.save(next)
+            if (confirmedPreview != null && !Instant.parse(prior.pendingConfirmation.expiresAt.toString()).isAfter(clock.get()))
+                throw new IllegalArgumentException('Confirmation expired before publication')
+            Message outgoing = reviewDelivery(Message.fromMap(revised), prior)
+            conversations.reserveRevision(prior, next, outgoing.toMap(), event.eventId)
         }
+        finishRevision(event, prior, conversations.reviewWork(event.eventId))
         } finally {
             guard.set(false)
             schedulePending(findRun(prior.runName))
         }
+    }
+
+    private void finishRevision(MessagingEvent event, ConversationRecord prior, Map work) {
+        ConversationRecord next = ConversationRecord.fromMap(work.next as Map)
+        ConversationRecord current = conversations.find(prior.channelId, prior.threadTs)
+        if (!sameProposal(current, next, 'ACTIVE')) {
+            if (!sameProposal(current, prior, 'PUBLISHING_REVISION')) throw new IllegalArgumentException('Revision predecessor changed; no successor activated')
+            requireOpenPublication()
+            Message outgoing = Message.fromMap(work.message as Map)
+            Plan stored = orchestrator.planStore.load(next.planId)
+            if (!stored || PlanHash.compute(stored) != next.planHash || outgoing.planHash != next.planHash ||
+                outgoing.destination != prior.channelId || outgoing.metadata.threadTs != prior.threadTs)
+                throw new IllegalStateException('Retained revision identity is invalid')
+            PublishedMessage sent = surface.publishProposal(outgoing)
+            if (!sent?.delivered() || sent.channelId != prior.channelId || sent.threadTs != prior.threadTs)
+                throw new IllegalStateException('Revision delivery is incomplete or uncertain; activation withheld')
+            withWriter {
+                requireOpenPublication()
+                if (!sameProposal(conversations.find(prior.channelId, prior.threadTs), prior, 'PUBLISHING_REVISION'))
+                    throw new IllegalStateException('Publishing predecessor changed; successor not activated')
+                conversations.save(next)
+            }
+        }
+        Map retained = conversations.reviewByCandidate(next.channelId, next.threadTs, next.proposalId, next.planHash)
+        Map comparison = retained ? resolveReview(retained.reference.toString(), event.actorId, next.channelId, next.threadTs)?.comparison as Map : null
+        String observed = comparison?.available ? (comparison.entries ? "${comparison.entries.size()} comparison entries; inspect placement/risk effects and range-only context separately." :
+            'Request accepted; no placement or risk inventory changed.') : 'Comparison unavailable; inspect the new candidate.'
+        String result = "Revision ${next.iteration} published. ${observed} ${(next.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks. Nothing applied. Review the exact successor above."
+        conversations.reviewWork(event.eventId, [state: 'COMPLETE', result: result])
+        reviewReceipt(event, result, "review-result:${event.eventId}")
+        refreshReviewRoot(next)
     }
 
     private ConversationRecord planAndPublish(Map run, ConversationRecord previous, Map overrides, String trigger, int attempt = 1) {
@@ -872,6 +1143,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Proposal proposal = Proposal.fromPlan(plan)
         Message rendered = inPhase(RunDiagnostics.current(), 'render') { renderer().renderProposal(plan, startedAt, name, horizon) }
             .withDeliveryKey("daemon:${name}:${proposal.id}", [planningRun: name, horizon: horizon.toString()])
+        rendered = reviewDelivery(rendered)
         requireOpenPublication()
         PublishedMessage published = inPhase(RunDiagnostics.current(), 'publish') {
             PublishedMessage result = surface.publishProposal(rendered)
@@ -1017,6 +1289,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 }.withDeliveryKey(work.deliveryKey.toString(),
                     [planningRun: name, horizon: horizon.toString()]).toMap()
                 message.destination = revision.config.destination
+                message = reviewDelivery(Message.fromMap(message)).toMap()
                 Map overrides = [deadlineRisks: message.metadata.deadlineRisks ?: []]
                 if (message.metadata.deadlinePolicyIdentity != null) overrides.deadlinePolicyIdentity = message.metadata.deadlinePolicyIdentity
                 Map conversation = [runName: name, planId: plan.id, planVersion: plan.version,
@@ -1152,8 +1425,6 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
         if (activated) runtimeStatus[record.runName] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
             proposalId: record.proposalId, threadTs: record.threadTs]
-        // A confirmed receipt can make a deferred replan eligible before its timer.
-        signalRecoveryDrain()
         true
     }
 
@@ -1235,7 +1506,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
             payload.bot != true && payload.channelId == config.slack.channel &&
                 (payload.text ?: '').toString().length() <= (config.slack.maxEventTextChars ?: 4000)
         }
-        for (Map payload : conversations.recoverableEventPayloads(capacity, recoveryGeneration.get(), pendingCalendarRuns(), eligible)) {
+        Set<String> waitingRuns = pendingCalendarRuns()
+        waitingRuns.addAll(running.findAll { name, guard -> guard.get() }.keySet())
+        for (Map payload : conversations.recoverableEventPayloads(capacity, recoveryGeneration.get(), waitingRuns, eligible)) {
             String id = payload.eventId?.toString()
             MessagingEvent event = new MessagingEvent(payload)
             if (surface instanceof SlackSocketModeMessagingSurface) {
@@ -1275,7 +1548,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     AtomicBoolean guard = running.computeIfAbsent(name) { new AtomicBoolean(false) }
                     guard.set(false)
                     Map configured = config.planningRuns().find { it.name == name }
-                    if (configured && !calendarWorkPending(name)) schedulePending(configured)
+                    if (configured) schedulePending(configured)
                 }
             } as Runnable)
             return true
@@ -1395,6 +1668,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     private void schedulePending(Map run) {
+        // Callers have released the run guard. Wake retained replans before scheduling
+        // a coalesced manual publication; clearing the calendar receipt alone is too early.
+        signalRecoveryDrain()
         String name = run.name.toString()
         AtomicBoolean flag = pending.computeIfAbsent(name) { new AtomicBoolean(false) }
         if (scheduledRetries.contains(name) || calendarWorkPending(name)) return
@@ -1587,6 +1863,14 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private static class ProposalRetryable extends IllegalStateException {
         ProposalRetryable(String message) { super(message) }
+    }
+
+    private static final class PlanningRunBusy extends ProposalRetryable {
+        final String runName
+        PlanningRunBusy(String runName) {
+            super('Planning run is already active; retry shortly')
+            this.runName = runName
+        }
     }
 
     private static final class ChangedProposalBaseline extends ProposalRetryable {
