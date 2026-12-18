@@ -333,12 +333,12 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         Map resource = timed('id', 'uid', 'Owned', '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
         if (problem == 'malformed planner UID') resource.extendedProperties.private.plannerUid = [uid: 'uid']
         if (problem == 'missing iCalUID') resource.remove('iCalUID')
-        List items = problem == 'too many results' ? [resource, resource] : (problem == 'repeated token' ? [] : [resource])
+        List items = problem == 'repeated token' ? [] : [resource]
         server.stubFor(get(path).willReturn(okJson(problem == 'missing final token' ? '{}' :
             censusResponse(items, problem == 'repeated token' ? 'again' : null))))
 
         when:
-        gateway(maxEventsPerCalendar: 1).censusProposalIdentities(['uid'] as Set)
+        gateway().censusProposalIdentities(['uid'] as Set)
 
         then:
         def failure = thrown(GoogleCalendarApiGateway.GoogleCalendarGatewayException)
@@ -347,7 +347,6 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
         where:
         problem                 | classification
         'repeated token'        | 'PAGINATION_LIMIT'
-        'too many results'      | 'RESULT_LIMIT'
         'malformed planner UID' | 'MALFORMED_RESPONSE'
         'missing iCalUID'       | 'MALFORMED_RESPONSE'
         'missing final token'  | 'MALFORMED_RESPONSE'
@@ -370,6 +369,100 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
             [(uid): event.id]
         } == ['provider-uid': 'resource', 'planner-uid': 'resource']
         server.allServeEvents.size() == 3
+    }
+
+    def 'census crosses the normal 20-page and 5000-row bounds and detects a late duplicate (#duplicate)'() {
+        given:
+        def output = urlPathEqualTo('/calendar/v3/calendars/output-id/events')
+        Map target = timed('late-resource', 'wanted', 'Owned', '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
+        (1..21).each { page ->
+            List<Map> rows = page == 21 ? [target] : (1..250).collect { index ->
+                [id: "unrelated-${page}-${index}".toString(), iCalUID: "other-${page}-${index}".toString()]
+            }
+            if (duplicate && page == 1) rows[0] = target + [id: 'early-resource']
+            server.stubFor(get(output).withQueryParam('pageToken', page == 1 ? absent() : equalTo("page-${page}"))
+                .willReturn(okJson(censusResponse(rows, page == 21 ? null : "page-${page + 1}"))))
+        }
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/blocker%2Fid/events'))
+            .willReturn(okJson(censusResponse([]))))
+        def api = gateway(maxPagesPerCalendar: 20, maxEventsPerCalendar: 5000, maxResultsPerPage: 250)
+
+        expect:
+        if (duplicate) {
+            try {
+                api.censusProposalIdentities(['wanted'] as Set)
+                assert false: 'a duplicate after page 20 must block preparation'
+            } catch (GoogleCalendarApiGateway.GoogleCalendarGatewayException failure) {
+                assert failure.classification == 'UID_COLLISION'
+            }
+        } else {
+            assert api.censusProposalIdentities(['wanted'] as Set)['wanted'].id == 'late-resource'
+        }
+        noMutations()
+
+        where:
+        duplicate << [false, true]
+    }
+
+    def 'census accepts 200 complete pages but never a partial identity scan (#incomplete)'() {
+        given:
+        def output = urlPathEqualTo('/calendar/v3/calendars/output-id/events')
+        Map target = timed('resource', 'wanted', 'Owned', '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
+        (1..200).each { page ->
+            String next = page == 200 && !incomplete ? null : "page-${page + 1}"
+            server.stubFor(get(output).withQueryParam('pageToken', page == 1 ? absent() : equalTo("page-${page}"))
+                .willReturn(okJson(censusResponse(page == 1 ? [target] : [], next))))
+        }
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/blocker%2Fid/events'))
+            .willReturn(okJson(censusResponse([]))))
+
+        expect:
+        if (incomplete) {
+            try {
+                gateway().censusProposalIdentities(['wanted'] as Set)
+                assert false: 'finding the requested identity does not establish complete coverage'
+            } catch (GoogleCalendarApiGateway.GoogleCalendarGatewayException failure) {
+                assert failure.classification == 'PAGINATION_LIMIT'
+            }
+        } else {
+            assert gateway().censusProposalIdentities(['wanted'] as Set)['wanted'].id == 'resource'
+        }
+        noMutations()
+
+        where:
+        incomplete << [false, true]
+    }
+
+    def 'census counts unrelated rows across streamed pages and rejects more than 50000 (#overflow)'() {
+        given:
+        def output = urlPathEqualTo('/calendar/v3/calendars/output-id/events')
+        Map target = timed('resource', 'wanted', 'Owned', '2026-08-14T10:00:00Z', '2026-08-14T11:00:00Z')
+        List<Map> unrelated = (1..2500).collect { [id: "other-${it}".toString(), iCalUID: "other-uid-${it}".toString()] }
+        int pages = overflow ? 21 : 20
+        (1..pages).each { page ->
+            List<Map> rows = page == 21 ? unrelated.take(1) : (page == 1 ? [target] + unrelated.drop(1) : unrelated)
+            server.stubFor(get(output).withQueryParam('pageToken', page == 1 ? absent() : equalTo("page-${page}"))
+                .willReturn(okJson(censusResponse(rows, page == pages ? null : "page-${page + 1}"))))
+        }
+        server.stubFor(get(urlPathEqualTo('/calendar/v3/calendars/blocker%2Fid/events'))
+            .willReturn(okJson(censusResponse([]))))
+        def api = gateway(maxResultsPerPage: 2500, maxResponseBytes: 1_048_576)
+
+        expect:
+        if (overflow) {
+            try {
+                api.censusProposalIdentities(['wanted'] as Set)
+                assert false: 'unrelated rows must still count toward the complete-scan budget'
+            } catch (GoogleCalendarApiGateway.GoogleCalendarGatewayException failure) {
+                assert failure.classification == 'RESULT_LIMIT'
+            }
+        } else {
+            assert api.censusProposalIdentities(['wanted'] as Set)['wanted'].id == 'resource'
+        }
+        noMutations()
+
+        where:
+        overflow << [false, true]
     }
 
     def "global iCalUID lookup returns absent or one live event and detects cross-calendar collisions"() {
