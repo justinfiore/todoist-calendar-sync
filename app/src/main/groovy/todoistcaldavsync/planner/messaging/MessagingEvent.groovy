@@ -10,6 +10,8 @@ final class MessagingEvent {
     final String threadTs
     final String text
     final boolean bot
+    /** Exact server-resolved interactive intent, retained for durable replay; never a bare text command. */
+    final Map review
 
     MessagingEvent(Map values = [:]) {
         this.eventId = values.eventId?.toString()
@@ -20,6 +22,7 @@ final class MessagingEvent {
         this.threadTs = values.threadTs?.toString()
         this.text = values.text?.toString() ?: ''
         this.bot = values.bot == true
+        this.review = Collections.unmodifiableMap(new LinkedHashMap(values.review instanceof Map ? values.review as Map : [:]))
     }
 
     String rootThreadTs() { threadTs ?: messageTs }

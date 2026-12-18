@@ -34,7 +34,7 @@ final class ConfirmedOverrideApplier {
         if (selected.empty || selected.toSet().size()!=selected.size())
             throw new IllegalArgumentException('nonempty distinct confirmed decision IDs are required')
         List<Task> source=(tasks?:[]).findAll{it!=null}
-        if(PlanningInputHash.taskSetHash(source)!=PlanningInputHash.taskSetHash(boundPlan.tasks))
+        if(PlanningInputHash.taskSetHash(source)!=sourceTaskSetHash(boundPlan))
             throw new IllegalArgumentException('caller tasks must exactly match the bound planning input')
         Set<String> sourceIds=source.collect{it.id} as Set
         Map<String,Map<String,TemporaryPlanningOverride>> byTask=[:]
@@ -73,6 +73,11 @@ final class ConfirmedOverrideApplier {
             copy(task,labels,duration ? Duration.ofMinutes((duration.value as Number).longValue()) : task.effectiveDuration,
                 duration ? "ai-confirmed-temporary:${duration.suggestionId}" : task.durationSource)
         }
+    }
+
+    /** Successors bind their pre-transformation source in a PlanHash-covered explanation message. */
+    static String sourceTaskSetHash(Plan plan) {
+        plan.explanations.find { it.code == 'AI_SOURCE_TASK_SNAPSHOT' }?.message ?: PlanningInputHash.taskSetHash(plan.tasks)
     }
 
     private static Task copy(Task t,List<String> labels,Duration effective,String source) {
