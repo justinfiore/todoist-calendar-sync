@@ -182,6 +182,8 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         result.omittedCount == 0
         result.taskIds == ['task-1','task-2','task-3'] as Set
         result.eventIds == ['event-1'] as Set
+        result.context.tasks.every { !it.containsKey('category') }
+        result.context.events[0].category == 'Work'
         result.context.tasks.find { it.id == 'task-1' }.proposedStart == now.plusSeconds(1800).toString()
         !result.context.tasks.find { it.id == 'task-2' }.containsKey('proposedStart')
         !serialized.contains('alice@example.com')
@@ -192,6 +194,28 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         !serialized.contains('description')
         !serialized.contains('attendee')
         !serialized.contains('labels')
+    }
+
+    def "default context includes 250 short task rows without project categories and reports the remaining items"() {
+        given:
+        def cfg=PlannerConfig.fromMap(planner:[availability:[working_windows:[weekday:['09:00-12:00']]],
+            ai:[enabled:true,provider:'fixture',model:'fixture-v1']])
+        List<Task> tasks=(1..251).collect { i -> task(String.format('task-%03d',i),'Task') }
+        Plan p=Plan.builder().id('p').createdAt(now).tasks(tasks.reverse()).build()
+
+        when:
+        def result=new LlmContextBuilder(cfg.ai).build(p,[event()],null,now)
+
+        then:
+        cfg.ai.maxItems == 250
+        result.context.tasks.size() == 250
+        result.context.tasks.first().id == 'task-001'
+        result.context.tasks.last().id == 'task-250'
+        result.context.tasks.every { !it.containsKey('category') }
+        result.eventIds.empty
+        result.omittedCount == 2
+        result.context.omittedCounts == [items:2,truncatedStrings:0]
+        result.contextBytes < cfg.ai.maxRequestBytes / 2
     }
 
     def "context item omission and truncation counts are deterministic and non-vacuous"() {

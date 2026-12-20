@@ -488,7 +488,7 @@ final class PlannerConfig {
         // xAI Responses includes SSE framing and encrypted reasoning, not just structured text.
         int maxResponseBytes = parsePositiveInt(normalized.maxresponsebytes, provider == 'grok_build_subscription' ? 262144 : 65536,
             'planner.ai.max_response_bytes', errors)
-        int maxItems = parsePositiveInt(normalized.maxitems, 100,
+        int maxItems = parsePositiveInt(normalized.maxitems, 250,
             'planner.ai.max_items', errors)
         int maxStringChars = parsePositiveInt(normalized.maxstringchars, 500,
             'planner.ai.max_string_chars', errors)

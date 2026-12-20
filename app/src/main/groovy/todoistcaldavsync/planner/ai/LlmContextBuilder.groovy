@@ -113,13 +113,11 @@ final class LlmContextBuilder {
         omitted += sortedTasks.size() - safeTasks.size()
         safeTasks.take(config.maxItems).each { Task task ->
             def title = redact(task.content)
-            def category = redact(task.projectName ?: '')
-            redactions += title.redactionCount + category.redactionCount
-            truncations += (title.truncated ? 1 : 0) + (category.truncated ? 1 : 0)
+            redactions += title.redactionCount
+            truncations += title.truncated ? 1 : 0
             taskRows << compact([
                 id: task.id,
                 title: title.text,
-                category: category.text,
                 durationMinutes: task.effectiveDuration?.toMinutes(),
                 proposedStart: proposedStarts[task.id]?.toString(),
                 deadlineSecondsFromReference: task.deadline == null ? null : Duration.between(reference, task.deadline).seconds,

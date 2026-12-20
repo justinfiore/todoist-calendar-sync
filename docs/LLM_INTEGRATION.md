@@ -18,13 +18,18 @@ planner:
     request_timeout: PT30S
     max_request_bytes: 65536
     max_response_bytes: 65536
-    max_items: 100
+    max_items: 250
     max_string_chars: 500
     max_tokens: 1200
     allowed_suggestion_types: [task_suggestions]
     redaction_enabled: true
     require_confirmation: true
 ```
+
+Task context omits the project-name `category` field; event context retains its calendar category.
+The default `max_items` is 250 total task/event rows, with tasks selected first in ID order and events
+using the remaining budget. Explicit configured values still apply. The existing byte budget can
+reduce the selected rows below 250, so this is a ceiling rather than a guaranteed task count.
 
 Only allowlisted HTTPS hosts/default port are accepted; redirects and tool/function calls are
 rejected. The request fixes temperature zero, caps tokens/body sizes, supplies a strict JSON schema,
