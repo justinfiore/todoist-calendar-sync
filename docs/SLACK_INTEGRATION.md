@@ -220,7 +220,12 @@ does not inherit them. Close, X and Leave unapproved dismiss review without a de
 
 Request a revision accepts only temporary supported deterministic or validated AI planning overrides.
 Preview interpretation shows the actual scope and confirmation expiry; Generate revision confirms that
-candidate's interpretation. Explicitly repeat previous temporary durations you want retained. The form
+candidate's interpretation. While interpretation runs, the popup shows an hourglass status and a loading
+placeholder under **Feedback interpretation response**. A successful response replaces both loading
+messages, appears under that heading between dividers, and ends with **✅ Feedback Interpretation Completed**.
+Refusals return to the feedback form with their error notice and no success checkmark. Loading and result
+updates share the review lane and current view hash so a fast result cannot be overwritten by loading.
+Explicitly repeat previous temporary durations you want retained. The form
 never enters numbered Deadline/priority source-edit handling and never approves application. AI-disabled,
 unsupported, changed and expired requests fail closed. Shared receipts report accepted/running work,
 publication or failure, and actual comparison effects, including no effect. Closing does not stop accepted

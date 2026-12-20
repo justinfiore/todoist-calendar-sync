@@ -62,12 +62,21 @@ final class SlackReviewViews {
             blocks << [type: 'input', block_id: 'feedback', label: plain('Temporary planning feedback'),
                 element: [type: 'plain_text_input', action_id: 'request', multiline: true, max_length: 3000]]
             blocks << actions([button('Back to plan', 'back')])
+        } else if (screen == 'interpreting') {
+            blocks << section('*⏳ Interpreting your feedback…*\nPlease wait. No revision has been generated and nothing has been applied.')
+            blocks << [type: 'divider']
+            blocks << [type: 'header', text: plain('Feedback interpretation response')]
+            blocks << section('⏳ Loading interpretation… Your interpreted feedback will appear here when it is ready.')
+            blocks << [type: 'divider']
         } else if (screen == 'confirm_feedback') {
             blocks << section('*Confirm temporary planning feedback*')
+            blocks << [type: 'divider']
+            blocks << [type: 'header', text: plain('Feedback interpretation response')]
             List<String> parts = chunks(escape(state.interpretation ?: 'Interpretation unavailable'))
             int page = Math.max(0, Math.min((state.detailPage ?: 0) as int, parts.size() - 1))
             blocks << section(parts[page])
             blocks << section("Interpretation page ${page + 1} of ${parts.size()}")
+            blocks << [type: 'divider']
             List<Map> paging = []
             if (page > 0) paging << button('Previous interpretation', 'detail_previous')
             if (page + 1 < parts.size()) paging << button('Next interpretation', 'detail_next')
@@ -75,6 +84,7 @@ final class SlackReviewViews {
             blocks << section('No source fields will change. Nothing will be applied. A new candidate requires separate application confirmation.')
             blocks << actions([button('Edit request', 'feedback'), button('Back to plan', 'back')])
             blocks << actions([button('Generate revision', 'generate', 'primary')])
+            blocks << section('✅ Feedback Interpretation Completed')
         } else if (screen == 'detail') {
             List<String> parts = chunks(detail(state.entry as Map, f.zone.toString()))
             int page = Math.max(0, Math.min((state.detailPage ?: 0) as int, parts.size() - 1))

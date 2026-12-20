@@ -235,19 +235,52 @@ class ProposalReviewSpec extends Specification {
         def submissionAck = app.@viewSubmissionHandlers.values().first().apply(submissionReq,
             new com.slack.api.bolt.context.builtin.ViewSubmissionContext())
         def preview = intents.poll(2, TimeUnit.SECONDS)
+        opened = calls.poll(2, TimeUnit.SECONDS)
 
         then:
         submissionAck.statusCode == 200
         submissionAck.contentType.startsWith('application/json')
         new JsonSlurper().parseText(submissionAck.body).response_action == 'errors'
+        new JsonSlurper().parseText(submissionAck.body).errors.feedback.startsWith('⏳')
         preview.review.intent == 'preview'
         preview.text == 'Give this task 45 minutes'
         preview.review.reference == 'retained'
+        opened.payload.view.private_metadata == preview.review.sessionToken
+        opened.payload.view.blocks.toString().contains('⏳ Interpreting your feedback')
+        opened.payload.view.blocks.toString().contains('⏳ Loading interpretation')
+        opened.payload.view.blocks.find { it.type == 'header' }.text.text == 'Feedback interpretation response'
+        !opened.payload.view.containsKey('submit')
+        !opened.payload.view.blocks.toString().contains('Generate revision')
+        !opened.payload.view.blocks.toString().contains('Feedback Interpretation Completed')
         calls.empty
 
-        when: 'an asynchronous canonical interpretation preserves the prior page when returning'
+        when: 'an asynchronous canonical interpretation replaces loading with a clearly labeled completed response'
         surface.reviewResult(preview, [screen: 'confirm_feedback', interpretation: 'Temporary duration: 45 minutes. Scope: this candidate.', confirmationHash: 'exact'])
         opened = calls.poll(2, TimeUnit.SECONDS)
+
+        then:
+        opened.payload.view.blocks.find { it.type == 'header' }.text.text == 'Feedback interpretation response'
+        opened.payload.view.blocks.toString().contains('Temporary duration: 45 minutes. Scope: this candidate.')
+        opened.payload.view.blocks.last().text.text == '✅ Feedback Interpretation Completed'
+        !opened.payload.view.blocks.toString().contains('⏳')
+        opened.payload.view.blocks.toString().contains('Generate revision')
+
+        when: 'a refused replacement clears loading without falsely claiming success'
+        interact('feedback')
+        submission.view.private_metadata = opened.payload.view.private_metadata
+        surface.handleReview(submission)
+        preview = intents.poll(2, TimeUnit.SECONDS)
+        opened = calls.poll(2, TimeUnit.SECONDS)
+        surface.reviewResult(preview, [screen: 'feedback', notice: 'The AI request timed out. No changes were made.'])
+        opened = calls.poll(2, TimeUnit.SECONDS)
+
+        then:
+        opened.payload.view.blocks.toString().contains('The AI request timed out')
+        !opened.payload.view.blocks.toString().contains('⏳')
+        !opened.payload.view.blocks.toString().contains('Feedback Interpretation Completed')
+        opened.payload.view.submit.text == 'Preview interpretation'
+
+        when: 'returning preserves the prior page'
         interact('back')
 
         then:
@@ -293,6 +326,66 @@ class ProposalReviewSpec extends Specification {
         intents.empty
 
         cleanup:
+        surface?.close()
+    }
+
+    def 'an immediate interpretation waits for the loading view and uses its returned Slack hash'() {
+        given:
+        def calls = new LinkedBlockingQueue<Map>()
+        def loadingStarted = new java.util.concurrent.CountDownLatch(1)
+        def releaseLoading = new java.util.concurrent.CountDownLatch(1)
+        def resultSubmitted = new java.util.concurrent.CountDownLatch(1)
+        def surface = new SlackSocketModeMessagingSurface([channel: 'C123'], null, { String method, Map body, String token ->
+            calls.add([method: method, payload: body])
+            if (body.view?.blocks?.toString()?.contains('⏳ Loading interpretation')) {
+                loadingStarted.countDown()
+                assert releaseLoading.await(2, TimeUnit.SECONDS)
+                return [ok: true, view: [id: 'V1', hash: 'H-loading']]
+            }
+            [ok: true, view: [id: 'V1', hash: 'H1']]
+        })
+        surface.@teamId = 'T1'
+        Map review = [message: candidate(1).toMap(), status: 'ACTIVE']
+        surface.configureReview { ref, actor, channel, thread -> review }
+        surface.@handler = { event ->
+            surface.reviewResult(event, [screen: 'confirm_feedback', interpretation: 'Task duration: 45 minutes.', confirmationHash: 'exact'])
+            resultSubmitted.countDown()
+        } as java.util.function.Consumer<MessagingEvent>
+        surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: 'U1'], channel: [id: 'C123'],
+            message: [ts: '1000.1'], trigger_id: 'trigger', actions: [[action_id: 'review_open', value: 'retained']]])
+        Map opened = calls.poll(2, TimeUnit.SECONDS)
+        surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: 'U1'],
+            view: [id: 'V1', hash: 'H1', private_metadata: opened.payload.view.private_metadata], actions: [[action_id: 'review_feedback']]])
+        Map form = calls.poll(2, TimeUnit.SECONDS)
+        Map submission = [type: 'view_submission', team: [id: 'T1'], user: [id: 'U1'],
+            view: [id: 'V1', hash: 'H1', callback_id: 'review_feedback', private_metadata: form.payload.view.private_metadata,
+                state: [values: [feedback: [request: [type: 'plain_text_input', value: 'Give this task 45 minutes']]]]]]
+        def headers = new com.slack.api.bolt.request.RequestHeaders([:])
+        def req = new com.slack.api.bolt.request.builtin.ViewSubmissionRequest('', JsonOutput.toJson(submission), headers)
+
+        when:
+        def ack = surface.createSlackApp().@viewSubmissionHandlers.values().first().apply(req,
+            new com.slack.api.bolt.context.builtin.ViewSubmissionContext())
+
+        then: 'acknowledgement and inference do not wait for the progress view network call'
+        ack.statusCode == 200
+        loadingStarted.await(2, TimeUnit.SECONDS)
+        resultSubmitted.await(2, TimeUnit.SECONDS)
+        calls.poll(2, TimeUnit.SECONDS).payload.view.blocks.toString().contains('⏳ Loading interpretation')
+        calls.empty
+
+        when:
+        releaseLoading.countDown()
+        Map completed = calls.poll(2, TimeUnit.SECONDS)
+
+        then: 'completion follows loading with its current hash, never the submitted stale hash'
+        completed.payload.hash == 'H-loading'
+        completed.payload.view.blocks.toString().contains('Task duration: 45 minutes.')
+        completed.payload.view.blocks.last().text.text == '✅ Feedback Interpretation Completed'
+        !completed.payload.view.blocks.toString().contains('⏳')
+
+        cleanup:
+        releaseLoading.countDown()
         surface?.close()
     }
 

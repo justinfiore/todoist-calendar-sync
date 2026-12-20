@@ -178,7 +178,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             boolean accepted = enqueueReview(sdkPayload(req.payload))
             // Keep the form open while interpretation runs. No slow inference in Slack's ack deadline.
             Response.json(200, [response_action: 'errors',
-                errors: [feedback: accepted ? 'Interpreting. The popup or shared thread will report the result.' :
+                errors: [feedback: accepted ? '⏳ Interpreting your feedback… The popup will show progress and the result.' :
                     'Busy; nothing accepted. Try again.']])
         }
         app
@@ -252,14 +252,15 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             if (!queued) {
                 state.notice = 'Busy; no request accepted. Try again.'
             } else {
-                state.notice = name == 'preview' ? 'Interpreting temporary feedback. No changes authorized.' :
+                state.notice = name == 'preview' ? null :
                     'Request queued. The shared thread will report accepted work and its actual outcome. Closing does not cancel work.'
+                if (name == 'preview') state.screen = 'interpreting'
                 if (name in ['generate', 'apply']) state.screen = 'plan'
             }
             if (!oldToken) return
             // Keep the same token until the async interpretation result, so it can update this view.
             if (name == 'preview') {
-                if (!queued) showReview(review, session, null, payload.view?.id?.toString(), payload.view?.hash?.toString(), oldToken)
+                showReview(review, session, null, payload.view?.id?.toString(), payload.view?.hash?.toString(), oldToken, queued)
                 return
             }
         } else if (name == 'section') {
@@ -293,9 +294,10 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         showReview(review, session, payload.trigger_id?.toString(), payload.view?.id?.toString(), payload.view?.hash?.toString(), oldToken)
     }
 
-    private void showReview(Map review, Map session, String trigger, String viewId, String hash, String oldToken) {
+    private void showReview(Map review, Map session, String trigger, String viewId, String hash, String oldToken,
+                            boolean preserveToken = false) {
         if (reviewSessions.size() >= 256 && !oldToken) throw new SlackSurfaceException('Review session capacity reached')
-        String token = UUID.randomUUID().toString()
+        String token = preserveToken && oldToken ? oldToken : UUID.randomUUID().toString()
         Map view = SlackReviewViews.view(review, session.state as Map, token)
         Map request = viewId ? [view_id: viewId, view: view] : [trigger_id: trigger, view: view]
         if (hash) request.hash = hash
@@ -305,21 +307,26 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         session.viewHash = result.view?.hash
         session.expiresAt = System.currentTimeMillis() + 30 * 60_000L
         reviewSessions[token] = session
-        if (oldToken) reviewSessions.remove(oldToken)
+        if (oldToken && oldToken != token) reviewSessions.remove(oldToken)
     }
 
     /** Cosmetic only; accepted work never depends on a live browsing session or a successful view update. */
     void reviewResult(MessagingEvent event, Map result) {
-        String token = event.review.sessionToken
-        if (!token) return
-        Map prior = reviewSessions[token]
-        if (!prior || prior.actor != event.actorId) return
-        Map review = reviewResolver.call(prior.reference, prior.actor, prior.channel, prior.thread)
-        if (!review) return
-        Map session = new LinkedHashMap(prior)
-        session.state = new LinkedHashMap(prior.state as Map) + result
-        try { showReview(review, session, null, prior.viewId?.toString(), prior.viewHash?.toString(), token) }
-        catch (Throwable ignored) { /* shared receipts and fallback remain authoritative */ }
+        // Serialize with loading/navigation updates so a fast result cannot be overwritten by loading.
+        try {
+            reviewCallbacks.execute({
+                String token = event.review.sessionToken
+                if (!token) return
+                Map prior = reviewSessions[token]
+                if (!prior || prior.actor != event.actorId) return
+                Map review = reviewResolver.call(prior.reference, prior.actor, prior.channel, prior.thread)
+                if (!review) return
+                Map session = new LinkedHashMap(prior)
+                session.state = new LinkedHashMap(prior.state as Map) + result
+                try { showReview(review, session, null, prior.viewId?.toString(), prior.viewHash?.toString(), token) }
+                catch (Throwable ignored) { /* shared receipts and fallback remain authoritative */ }
+            } as Runnable)
+        } catch (java.util.concurrent.RejectedExecutionException ignored) { /* shared receipt remains authoritative */ }
     }
 
     void refreshReview(Message complete, String reference, String channel, String rootTs, String status) {
