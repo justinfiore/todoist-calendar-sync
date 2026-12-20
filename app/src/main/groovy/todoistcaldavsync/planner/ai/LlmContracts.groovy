@@ -10,6 +10,16 @@ interface LlmGateway {
 
 /** Immutable, minimum-data request. No planner domain objects or gateways cross this boundary. */
 final class LlmRequest {
+    static final String TEMPORARY_OVERRIDE_INSTRUCTIONS =
+        'Temporary suggestions require exact task IDs and the full reviewed planning range as rangeStart/rangeEnd. ' +
+        'Use context.planningTimezone for civil dates and hours, and constraints.validationTime as now. ' +
+        'not_before is an inclusive ISO instant earliest start; not_after is an exclusive ISO instant latest end. ' +
+        'daily_window is a same-day HH:mm-HH:mm hard window in that timezone; interpret daytime as 08:00-18:00 unless specified otherwise. ' +
+        'Resolve a relative deferral from the task proposedStart when present, otherwise validationTime, using calendar arithmetic in the planner timezone. ' +
+        'Resolve named months and vague date ranges to concrete proposed bounds in the next applicable year; human confirmation must show those choices. ' +
+        'Show the chosen bounds in rationale. Bounds may lie beyond the reviewed range: that leaves the task unscheduled in this candidate, never extends the range or edits source dates. ' +
+        'expiresAt must cover rangeEnd, be after validationTime and at most maxOverrideExpiresAt. Do not replace date/time requests with cosmetic context labels. ' +
+        'Return no suggestions if the request cannot be represented; never invent a task identity or source-field edit.'
     final String correlationId
     final String suggestionType
     final int schemaVersion

@@ -7,6 +7,7 @@ import todoistcaldavsync.planner.domain.CalendarEvent
 import todoistcaldavsync.planner.domain.Plan
 import todoistcaldavsync.planner.domain.PlanHash
 import todoistcaldavsync.planner.domain.Proposal
+import todoistcaldavsync.planner.domain.ScheduledBlock
 import todoistcaldavsync.planner.domain.Task
 
 import java.time.Duration
@@ -111,6 +112,29 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         }
     }
 
+    def 'temporal override schema enforces concrete date and ordered same-day window values'() {
+        given:
+        def req = request('temporary_planning_overrides')
+        Map row = [suggestionId: 'time-1', planId: req.planId, planVersion: req.planVersion,
+            planHash: req.planHash, planningInputHash: req.planningInputHash, taskIds: ['task-1'],
+            overrideType: type, value: value, rangeStart: now.toString(), rangeEnd: now.plusSeconds(7200).toString(),
+            expiresAt: now.plusSeconds(7200).toString(), confidence: 0.9, rationale: 'Temporary time constraint']
+
+        expect:
+        new LlmSchemaValidator().validate(req, JsonOutput.toJson(root('temporary_planning_overrides', [row])), now).accepted == accepted
+
+        where:
+        type           | value                    | accepted
+        'not_before'   | '2027-01-01T00:00:00Z'   | true
+        'not_after'    | '2027-02-11T00:00:00Z'   | true
+        'daily_window' | '08:00-18:00'            | true
+        'not_before'   | 'next week'              | false
+        'not_after'    | '2027-02-30T00:00:00Z'   | false
+        'daily_window' | '18:00-08:00'            | false
+        'daily_window' | '08:00-08:00'            | false
+        'daily_window' | '24:00-25:00'            | false
+    }
+
     def "semantic diagnostics distinguish invalid targets without disclosing their values"() {
         given:
         def good=[suggestionId:'s1',taskId:'task-1',kind:'duration',proposedValue:30,
@@ -143,7 +167,9 @@ class LlmSchemaAndAssistanceSpec extends Specification {
             ai:[enabled:true,provider:'fixture',model:'fixture-v1',max_items:4,max_string_chars:64]])
         String sensitive='Email alice@example.com +1 (212) 555-0199 https://hooks.slack.com/services/AAA token=sk-abcdefghijklmnop <@U12345678>'
         Plan p=Plan.builder().id('p').version(1).createdAt(now).mode('preview')
-            .tasks([task('task-2',sensitive),task('task-1',sensitive),task('task-3',sensitive)]).build()
+            .tasks([task('task-2',sensitive),task('task-1',sensitive),task('task-3',sensitive)])
+            .scheduledBlocks([ScheduledBlock.builder().id('legacy-single').title(sensitive).taskIds(['task-1'])
+                .start(now.plusSeconds(1800)).end(now.plusSeconds(3600)).build()]).build()
         def ev=CalendarEvent.builder().id('event-1').title(sensitive).description('attendee secret@example.com')
             .calendarName('Work').start(now).end(now.plusSeconds(60)).build()
 
@@ -156,6 +182,8 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         result.omittedCount == 0
         result.taskIds == ['task-1','task-2','task-3'] as Set
         result.eventIds == ['event-1'] as Set
+        result.context.tasks.find { it.id == 'task-1' }.proposedStart == now.plusSeconds(1800).toString()
+        !result.context.tasks.find { it.id == 'task-2' }.containsKey('proposedStart')
         !serialized.contains('alice@example.com')
         !serialized.contains('555-0199')
         !serialized.contains('hooks.slack.com')

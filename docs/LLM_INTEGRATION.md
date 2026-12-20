@@ -68,12 +68,18 @@ write surfaces.
 
 ## Confirmed temporary planning overrides
 
-The daemon carries the schema-supported `duration_minutes` and `context_label` suggestions separately
+The daemon carries schema-supported `duration_minutes`, `context_label`, `not_before`, `not_after` and
+`daily_window` suggestions separately
 from deterministic regex priority/exclusion/freeze maps. A nonempty validated set displays its actual
 targets, values and **fixed reviewed range** (the original plan's available-slot envelope). Every
 suggestion must cover that complete range; a narrower suggestion is refused, not stretched. Empty
 or rejected output is not an actionable pending confirmation. Confirmation does not roll the horizon
 forward with the clock.
+The slash replan command with feedback and the native panel use this same interpretation/confirmation
+path. Temporal values constrain scheduling without editing source dates; daily windows use the planner
+timezone. Both inference gateways receive that timezone, proposed task starts and the same range/expiry
+instructions. Concrete dates beyond the reviewed range are allowed as placement bounds, not as authority
+to enlarge the range. See [the Slack feedback contract](SLACK_INTEGRATION.md#shared-temporary-date-and-time-feedback).
 
 Before saving pending state, the validator revalidates its canonical structured output. The private,
 versioned envelope binds that canonical identity, selected suggestions, plan/version/hash, task/event

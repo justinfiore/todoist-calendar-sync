@@ -164,7 +164,8 @@ next week. Each new proposal supersedes only its own run's previous proposal, ev
 The default slash command is `/smartplanner`:
 
 - `/smartplanner plan [run-name]` initiates one configured horizon immediately; omitting the name initiates all configured runs.
-- `/smartplanner replan run-name [feedback]` creates a linked iteration in that run's active proposal thread.
+- `/smartplanner replan run-name` creates a linked iteration in that run's active proposal thread, or confirms its pending interpretation when one exists.
+- `/smartplanner replan run-name feedback` previews temporary feedback through the same interpretation service as the native panel. It posts the interpretation or refusal in the proposal thread; it does not immediately generate a revision.
 - `/smartplanner status` reports daemon run state, including calendar due/recovery details below.
 - `/smartplanner help` prints command and thread-feedback help.
 
@@ -226,11 +227,47 @@ publication or failure, and actual comparison effects, including no effect. Clos
 work, and later revisions are not limited to the example's three candidates.
 
 AI successor plans retain a hash-covered source-task fingerprint. A later confirmation checks fresh
-source data against that fingerprint and applies only its newly confirmed duration/context suggestions;
+source data against that fingerprint and applies only its newly confirmed temporary suggestions;
 it does not copy the predecessor's transformed tasks. A context-only successor restores source durations.
 Existing deterministic settings included in an AI confirmation are listed explicitly in its interpretation.
 Long interpretations and task reasons have their own bounded pages. An expired confirmation releases
 its pending interpretation without authorizing a revision; request a fresh interpretation to continue.
+
+### Shared temporary date and time feedback
+
+Slash-command feedback and the native panel share deterministic interpretation, AI schema validation,
+exact-candidate confirmation and safe refusal reporting. AI-classified revision requests in ordinary
+proposal-thread replies also use that service. Slash commands identify a configured **run name**, not
+a candidate plan ID. Feedback after the run name is no longer merely stored as ineffective `criteria`.
+After reading the slash-command interpretation, confirm with a configured replan phrase in the proposal
+thread, or repeat `/smartplanner replan run-name` without feedback. In the panel, use Generate revision.
+Both confirmations generate a candidate only; applying it still requires separate approval.
+
+In addition to temporary durations and context labels, the schema supports task-specific `not_before`
+(earliest start instant), `not_after` (finish-by boundary instant), and `daily_window` (same-day
+`HH:mm-HH:mm` in the planner timezone). Examples include “defer training one week,” “alarm testing
+during daytime,” and “birthday shopping in January or early February.” Relative deferrals use the
+task's proposed start when available, otherwise the interpretation time, with calendar arithmetic in
+the planner timezone. The AI is instructed to interpret unspecified daytime as 08:00–18:00 and resolve
+named months/vague ranges into concrete dates in the next applicable year. Those are **proposed choices
+for review**, not guaranteed model interpretations; inspect the actual bounds, timezone and rationale
+before confirming. Supply explicit dates/hours if the interpretation differs from your intent.
+
+The scheduler enforces the complete task/member interval against all confirmed bounds, alongside
+availability, hard Deadlines, batching and existing stability policy. Conflicting date bounds and
+overnight/reversed daily windows are refused. A constraint incompatible with a protected current
+placement refuses generation rather than silently moving it. A bound outside the reviewed range, or
+insufficient capacity inside the allowed window, leaves the task unscheduled in this candidate. It does
+not extend the range, change Todoist due dates/Deadlines/labels, or create a persistent preference for
+future runs. Explicitly include constraints again when requesting a later candidate.
+
+Interpretation errors distinguish empty valid output, schema/semantic rejection, provider rejection,
+authentication, usage limits, timeouts and oversized context. Shared refusals and panel notices include
+a correlation reference. Durable interpretation receipts retain bounded audit/error metadata, not raw
+model output, prompts or credentials; inference is not automatically retried. Starting a replacement
+interpretation clears an older unconfirmed one so a refusal cannot accidentally confirm the old request.
+The date/time follow-up extends the original review proposal's duration/context-only scope; the original
+native desktop/phone validation matrix and deferred whole-week view remain separate.
 
 Risk inspection separately explains the existing source-edit flow: an explicit numbered thread reply can
 change native Todoist Deadline or priority immediately after validation. Start revised-candidate source

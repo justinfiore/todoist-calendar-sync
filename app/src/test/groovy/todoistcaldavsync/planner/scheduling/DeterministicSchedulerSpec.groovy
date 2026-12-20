@@ -93,6 +93,114 @@ class DeterministicSchedulerSpec extends Specification {
         [slot('09:00', '12:00'), slot('13:00', '17:00')]
     }
 
+    def 'temporary time bounds find interior placements without changing source dates'() {
+        given:
+        def cfg = baseConfig()
+        def tasks = [task(id: 'bounded', minutes: 45), task(id: 'control', minutes: 30)]
+        Map bounds = [bounded: [not_before: '2026-08-06T14:15:00Z',
+            not_after: '2026-08-06T15:00:00Z', daily_window: '10:00-11:00']]
+
+        when:
+        def baseline = new DeterministicScheduler(cfg).propose(tasks, fullDaySlots(), dayStart, dayEnd, now)
+        def result = new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), bounds)
+            .propose(tasks, fullDaySlots(), dayStart, dayEnd, now)
+        def placed = result.scheduledBlocks.find { 'bounded' in it.taskIds }
+
+        then:
+        baseline.scheduledBlocks.find { 'bounded' in it.taskIds }.start != Instant.parse('2026-08-06T14:15:00Z')
+        placed.start == Instant.parse('2026-08-06T14:15:00Z')
+        placed.end == Instant.parse('2026-08-06T15:00:00Z')
+        result.unscheduled.empty
+        result.scheduledBlocks.any { 'control' in it.taskIds }
+        result.id != baseline.id
+        tasks.every { it.dueTime == null && it.deadline == null && it.labels == ['schedule'] }
+    }
+
+    def 'daily window constrains complete intervals and follows civil time across DST'() {
+        given:
+        def cfg = baseConfig()
+        Instant start = Instant.parse('2026-10-31T00:00:00Z')
+        Instant end = Instant.parse('2026-11-03T00:00:00Z')
+        def slots = ['2026-10-31', '2026-11-01', '2026-11-02'].collect { String date ->
+            def day = LocalDate.parse(date)
+            TimeSlot.builder().start(day.atTime(6, 0).atZone(zone).toInstant())
+                .end(day.atTime(20, 0).atZone(zone).toInstant()).build()
+        }
+        def candidates = (1..3).collect { task(id: "task-${it}", minutes: 60) }
+        Map bounds = candidates.collectEntries { [(it.id): [daily_window: '08:00-09:00']] }
+
+        when:
+        def result = new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), bounds)
+            .propose(candidates, slots, start, end, start)
+
+        then:
+        result.unscheduled.empty
+        result.scheduledBlocks*.start.toSet() == ['2026-10-31T12:00:00Z',
+            '2026-11-01T13:00:00Z', '2026-11-02T13:00:00Z'].collect { Instant.parse(it) }.toSet()
+        result.scheduledBlocks.every { it.end.atZone(zone).toLocalTime().toString() == '09:00' }
+    }
+
+    def 'batched members each satisfy their own temporary time window'() {
+        given:
+        def cfg = baseConfig()
+        def tasks = [task(id: 'a', projectId: 'same'), task(id: 'b', projectId: 'same')]
+
+        when:
+        def result = new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), [b: [daily_window: '10:00-10:30']])
+            .propose(tasks, fullDaySlots(), dayStart, dayEnd, now)
+
+        then:
+        result.unscheduled.empty
+        def members = result.scheduledBlocks.collectMany { it.memberIntervals }
+        members.find { it.taskId == 'a' }.start == Instant.parse('2026-08-06T13:30:00Z')
+        members.find { it.taskId == 'b' }.start == Instant.parse('2026-08-06T14:00:00Z')
+        members.find { it.taskId == 'b' }.end == Instant.parse('2026-08-06T14:30:00Z')
+    }
+
+    def 'date bounds outside reviewed range and too-short daily windows leave work unscheduled'() {
+        given:
+        def cfg = baseConfig()
+        def candidates = [task(id: 'deferred'), task(id: 'too-long', minutes: 61), task(id: 'control'),
+            task(id: 'hard-deadline', deadline: Instant.parse('2026-08-06T14:00:00Z'))]
+        Map bounds = [deferred: [not_before: '2026-08-13T13:00:00Z'],
+            'too-long': [daily_window: '10:00-11:00'], 'hard-deadline': [not_before: '2026-08-06T14:15:00Z']]
+
+        when:
+        def result = new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), bounds)
+            .propose(candidates, fullDaySlots(), dayStart, dayEnd, now)
+
+        then:
+        result.unscheduled*.task*.id.toSet() == ['deferred', 'too-long', 'hard-deadline'].toSet()
+        result.unscheduled.every { it.reason.contains('temporary time constraints') }
+        result.scheduledBlocks*.taskIds.flatten() == ['control']
+        result.slots*.end.max() <= dayEnd
+    }
+
+    def 'temporary date requests cannot move a #kind protected placement'() {
+        given:
+        def cfg = baseConfig()
+        def owner = task(id: 'protected')
+        def home = slot('09:00', '09:30')
+        def previous = Plan.builder().id('previous').tasks([owner]).scheduledBlocks([
+            ScheduledBlock.builder().id('home').taskIds([owner.id]).title('Protected')
+                .start(home.start).end(home.end).frozen(kind == 'frozen')
+                .manualOverride(kind == 'manual').build()]).build()
+        Map bounds = [protected: [not_before: '2026-08-06T15:00:00Z']]
+
+        when:
+        new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), bounds)
+            .propose([owner], fullDaySlots(), dayStart, dayEnd,
+                kind == 'freeze-window' ? now : now.minusSeconds(3L * 86400), previous)
+
+        then:
+        def error = thrown(IllegalArgumentException)
+        error.message.contains('conflict with a protected current placement')
+        previous.scheduledBlocks[0].start == home.start
+
+        where:
+        kind << ['frozen', 'manual', 'freeze-window']
+    }
+
     def "scheduled block uses native or legacy duration from parsed configuration"() {
         given:
         def config = baseConfig()

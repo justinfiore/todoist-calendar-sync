@@ -102,6 +102,14 @@ final class LlmContextBuilder {
         List<Map> taskRows = []
         List<Task> sortedTasks = (plan.tasks ?: []).findAll { it != null }.toSorted { a, b -> a.id <=> b.id }
         List<Task> safeTasks = sortedTasks.findAll { safeIdentifier(it.id) }
+        Map proposedStarts = [:]
+        plan.scheduledBlocks.each { block ->
+            block.taskIds.each { id ->
+                Instant start = block.intervalFor(id).start
+                Instant prior = proposedStarts[id]
+                if (prior == null || start.isBefore(prior)) proposedStarts[id] = start
+            }
+        }
         omitted += sortedTasks.size() - safeTasks.size()
         safeTasks.take(config.maxItems).each { Task task ->
             def title = redact(task.content)
@@ -113,6 +121,7 @@ final class LlmContextBuilder {
                 title: title.text,
                 category: category.text,
                 durationMinutes: task.effectiveDuration?.toMinutes(),
+                proposedStart: proposedStarts[task.id]?.toString(),
                 deadlineSecondsFromReference: task.deadline == null ? null : Duration.between(reference, task.deadline).seconds,
                 priority: task.priority
             ])

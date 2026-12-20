@@ -2,6 +2,7 @@ package todoistcaldavsync.planner
 
 import groovy.json.JsonOutput
 import todoistcaldavsync.planner.domain.*
+import todoistcaldavsync.planner.ai.AssistanceResult
 import todoistcaldavsync.planner.ai.LlmErrorClass
 import todoistcaldavsync.planner.feedback.DeadlineRiskReplyHandler
 import todoistcaldavsync.planner.feedback.DeadlineRiskReplyWiring
@@ -447,12 +448,28 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private void previewReviewFeedback(MessagingEvent event) {
         if (!(surface instanceof SlackSocketModeMessagingSurface)) return
-        def socket = (SlackSocketModeMessagingSurface) surface
         Map retained = resolveReview(event.review.reference?.toString(), event.actorId, event.channelId, event.threadTs)
         if (!retained || retained.status != 'ACTIVE') return
         ConversationRecord conversation = conversations.find(event.channelId, event.threadTs)
+        previewTemporaryFeedback(event, conversation)
+    }
+
+    /** Both command and popup feedback preview the same exact-candidate interpretation. */
+    private void previewTemporaryFeedback(MessagingEvent event, ConversationRecord conversation) {
+        def socket = event.review.intent == 'preview' && surface instanceof SlackSocketModeMessagingSurface
+            ? (SlackSocketModeMessagingSurface) surface : null
+        String correlation = "review-${event.eventId}"
+        String workKey = "review-interpretation:${event.eventId}"
+        String stage = 'INTERPRETING'
+        String refusalReason
         try {
-            if (conversation.pendingConfirmation.confirmedAt) throw new IllegalArgumentException('A confirmed revision is already running')
+            withWriter('review_interpretation_start') {
+                ConversationRecord current = conversations.find(event.channelId, event.threadTs)
+                if (!activeProposal(conversation)) throw new IllegalArgumentException('The proposal changed; request fresh review')
+                if (current.pendingConfirmation.confirmedAt) throw new IllegalArgumentException('A confirmed revision is already running')
+                // A failed replacement must not leave an older interpretation available for accidental confirmation.
+                if (current.pendingConfirmation) conversations.save(current.withPendingConfirmation([:], clock.get()))
+            }
             def match = regexFeedback.match(event.text)
             Map pending
             String interpretation
@@ -468,33 +485,103 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     "Scope: this planning run's next candidate only. Confirmation expires ${pending.expiresAt}. Acceptance may have no schedule effect."
             } else {
                 if (!orchestrator.plannerConfig.ai.enabled) throw new IllegalArgumentException('AI is disabled; that request has no supported deterministic interpretation')
-                def suggestion = aiSuggestion(conversation.planId, 'temporary_planning_overrides', "review-${event.eventId}", event.text)
-                if (!suggestion?.accepted || !suggestion.bundle?.suggestions)
-                    throw new IllegalArgumentException('No supported, schema-valid temporary override was returned')
+                def suggestion = aiSuggestion(conversation.planId, 'temporary_planning_overrides', correlation, event.text)
+                Map audit = suggestion instanceof AssistanceResult ? (suggestion.audit?.toMap() ?: [:]) : [:]
+                // Retain only the existing metadata receipt, never model text, prompts or credentials.
+                audit = audit.findAll { k, v -> !(k in ['promptTokens', 'completionTokens']) }
+                def error = suggestion?.error
+                conversations.reviewWork(workKey, [correlationId: correlation, audit: audit,
+                    errorClass: error?.errorClass?.name(), reasonCode: error?.reasonCode,
+                    statusCode: error?.statusCode,
+                    outcome: !suggestion?.accepted ? 'REJECTED' : (!suggestion.bundle?.suggestions ? 'EMPTY' : 'ACCEPTED')])
+                if (!suggestion?.accepted) {
+                    refusalReason = temporaryFeedbackError(error?.errorClass)
+                    throw new IllegalArgumentException('interpretation rejected')
+                }
+                if (!suggestion.bundle?.suggestions) {
+                    refusalReason = 'The AI returned a valid response with no temporary changes to confirm; try a specific task and duration, context, date bound or same-day time window'
+                    throw new IllegalArgumentException('empty interpretation')
+                }
+                stage = 'PREPARING'
                 pending = orchestrator.prepareAiPending(suggestion.bundle, conversation, event.eventId)
                 Plan plan = orchestrator.planStore.load(conversation.planId)
                 interpretation = suggestion.bundle.suggestions.collect { s ->
                     s.taskIds.collect { id ->
                         Task task = plan.tasks.find { it.id == id }
-                        "${task.content} (${todoistcaldavsync.planner.recurrence.LifecycleSupport.taskLink(id)}): ${s.overrideType} = ${s.value}"
+                        "${task.content} (${todoistcaldavsync.planner.recurrence.LifecycleSupport.taskLink(id)}): ${s.overrideType} = ${s.value}. ${s.rationale}"
                     }.join('; ')
                 }.join('\n') + "\nScope: ${pending.rangeStart} to ${pending.rangeEnd}. Confirmation expires ${pending.expiresAt}. " +
-                    'These overrides apply only to the next candidate; source durations, labels, Deadline and priority stay unchanged.'
+                    "Timezone: ${orchestrator.plannerConfig.timezone.id}. These overrides apply only to the next candidate; source durations, labels, dates, Deadline and priority stay unchanged. " +
+                    'Date bounds outside this range leave tasks unscheduled here; they do not extend the range. Protected placements cannot be moved by temporary feedback.'
                 Map included = conversation.overrides.findAll { k, v -> k in ['priority_overrides', 'exclude_task_ids', 'freeze_task_ids', 'horizon'] }
                 if (included) interpretation += "\nExisting deterministic settings explicitly included in this confirmation: ${JsonOutput.toJson(included)}"
             }
+            stage = 'SAVING'
             withWriter('review_interpretation') {
                 if (!activeProposal(conversation) || conversations.find(event.channelId, event.threadTs).pendingConfirmation.confirmedAt)
                     throw new IllegalArgumentException('The proposal changed; request fresh review')
                 conversations.save(conversation.withPendingConfirmation(pending, clock.get()))
             }
-            safeReply(event.channelId, event.threadTs, interpretation + '\nNothing applied. Confirm Generate revision in this popup; reopening requires a fresh interpretation.',
+            String confirmation = socket ? 'Confirm Generate revision in this popup; reopening requires a fresh interpretation.' :
+                "Reply with a configured replan phrase in this proposal thread, or run `${config.slack.command ?: '/smartplanner'} replan ${conversation.runName}` without feedback, to confirm this interpretation."
+            safeReply(event.channelId, event.threadTs, interpretation + '\nNothing applied. ' + confirmation,
                 "review-interpretation:${event.eventId}")
-            socket.reviewResult(event, [screen: 'confirm_feedback', interpretation: interpretation, confirmationHash: pending.contentHash])
+            socket?.reviewResult(event, [screen: 'confirm_feedback', interpretation: interpretation, confirmationHash: pending.contentHash])
         } catch (Throwable failure) {
-            String refusal = "Temporary feedback was not accepted: ${safeError(failure)}. No source fields or Calendar entries changed."
+            String reasonCode = 'interpretation_failed'
+            if (!refusalReason) {
+                switch (failure.message) {
+                    case 'AI is disabled; that request has no supported deterministic interpretation':
+                        refusalReason = 'AI is disabled; that request has no supported deterministic interpretation'
+                        reasonCode = 'disabled'; break
+                    case 'A confirmed revision is already running':
+                        refusalReason = 'A confirmed revision is already running'; reasonCode = 'revision_running'; break
+                    case 'stale suggestion plan or range':
+                        refusalReason = 'The candidate or planning range is stale; open the latest candidate and request fresh review'
+                        reasonCode = 'stale_plan_or_range'; break
+                    case 'override must cover the exact reviewed planning range':
+                        refusalReason = 'The suggested changes do not cover the exact reviewed planning range; request fresh review'
+                        reasonCode = 'range_mismatch'; break
+                    case 'no validated task override is ready':
+                        refusalReason = 'The interpretation is no longer valid or has expired; request fresh review'
+                        reasonCode = 'invalid_or_expired'; break
+                    case 'The proposal changed; request fresh review':
+                        refusalReason = 'The candidate changed; open the latest candidate and request fresh review'
+                        reasonCode = 'candidate_changed'; break
+                    case 'Temporary not-after must be later than not-before':
+                        refusalReason = 'The interpreted date bounds conflict: the latest end must be later than the earliest start'
+                        reasonCode = 'conflicting_date_bounds'; break
+                    default:
+                        refusalReason = stage == 'PREPARING' ? 'The interpretation could not be bound to this candidate and planning range; request fresh review' :
+                            'Temporary feedback could not be prepared safely; request fresh review'
+                }
+                conversations.reviewWork(workKey, [outcome: 'REFUSED', reasonCode: reasonCode])
+            }
+            conversations.reviewWork(workKey, [correlationId: correlation, stage: stage])
+            String refusal = "Temporary feedback was not accepted: ${refusalReason}. Reference: ${correlation}. No source fields or Calendar entries changed."
             safeReply(event.channelId, event.threadTs, refusal, "review-refused:${event.eventId}")
-            socket.reviewResult(event, [screen: 'feedback', notice: refusal])
+            socket?.reviewResult(event, [screen: 'feedback', notice: refusal])
+        }
+    }
+
+    private static String temporaryFeedbackError(LlmErrorClass errorClass) {
+        switch (errorClass) {
+            case LlmErrorClass.AUTHENTICATION: return 'AI authentication failed; check the configured credentials'
+            case LlmErrorClass.ENTITLEMENT: return 'The AI account does not have the required access'
+            case LlmErrorClass.RATE_LIMITED: return 'The AI provider rate or usage limit was reached; no automatic retry was made'
+            case LlmErrorClass.TIMEOUT: return 'The AI request timed out; no automatic retry was made'
+            case LlmErrorClass.CONFIGURATION: return 'The AI configuration does not support this request'
+            case LlmErrorClass.DISABLED: return 'AI is disabled'
+            case LlmErrorClass.REQUEST_TOO_LARGE: return 'The planning context exceeds the AI request size limit'
+            case LlmErrorClass.RESPONSE_TOO_LARGE: return 'The AI response exceeds the supported size limit'
+            case LlmErrorClass.SCHEMA_REJECTED: return 'The AI response failed schema or semantic validation'
+            case LlmErrorClass.MALFORMED_JSON: return 'The AI response was not valid structured JSON'
+            case LlmErrorClass.CORRELATION_MISMATCH: return 'The AI response did not match this request'
+            case LlmErrorClass.UNSAFE_OUTPUT: return 'The AI response contained unsupported or unsafe actions'
+            case LlmErrorClass.COMPATIBILITY: return 'The AI provider is incompatible with this request'
+            case LlmErrorClass.TRANSPORT: return 'The AI provider could not be reached reliably'
+            case LlmErrorClass.HTTP_STATUS: return 'The AI provider rejected the request'
+            default: return 'The AI request failed without a supported interpretation'
         }
     }
 
@@ -638,13 +725,21 @@ final class SmartPlannerDaemon implements AutoCloseable {
                         throw new IllegalArgumentException("No active proposal for planning run '${replanName}'")
                     }
                     String feedback = tokens.size() > 2 ? tokens.subList(2, tokens.size()).join(' ') : ''
-                    Map commandOverrides = feedback ? [criteria: feedback] : [:]
                     MessagingEvent synthetic = new MessagingEvent(eventId: "${event.eventId}:replan", type: 'thread_reply',
                         actorId: event.actorId, channelId: active.channelId, messageTs: event.messageTs,
                         threadTs: active.threadTs, text: feedback ?: 'replan')
-                    Plan activePlan = orchestrator.planStore.load(active.planId)
-                    replanInThread(synthetic, active, validateOverrides(activePlan, commandOverrides))
-                    safeReply(event.channelId, requestThread, "Replanned `${replanName}` in its proposal thread.", "command-replan:${event.eventId}")
+                    if (feedback) {
+                        previewTemporaryFeedback(synthetic, active)
+                        safeReply(event.channelId, requestThread,
+                            "Feedback review posted in the `${replanName}` proposal thread. No revision generated; follow its interpretation or refusal instructions.",
+                            "command-replan:${event.eventId}")
+                    } else {
+                        if (active.pendingConfirmation) handleFeedback(synthetic, active, true)
+                        else replanInThread(synthetic, active, [:])
+                        safeReply(event.channelId, requestThread, active.pendingConfirmation ?
+                            "Confirmation processed in the `${replanName}` proposal thread; check its revision or refusal receipt." :
+                            "Replanned `${replanName}` in its proposal thread.", "command-replan:${event.eventId}")
+                    }
                     break
                 case 'status':
                     safeReply(event.channelId, requestThread, formatStatus(), "command-status:${event.eventId}")
@@ -668,11 +763,11 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
     }
 
-    private void handleFeedback(MessagingEvent event, ConversationRecord conversation) {
+    private void handleFeedback(MessagingEvent event, ConversationRecord conversation, boolean confirmReplan = false) {
         safeStatus(event.channelId, event.threadTs)
         try {
             RegexFeedbackEngine.FeedbackMatch match = regexFeedback.match(event.text)
-            String action = event.review.intent == 'generate' ? 'replan' : match?.action
+            String action = confirmReplan || event.review.intent == 'generate' ? 'replan' : match?.action
             Map overrides = new LinkedHashMap(conversation.overrides ?: [:])
             if (match?.overrides) overrides.putAll(match.overrides)
             String structuredCommand = null
@@ -686,6 +781,13 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (action != null && conversation.pendingConfirmation) {
                 Map pending = conversation.pendingConfirmation
                 if (action == 'replan' && pending.action == 'replan') {
+                    if (pending.kind == 'deterministic_review') {
+                        if (pending.actor != event.actorId || pending.planId != conversation.planId ||
+                            pending.planHash != conversation.planHash || !Instant.parse(pending.expiresAt.toString()).isAfter(clock.get()))
+                            throw new IllegalArgumentException('That interpretation belongs to another reviewer, changed or expired; request fresh review')
+                        replanInThread(event, conversation, pending.overrides as Map)
+                        return
+                    }
                     ConversationRecord confirmed = withImmediateWriter('ai_confirmation') {
                         ConversationRecord current = conversations.find(event.channelId, event.threadTs)
                         if (!sameProposal(current, conversation, 'ACTIVE') ||
@@ -741,34 +843,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     def suggestion = interpreted.bundle.suggestions[0]
                     String proposedAction = normalizeAiAction(suggestion.action?.toString())
                     if (proposedAction == 'replan') {
-                        def suggested = aiSuggestion(conversation.planId,
-                            'temporary_planning_overrides', "override-${event.messageTs?.replace('.', '-')}", event.text)
-                        if (!suggested?.accepted || !suggested.bundle?.suggestions) {
-                            safeReply(event.channelId, event.threadTs,
-                                'No validated task override is ready (empty or rejected result). Request a fresh suggestion; no changes were made.',
-                                "feedback-ai-empty:${event.eventId}")
-                            return
-                        }
-                        Map pending = orchestrator.prepareAiPending(suggested.bundle, conversation, event.eventId)
-                        withWriter('ai_suggestion') {
-                            ConversationRecord current = conversations.find(event.channelId, event.threadTs)
-                            if (current?.status != 'ACTIVE' || current.planId != conversation.planId ||
-                                current.pendingConfirmation.confirmedAt)
-                                throw new IllegalArgumentException('proposal changed during inference; request fresh review')
-                            conversations.save(current.withPendingConfirmation(pending, clock.get()))
-                        }
-                        Plan bound = orchestrator.planStore.load(conversation.planId)
-                        String summary = suggested.bundle.suggestions.collect { s ->
-                            s.taskIds.collect { id ->
-                                Task task = bound.tasks.find { it.id == id }
-                                s.overrideType == 'duration_minutes'
-                                    ? "${task.content}: ${task.effectiveDuration.toMinutes()} → ${s.value} minutes"
-                                    : "${task.content}: add planning-only context ${s.value}"
-                            }.join('; ')
-                        }.join('; ')
-                        safeReply(event.channelId, event.threadTs,
-                            "AI suggests `replan` with temporary changes: ${summary}. Reviewed range: ${pending.rangeStart} to ${pending.rangeEnd}. Confirm with a configured `replan` phrase before ${pending.expiresAt}. No plan or provider changes have occurred.",
-                            "feedback-ai-confirm:${event.eventId}")
+                        previewTemporaryFeedback(event, conversation)
                         return
                     }
                     if (proposedAction != null) {
@@ -873,6 +948,15 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (action in ['acknowledge', 'reject', 'approve', 'apply_safe'])
                 refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
         } catch (Throwable t) {
+            if (t instanceof IllegalArgumentException && t.message ==
+                'Temporary time constraints conflict with a protected current placement; no source fields changed') {
+                withWriter('temporary_constraint_refusal') {
+                    ConversationRecord current = conversations.find(event.channelId, event.threadTs)
+                    if (sameProposal(current, conversation, 'ACTIVE') &&
+                        current.pendingConfirmation.contentHash == conversation.pendingConfirmation.contentHash)
+                        conversations.save(current.withPendingConfirmation([:], clock.get()))
+                }
+            }
             safeReply(event.channelId, event.threadTs, "Feedback failed safely: ${safeError(t)}", "feedback-error:${event.eventId}")
             if (!(t instanceof IllegalArgumentException) &&
                 (!(t instanceof ProposalRetryable) || deadlineReceipt(event.eventId).deadlineConversation)) throw t

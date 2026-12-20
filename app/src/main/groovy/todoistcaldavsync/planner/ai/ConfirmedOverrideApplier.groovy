@@ -54,6 +54,11 @@ final class ConfirmedOverrideApplier {
                     String label=override.value.toString()
                     if(!(label==~ /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/))throw new IllegalArgumentException('context label invalid')
                     break
+                case 'not_before':
+                case 'not_after':
+                case 'daily_window':
+                    todoistcaldavsync.planner.scheduling.TaskTimeConstraints.validateValue(override.overrideType, override.value.toString())
+                    break
                 default:
                     throw new IllegalArgumentException("unsupported confirmed override type: ${override.overrideType}")
             }
@@ -78,6 +83,18 @@ final class ConfirmedOverrideApplier {
     /** Successors bind their pre-transformation source in a PlanHash-covered explanation message. */
     static String sourceTaskSetHash(Plan plan) {
         plan.explanations.find { it.code == 'AI_SOURCE_TASK_SNAPSHOT' }?.message ?: PlanningInputHash.taskSetHash(plan.tasks)
+    }
+
+    /** Consume only after the existing exact-bundle confirmation checks, separately from task copies. */
+    static Map<String, Map> timeConstraints(AiSuggestionBundle bundle) {
+        Map<String, Map> constraints = [:]
+        bundle.suggestions.findAll { it instanceof TemporaryPlanningOverride &&
+            it.overrideType in ['not_before', 'not_after', 'daily_window'] }.each { TemporaryPlanningOverride override ->
+            override.taskIds.each { String id ->
+                constraints.computeIfAbsent(id, { [:] })[override.overrideType] = override.value.toString()
+            }
+        }
+        constraints
     }
 
     private static Task copy(Task t,List<String> labels,Duration effective,String source) {

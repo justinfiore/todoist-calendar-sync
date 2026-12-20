@@ -124,6 +124,10 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         input.constraints==[planningRangeStart:reference.plusSeconds(3600).toString(),
             planningRangeEnd:reference.plusSeconds(8*3600).toString(),validationTime:reference.toString(),
             maxOverrideExpiresAt:reference.plusSeconds(31L*86400).toString()]
+        body.instructions.contains('context.planningTimezone')
+        body.instructions.contains('proposedStart')
+        body.instructions.contains('08:00-18:00')
+        body.instructions.contains('Bounds may lie beyond the reviewed range')
         body.text.format.schema.get('properties').correlationId.const=='corr-1'
         body.text.format.schema.get('properties').suggestions.items.get('properties').findAll{k,v->k in ['planId','planVersion','planHash','planningInputHash']}
             .collectEntries{k,v->[k,v.const]}==[planId:'plan-1',planVersion:1,planHash:'a'*64,planningInputHash:'b'*64]

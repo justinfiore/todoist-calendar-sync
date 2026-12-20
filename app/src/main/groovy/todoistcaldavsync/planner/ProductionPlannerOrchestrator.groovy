@@ -282,7 +282,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
 
     private Plan propose(List<Task> tasks, List<CalendarEvent> events, Instant rangeStart, Instant rangeEnd,
                          String previousPlanId, Map overrides, Instant now, List<PlanningExplanation> explanations,
-                         String confirmedPlanId, List<Task> inventory, Map captured = null, Closure validateCapture = null) {
+                         String confirmedPlanId, List<Task> inventory, Map captured = null, Closure validateCapture = null,
+                         Map<String, Map> timeConstraints = [:]) {
         if (captured == null) new MigrationState(applicationState.directory).requireAuthority('planning')
         List<CalendarEvent> classified = new EventClassifier(plannerConfig).classifyAll(events)
         Plan previous = plannerConfig.routing == null ? loadPrevious(previousPlanId ?: integrationConfig.previousPlanId) : null
@@ -299,6 +300,11 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                 throw inconsistent
             }
             Set<String> retained = routed.retained.collectMany { it.taskIds } as Set
+            def bounds = new todoistcaldavsync.planner.scheduling.TaskTimeConstraints(timeConstraints, plannerConfig.timezone)
+            if (routed.retained.any { block -> block.taskIds.any { id ->
+                def member = block.intervalFor(id)
+                !bounds.allows(id, member.start, member.end)
+            } }) throw new IllegalArgumentException('Temporary time constraints conflict with a protected current placement; no source fields changed')
             tasks = tasks.findAll { !retained.contains(it.id) }
             classified = routed.events as List<CalendarEvent>
             previous = routed.previous as Plan
@@ -318,7 +324,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             }
         }
         Plan plan = inPhase(scope, 'plan_build') {
-            new DeterministicScheduler(plannerConfig).propose(
+            new DeterministicScheduler(plannerConfig, new todoistcaldavsync.planner.scheduling.WeatherEvaluator(plannerConfig), timeConstraints).propose(
                 tasks, availability.slots, rangeStart, rangeEnd, now, previous, frozen, forecast)
         }
         if (routed != null || explanations) {
@@ -367,6 +373,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             if (o.rangeStart != start || o.rangeEnd != end || o.expiresAt.isBefore(end))
                 throw new IllegalArgumentException('override must cover the exact reviewed planning range')
         }
+        new todoistcaldavsync.planner.scheduling.TaskTimeConstraints(
+            ConfirmedOverrideApplier.timeConstraints(bundle), plannerConfig.timezone)
         Instant expiry = ([now.plusSeconds(900)] + bundle.suggestions*.expiresAt).min()
         aiDecisionStore().sealPending([schemaVersion: 1, action: 'replan', sourceEventId: sourceEvent,
             channelId: conversation.channelId, threadTs: conversation.threadTs, planId: plan.id,
@@ -437,7 +445,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         // Preserve source identity, not prior temporary authority. Every new transformation starts from fresh source copies.
         explanations << PlanningExplanation.of('AI_SOURCE_TASK_SNAPSHOT', PlanningInputHash.taskSetHash(source), 'plan', null)
         propose(transformed, events, start, end, plan.id, conversation.overrides, now, explanations,
-            pending.successorPlanId.toString(), inventory, captured, validateCapture)
+            pending.successorPlanId.toString(), inventory, captured, validateCapture,
+            ConfirmedOverrideApplier.timeConstraints(bundle))
     }
 
     Map confirmAiIntent(ConversationRecord conversation, String actor) {
@@ -572,7 +581,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             new OpenAiCompatibleLlmGateway(plannerConfig.ai)
             } as Supplier,
             clock).orElseThrow()
-        service.suggest(type, correlationId, plan, events, feedbackText, allowedRiskNumbers, extraContext)
+        service.suggest(type, correlationId, plan, events, feedbackText, allowedRiskNumbers, extraContext,
+            plannerConfig.timezone.id)
     }
 
     String renderPlan(Plan plan) { PlanStore.toJson(plan) }

@@ -57,7 +57,8 @@ duplicate keys, missing/invalid signatures, tampering, and records copied to ano
 Persistent event rules, config changes, task metadata, or classification suggestions produce only a
 `CONFIRMED_POLICY_SUGGESTION` audit record. AI Assistance never writes policy/config from that record.
 
-A valid, unexpired temporary `duration_minutes` or `context_label` suggestion produces only a persisted
+A valid, unexpired temporary `duration_minutes`, `context_label`, `not_before`, `not_after`, or
+`daily_window` suggestion produces only a persisted
 decision ID after a new exact confirmation. `ConfirmedOverrideApplier` reloads that decision from the
 originating store and verifies schema/type, bundle content hash, plan identity, planning-input hash,
 suggestion, actor/action, provenance, expiry, an exact current task/event/slot snapshot, and full
@@ -66,6 +67,10 @@ requested-range containment before returning task copies. Override validation re
 requires `now < expiresAt`, and its complete range must remain within both the confirmed range and
 expiry. It never trusts a caller-created confirmation object or mutates the source Plan/config/tasks.
 The normal deterministic scheduler still enforces deadlines and capacity.
+Temporal constraints remain separate from source task fields. The scheduler checks each member's full
+interval in the planner timezone; constraints outside the reviewed range leave work unscheduled, while
+conflicts with protected placements refuse generation. Relative/vague dates require human review of
+the concrete proposed bounds. See [shared Slack feedback](SLACK_INTEGRATION.md#shared-temporary-date-and-time-feedback).
 
 Natural-language feedback follows two gates. The request contains the exact expected structured-feedback proposal,
 plan ID/version/hash, and allowlisted actions. The model cannot supply a command; the server constructs

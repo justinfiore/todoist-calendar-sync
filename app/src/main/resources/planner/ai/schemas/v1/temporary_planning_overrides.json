@@ -16,7 +16,7 @@
         "planHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "planningInputHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "taskIds": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"}},
-        "overrideType": {"enum": ["duration_minutes", "context_label"]},
+        "overrideType": {"enum": ["duration_minutes", "context_label", "not_before", "not_after", "daily_window"]},
         "value": {},
         "rangeStart": {"type": "string", "format": "date-time", "maxLength": 64},
         "rangeEnd": {"type": "string", "format": "date-time", "maxLength": 64},
@@ -25,7 +25,10 @@
         "rationale": {"type": "string", "minLength": 1, "maxLength": 500}
       },
       "allOf": [
-        {"if": {"properties": {"overrideType": {"const": "duration_minutes"}}}, "then": {"properties": {"value": {"type": "integer", "minimum": 5, "maximum": 480}}}, "else": {"properties": {"value": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}}}}
+        {"if": {"properties": {"overrideType": {"const": "duration_minutes"}}}, "then": {"properties": {"value": {"type": "integer", "minimum": 5, "maximum": 480}}}, "else": {"properties": {"value": {"type": "string", "minLength": 1, "maxLength": 64}}}},
+        {"if": {"properties": {"overrideType": {"const": "context_label"}}}, "then": {"properties": {"value": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}}}},
+        {"if": {"properties": {"overrideType": {"enum": ["not_before", "not_after"]}}}, "then": {"properties": {"value": {"format": "date-time"}}}},
+        {"if": {"properties": {"overrideType": {"const": "daily_window"}}}, "then": {"properties": {"value": {"pattern": "^[0-2][0-9]:[0-5][0-9]-[0-2][0-9]:[0-5][0-9]$"}}}}
       ]
     }}
   }

@@ -73,7 +73,7 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
             user.constraints=[planningRangeStart:request.planningRangeStart.toString(),
                 planningRangeEnd:request.planningRangeEnd.toString(),validationTime:request.requestedAt.toString(),
                 maxOverrideExpiresAt:request.requestedAt.plus(LlmSchemaValidator.MAX_OVERRIDE_LIFETIME).toString()]
-            instructions+=' Temporary overrides must stay inside constraints.planningRangeStart and planningRangeEnd. expiresAt must be at least rangeEnd, after validationTime, and no later than maxOverrideExpiresAt. If a requested change cannot satisfy these constraints, return no suggestions.'
+            instructions+=' ' + LlmRequest.TEMPORARY_OVERRIDE_INSTRUCTIONS
         }
         Map payload = [model:request.model,
             instructions:instructions,

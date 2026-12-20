@@ -52,6 +52,7 @@ class DeterministicScheduler {
     private final DeadlinePolicy deadlinePolicy
     private final ProjectBatcher batcher
     private final WeatherEvaluator weatherEvaluator
+    private final TaskTimeConstraints timeConstraints
 
     /**
      * Pure proposal constructor: config only. No write gateways, PlanApplier,
@@ -65,7 +66,7 @@ class DeterministicScheduler {
      * Pure proposal constructor with injected evaluator (tests / composition root).
      * Accepts only a pure {@link WeatherEvaluator}; write gateways are not part of the API.
      */
-    DeterministicScheduler(PlannerConfig config, WeatherEvaluator weatherEvaluator) {
+    DeterministicScheduler(PlannerConfig config, WeatherEvaluator weatherEvaluator, Map<String, Map> constraints = [:]) {
         if (config == null) {
             throw new IllegalArgumentException('PlannerConfig is required')
         }
@@ -77,6 +78,7 @@ class DeterministicScheduler {
         this.deadlinePolicy = DeadlinePolicy.from(config)
         this.batcher = new ProjectBatcher(config)
         this.weatherEvaluator = weatherEvaluator
+        this.timeConstraints = new TaskTimeConstraints(constraints, config.timezone)
     }
 
     /**
@@ -140,6 +142,16 @@ class DeterministicScheduler {
         Instant approvalHorizon = clock + config.stability.requireApprovalForMoveWithin
         boolean weatherOn = weatherEvaluator.isEnabled()
 
+        previousByTask.each { id, prev ->
+            boolean inFreeze = !config.stability.freezeWithin.isZero() &&
+                !prev.start.isBefore(clock) && !prev.start.isAfter(freezeUntil)
+            boolean protectedPlacement = prev.frozen || inFreeze ||
+                (manualIds.contains(id) && config.stability.keepManualMoves)
+            if (protectedPlacement && prev.start.isBefore(rangeEnd) && prev.end.isAfter(rangeStart) &&
+                !timeConstraints.allows(id, prev.start, prev.end))
+                throw new IllegalArgumentException('Temporary time constraints conflict with a protected current placement; no source fields changed')
+        }
+
         // Preserve multi-task frozen/manual focus blocks as whole units first
         Set<String> preservedFocusBlockIds = new HashSet<>()
         previousPlan?.scheduledBlocks?.each { prevBlock ->
@@ -164,7 +176,8 @@ class DeterministicScheduler {
             Instant bEnd = members.collect { it.end }.max()
             boolean deadlinesOk = prevBlock.taskIds.every { tid ->
                 Task t = taskById[tid]
-                constraintDeadline(t) == null || !previousByTask[tid].end.isAfter(constraintDeadline(t))
+                (constraintDeadline(t) == null || !previousByTask[tid].end.isAfter(constraintDeadline(t))) &&
+                    timeConstraints.allows(tid, previousByTask[tid].start, previousByTask[tid].end)
             }
             if (!deadlinesOk) {
                 return
@@ -262,7 +275,8 @@ class DeterministicScheduler {
                     }
                 }
                 if (canOccupy(remaining, occupied, prev.start, prev.end, bufferMinutes, rangeStart, rangeEnd) &&
-                    (constraintDeadline(task) == null || !prev.end.isAfter(constraintDeadline(task)))) {
+                    (constraintDeadline(task) == null || !prev.end.isAfter(constraintDeadline(task))) &&
+                    timeConstraints.allows(task.id, prev.start, prev.end)) {
                     occupy(remaining, occupied, prev.start, prev.end, bufferMinutes, rangeStart, rangeEnd)
                     boolean frozen = inFreeze || prevFrozen
                     List<MemberInterval> singles = [new MemberInterval(task.id, prev.start, prev.end)]
@@ -452,6 +466,10 @@ class DeterministicScheduler {
                     } else {
                         reason = unscheduledReason(task, remaining, rangeStart, rangeEnd)
                         code = reasonCode(task, remaining, rangeStart, rangeEnd)
+                        if (timeConstraints.byTask[task.id]) {
+                            reason += '; no placement satisfies the confirmed temporary time constraints in this reviewed range'
+                            details.temporaryTimeConstraints = timeConstraints.byTask[task.id]
+                        }
                     }
                     unscheduled << new UnscheduledTask(task, reason, code, unscheduledMeta)
                     explanations << PlanningExplanation.of(
@@ -672,6 +690,7 @@ class DeterministicScheduler {
                     if (mEnd.isAfter(usableEnd)) {
                         membersOk = false
                     }
+                    if (!timeConstraints.allows(t.id, cursor, mEnd)) membersOk = false
                     if (t.manual && t.allDayDue) {
                         def date = DuePreferenceCodec.preferredDate(t, config.timezone)
                         Instant dateStart = date.atStartOfDay(config.timezone).toInstant()
@@ -1139,6 +1158,9 @@ class DeterministicScheduler {
         List<Task> members = orderedMembers ?: unit.tasks
         long prefixMinutesForDate = 0L
         members.each { task ->
+            timeConstraints.starts(task.id, usableStart, usableEnd, task.effectiveDuration).each { Instant boundary ->
+                starts.add(boundary.minus(Duration.ofMinutes(prefixMinutesForDate)))
+            }
             if (DuePreferenceCodec.preferredDate(task, zone) != null) {
                 def day = usableStart.atZone(zone).toLocalDate()
                 def lastDay = usableEnd.atZone(zone).toLocalDate()
@@ -1517,6 +1539,11 @@ class DeterministicScheduler {
         def sb = new StringBuilder()
         sb << rangeStart << '|' << rangeEnd << '|' << now << '|'
         sb << deadlinePolicy.identity() << '|'
+        if (timeConstraints.byTask) {
+            timeConstraints.byTask.keySet().toSorted().each { id ->
+                sb << id << ':' << new TreeMap(timeConstraints.byTask[id]) << '|'
+            }
+        }
         tasks.toSorted { a, b -> a.id <=> b.id }.each { t ->
             DeadlinePolicy.Classification c = deadlinePolicy.classify(t)
             sb << t.id << ':' << t.priority << ':' << t.effectiveDuration.toMinutes() << ':' << t.deadline

@@ -15,12 +15,14 @@ import todoistcaldavsync.planner.messaging.MessagingEvent
 import todoistcaldavsync.planner.messaging.MessagingSurface
 import todoistcaldavsync.TodoistCalDavSync
 import todoistcaldavsync.planner.adapters.*
+import todoistcaldavsync.planner.ai.*
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.recurrence.*
 import todoistcaldavsync.planner.state.ApplicationStateStore
 import todoistcaldavsync.planner.state.ConversationStore
 import todoistcaldavsync.planner.state.PlanStore
+import todoistcaldavsync.planner.state.ConversationRecord
 import todoistcaldavsync.planner.migration.MigrationState
 import todoistcaldavsync.planner.migration.LegacyCalendarMigration
 import todoistcaldavsync.planner.writeback.CalendarWritebackDecision
@@ -773,6 +775,48 @@ class ProjectionMembershipE2ESpec extends Specification {
         mutations.size() == writes
         taskWrites.isEmpty()
         JsonOutput.toJson(tasks) != unchanged
+    }
+
+    def 'confirmed temporal feedback cannot move a retained routed group or edit its source dates'() {
+        given:
+        Map root = runtimeRoot()
+        root.planner.stability = [freeze_within: 'P1D']
+        root.planner.ai = [enabled: true, provider: 'fixture', model: 'fixture-model']
+        root.planner.integration.feedback = [allowed_actors: ['U1']]
+        Instant start = Instant.parse('2026-11-24T00:00:00Z'), end = start.plusSeconds(86400)
+        def app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar, { start })
+        Plan first = app.preview(start, end)
+        def inputs = calendar.fetchEvents(first.slots*.start.min(), first.slots*.end.max())
+        def req = new LlmRequest(correlationId: 'routed-time', suggestionType: 'temporary_planning_overrides',
+            planId: first.id, planVersion: first.version, planHash: PlanHash.compute(first),
+            planningInputHash: PlanningInputHash.compute(first, inputs), allowedTaskIds: first.tasks*.id,
+            planningRangeStart: first.slots*.start.min(), planningRangeEnd: first.slots*.end.max(), requestedAt: start)
+        Map row = [suggestionId: 'delay-b', planId: first.id, planVersion: first.version, planHash: req.planHash,
+            planningInputHash: req.planningInputHash, taskIds: ['b'], overrideType: 'not_before', value: '2026-11-25T09:00:00Z',
+            rangeStart: req.planningRangeStart.toString(), rangeEnd: req.planningRangeEnd.toString(),
+            expiresAt: end.toString(), confidence: 0.9, rationale: 'Proposed one day deferral']
+        def validated = new LlmSchemaValidator().validate(req, JsonOutput.toJson([schemaVersion: 1,
+            suggestionType: req.suggestionType, correlationId: req.correlationId, suggestions: [row]]), start)
+        assert validated.accepted
+        def conversation = new ConversationRecord(channelId: 'C123', threadTs: 'first.1', runName: 'daily',
+            planId: first.id, planVersion: first.version, planHash: req.planHash, proposalId: Proposal.fromPlan(first).id,
+            iteration: 1, createdAt: start, updatedAt: start, status: 'ACTIVE')
+        conversation = conversation.withPendingConfirmation(app.prepareAiPending(validated.bundle, conversation, 'preview-time'), start)
+        conversation = conversation.withPendingConfirmation(app.confirmAiIntent(conversation, 'U1'), start)
+        String beforeTasks = JsonOutput.toJson(tasks), beforeEvents = JsonOutput.toJson(events)
+
+        when:
+        app.previewConfirmedAi(conversation, 'U1')
+
+        then:
+        def refused = thrown(IllegalArgumentException)
+        refused.message.contains('conflict with a protected current placement')
+        app.planStore.listPlanIds() == [first.id]
+        mutations.isEmpty()
+        taskWrites.isEmpty()
+        JsonOutput.toJson(tasks) == beforeTasks
+        JsonOutput.toJson(events) == beforeEvents
     }
 
     def 'planning E2E replaces only eligible projections and keeps appointments plus manual tasks occupied'() {

@@ -188,6 +188,10 @@ class LlmSchemaValidator {
         taskIds.each { if (!r.allowedTaskIds.contains(it)) fail('task outside context') }
         String type = m.overrideType as String
         Object value = type == 'duration_minutes' ? integer(m.value) : actionable(m.value, 64)
+        if (type in ['not_before', 'not_after', 'daily_window']) {
+            try { todoistcaldavsync.planner.scheduling.TaskTimeConstraints.validateValue(type, value.toString()) }
+            catch (Exception ignored) { fail('invalid temporal constraint') }
+        }
         Instant start = iso(m.rangeStart); Instant end = iso(m.rangeEnd); Instant expires = iso(m.expiresAt)
         if (!end.isAfter(start) || Duration.between(start,end) > Duration.ofDays(31)) fail('invalid range')
         if (r.planningRangeStart == null || r.planningRangeEnd == null ||

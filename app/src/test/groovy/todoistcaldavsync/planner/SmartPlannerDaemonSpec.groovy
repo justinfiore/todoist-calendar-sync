@@ -860,13 +860,13 @@ class SmartPlannerDaemonSpec extends Specification {
         when: 'a named command creates a linked iteration in the existing proposal thread'
         now.set(initial.plusSeconds(60))
         surface.emit(new MessagingEvent(eventId: 'cmd-replan', type: 'command', actorId: 'U1',
-            channelId: 'C123', messageTs: '2000.2', text: 'replan daily prefer mornings'))
+            channelId: 'C123', messageTs: '2000.2', text: 'replan daily'))
         def daily = new ConversationStore(parts[5].deliveriesDir.resolve('conversations')).list()
             .findAll { it.runName == 'daily' }.max { a, b -> a.updatedAt <=> b.updatedAt }
 
         then:
         daily.iteration == 2
-        daily.overrides.criteria == 'prefer mornings'
+        !daily.overrides.criteria
         surface.replies.any { it.threadTs == daily.threadTs && it.text.contains('Revised proposal') }
         parts[2].dueUpdates.empty
         parts[3].upserts.empty
@@ -944,6 +944,311 @@ class SmartPlannerDaemonSpec extends Specification {
             socket.@connected = true
         }
         socket
+    }
+
+    def 'popup AI #outcome retains safe refusal metadata without confirmation or writes'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-ai-refusal-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = [], modalResults = []
+        def socket = reviewSocket(state, calls)
+        socket.metaClass.reviewResult = { MessagingEvent event, Map result -> modalResults << result }
+        int requests = 0
+        String privateText = 'PRIVATE feedback and model text must not be retained'
+        Closure factory = { ai ->
+            { LlmRequest request ->
+                requests++
+                if (errorClass) return LlmGatewayResult.failure(new LlmError(errorClass, privateText, httpStatus))
+                Map response = [schemaVersion: 1, suggestionType: request.suggestionType,
+                    correlationId: request.correlationId, suggestions: []]
+                if (outcome == 'schema') response.unexpected = privateText
+                String json = JsonOutput.toJson(response)
+                LlmGatewayResult.success(new LlmResponse(request.correlationId, request.suggestionType, 1,
+                    json, json.bytes.length, 123, 456))
+            } as LlmGateway
+        }
+        def parts = build(state, now, socket, null, null, null, new ManualScheduler(), null,
+            [ai: [enabled: true, provider: 'fixture', model: 'fixture-model',
+                allowed_suggestion_types: ['temporary_planning_overrides']]], null, factory)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+
+        when:
+        daemon.handleEvent(new MessagingEvent(eventId: 'refusal-preview', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs, text: privateText,
+            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']))
+        Map durable = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+            .reviewWork('review-interpretation:refusal-preview')
+        String receipt = calls.findAll { it.method == 'chat.postMessage' }.last().payload.text
+
+        then:
+        requests == 1
+        receipt.contains(description)
+        receipt.contains('Reference: review-refusal-preview')
+        receipt.contains('No source fields or Calendar entries changed')
+        modalResults.last().screen == 'feedback'
+        modalResults.last().notice == receipt
+        durable.correlationId == 'review-refusal-preview'
+        durable.outcome == (outcome == 'empty' ? 'EMPTY' : 'REJECTED')
+        durable.errorClass == (outcome == 'schema' ? 'SCHEMA_REJECTED' : errorClass?.name())
+        durable.statusCode == httpStatus
+        durable.audit.correlationId == durable.correlationId
+        durable.audit.planHash == first.planHash
+        durable.audit.errorClass == durable.errorClass
+        durable.audit.requestBytes > 0
+        !durable.audit.containsKey('promptTokens')
+        !durable.audit.containsKey('completionTokens')
+        !JsonOutput.toJson(durable).contains(privateText)
+        !JsonOutput.toJson(durable).contains('Write report')
+        !receipt.contains(privateText)
+        store.reviewWork('refusal-preview').isEmpty()
+        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
+        store.find('C123', first.threadTs).iteration == 1
+        parts[1].planStore.listPlanIds().size() == 1
+        parts[2].dueUpdates.empty
+        parts[2].priorityUpdates.empty
+        parts[2].deadlineUpdates.empty
+        parts[3].upserts.empty
+        !Files.exists(parts[5].decisionsDir.resolve('ai-suggestion-decisions.json'))
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        outcome     | errorClass                       | httpStatus | description
+        'schema'    | null                             | null       | 'failed schema or semantic validation'
+        'empty'     | null                             | null       | 'valid response with no temporary changes'
+        'provider'  | LlmErrorClass.HTTP_STATUS         | 503        | 'provider rejected the request'
+        'auth'      | LlmErrorClass.AUTHENTICATION      | 401        | 'authentication failed'
+        'rate'      | LlmErrorClass.RATE_LIMITED        | 429        | 'rate or usage limit'
+        'timeout'   | LlmErrorClass.TIMEOUT             | null       | 'timed out'
+        'config'    | LlmErrorClass.CONFIGURATION       | null       | 'configuration does not support'
+        'context'   | LlmErrorClass.REQUEST_TOO_LARGE   | null       | 'context exceeds'
+    }
+
+    def 'slash feedback refuses unsupported input and cannot accidentally confirm a replaced deterministic interpretation'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-command-interpretation-').toFile()
+        def now = new AtomicReference<>(initial)
+        def parts = build(state, now, new InMemoryMessagingSurface(), null, null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Closure command = { String id, String text ->
+            daemon.handleEvent(new MessagingEvent(eventId: id, type: 'command', actorId: 'U1',
+                channelId: 'C123', messageTs: "${id}.1", text: "replan daily ${text}"))
+        }
+
+        when:
+        command('deterministic-preview', 'try again')
+
+        then:
+        store.find('C123', first.threadTs).iteration == 1
+        store.find('C123', first.threadTs).pendingConfirmation.kind == 'deterministic_review'
+        parts[2].fetchTasks()[0].priority == 2
+
+        when:
+        command('unsupported-replacement', 'prefer mornings')
+
+        then:
+        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
+        store.find('C123', first.threadTs).iteration == 1
+        parts[4].replies.any { it.threadTs == first.threadTs && it.text.contains('AI is disabled') }
+        !store.find('C123', first.threadTs).overrides.criteria
+
+        when:
+        command('new-deterministic-preview', 'try again')
+        command('confirm-deterministic', '')
+        def revised = store.find('C123', first.threadTs)
+
+        then:
+        revised.iteration == 2
+        parts[1].planStore.load(revised.planId).tasks[0].priority == 4
+        parts[2].fetchTasks()[0].priority == 2
+        parts[2].priorityUpdates.empty
+        parts[3].upserts.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'conflicting interpreted date bounds refuse both feedback entry points without a pending confirmation'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-conflicting-time-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = [], modalResults = []
+        def socket = reviewSocket(state, calls)
+        socket.metaClass.reviewResult = { MessagingEvent event, Map result -> modalResults << result }
+        def parts = build(state, now, socket, validatedOverrides(now, [], { rows ->
+            [rows[0] + [suggestionId: 'earliest', overrideType: 'not_before', value: '2026-08-17T11:00:00Z'],
+             rows[0] + [suggestionId: 'latest', overrideType: 'not_after', value: '2026-08-17T10:00:00Z']]
+        }), null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+
+        when:
+        daemon.handleEvent(new MessagingEvent(eventId: 'conflict-popup', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs, text: 'Conflicting date request',
+            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']))
+        daemon.handleEvent(new MessagingEvent(eventId: 'conflict-slash', type: 'command', actorId: 'U1',
+            channelId: 'C123', messageTs: 'command.1', text: 'replan daily Conflicting date request'))
+
+        then:
+        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
+        store.find('C123', first.threadTs).iteration == 1
+        modalResults.last().notice.contains('interpreted date bounds conflict')
+        calls.count { it.method == 'chat.postMessage' && it.payload.text.contains('interpreted date bounds conflict') } == 2
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def 'a protected-placement refusal releases confirmed feedback so a fresh interpretation remains possible'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-protected-time-').toFile()
+        def now = new AtomicReference<>(Instant.parse('2026-08-17T08:00:00Z'))
+        def parts = build(state, now, new InMemoryMessagingSurface(), validatedOverrides(now, [], { rows ->
+            [rows[0] + [overrideType: 'not_before', value: '2026-08-17T11:00:00Z']]
+        }), null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Closure command = { String id, String text ->
+            daemon.handleEvent(new MessagingEvent(eventId: id, type: 'command', actorId: 'U1',
+                channelId: 'C123', messageTs: "${id}.1", text: "replan daily ${text}"))
+        }
+
+        when:
+        command('preview-protected', 'Defer until 11 today')
+        command('confirm-protected', '')
+
+        then:
+        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
+        store.find('C123', first.threadTs).iteration == 1
+        parts[1].planStore.listPlanIds() == [first.planId]
+        parts[4].replies.any { it.text.contains('conflict with a protected current placement') }
+        parts[2].dueUpdates.empty
+        parts[3].upserts.empty
+
+        when:
+        command('fresh-preview', 'Try another interpretation')
+
+        then:
+        store.find('C123', first.threadTs).pendingConfirmation.contentHash
+        !store.find('C123', first.threadTs).pendingConfirmation.confirmedAt
+
+        cleanup:
+        daemon?.close()
+    }
+
+    def '#entry temporary date feedback #scenario confirms one exact candidate after restart without source writes'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-time-feedback-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = [], modalResults = []
+        def socket = reviewSocket(state, calls)
+        socket.metaClass.reviewResult = { MessagingEvent event, Map result -> modalResults << result }
+        List<LlmRequest> requests = []
+        // Authored interpretation fixture: this proves scheduling/confirmation, not a live model's understanding.
+        Closure factory = { ai ->
+            { LlmRequest request ->
+                requests << request
+                List rows = bounds.collect { key, value ->
+                    [suggestionId: "time-${key}", planId: request.planId, planVersion: request.planVersion,
+                     planHash: request.planHash, planningInputHash: request.planningInputHash, taskIds: ['t1'],
+                     overrideType: key, value: value, rangeStart: request.planningRangeStart.toString(),
+                     rangeEnd: request.planningRangeEnd.toString(), expiresAt: request.planningRangeEnd.toString(),
+                     confidence: 0.9, rationale: 'Concrete candidate-local timing for human review']
+                }
+                String json = JsonOutput.toJson([schemaVersion: 1, suggestionType: request.suggestionType,
+                    correlationId: request.correlationId, suggestions: rows])
+                LlmGatewayResult.success(new LlmResponse(request.correlationId, request.suggestionType, 1, json, json.bytes.length))
+            } as LlmGateway
+        }
+        Map aiConfig = [ai: [enabled: true, provider: 'fixture', model: 'fixture-model',
+            allowed_suggestion_types: ['temporary_planning_overrides']]]
+        def parts = build(state, now, socket, null, null, null, new ManualScheduler(), null, aiConfig, null, factory)
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def source = parts[2].fetchTasks()
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+
+        when:
+        daemon.handleEvent(entry == 'popup' ? new MessagingEvent(eventId: 'time-preview', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs, text: feedback,
+            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']) :
+            new MessagingEvent(eventId: 'time-preview', type: 'command', actorId: 'U1',
+                channelId: 'C123', messageTs: 'command.1', text: "replan daily ${feedback}"))
+        def pending = store.find('C123', first.threadTs).pendingConfirmation
+
+        then:
+        requests.size() == 1
+        requests[0].suggestionType == 'temporary_planning_overrides'
+        requests[0].context.feedback == feedback
+        requests[0].context.planningTimezone == 'UTC'
+        requests[0].context.tasks.find { it.id == 't1' }.proposedStart == '2026-08-17T09:00:00Z'
+        pending.contentHash
+        !pending.confirmedAt
+        store.find('C123', first.threadTs).iteration == 1
+        parts[1].planStore.listPlanIds().size() == 1
+        calls.any { it.method == 'chat.postMessage' && it.payload.thread_ts == first.threadTs &&
+            it.payload.text.contains('Timezone: UTC') && it.payload.text.contains('Nothing applied') &&
+            bounds.every { key, value -> it.payload.text.contains("${key} = ${value}") } }
+        entry != 'popup' || modalResults.last().screen == 'confirm_feedback'
+
+        when: 'confirmation uses persisted exact data without asking AI again'
+        daemon.close()
+        def resumed = build(state, now, socket, null, parts[2], parts[2], new ManualScheduler(), null, aiConfig,
+            parts[3], { throw new AssertionError('confirmation must not call AI') })
+        daemon = resumed[0]
+        daemon.start()
+        MessagingEvent confirm = entry == 'popup' ? new MessagingEvent(eventId: 'time-confirm', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs,
+            review: [reference: retained.reference, intent: 'generate', workspace: 'T1', confirmationHash: pending.contentHash]) :
+            new MessagingEvent(eventId: 'time-confirm', type: 'command', actorId: 'U1',
+                channelId: 'C123', messageTs: 'command.2', text: 'replan daily')
+        daemon.handleEvent(confirm)
+        daemon.handleEvent(confirm)
+        def revised = store.find('C123', first.threadTs)
+        def plan = resumed[1].planStore.load(revised.planId)
+
+        then:
+        revised.iteration == 2
+        plan.scheduledBlocks*.start == (expectedStart ? [Instant.parse(expectedStart)] : [])
+        plan.unscheduled*.task*.id == (expectedStart ? [] : ['t1'])
+        plan.slots*.end.max() == Instant.parse(pending.rangeEnd)
+        plan.explanations.count { it.code == 'AI_CONFIRMED_TEMPORARY_OVERRIDE' } == bounds.size()
+        parts[2].fetchTasks() == source
+        parts[2].dueUpdates.empty
+        parts[2].priorityUpdates.empty
+        parts[2].deadlineUpdates.empty
+        parts[3].upserts.empty
+
+        cleanup:
+        daemon?.close()
+
+        where:
+        entry   | scenario          | feedback                                   | bounds                                                                                | expectedStart
+        'popup' | 'daytime'         | 'Alarm testing between 10 and 11'          | [daily_window: '10:00-11:00']                                                           | '2026-08-17T10:00:00Z'
+        'slash' | 'daytime'         | 'Alarm testing between 10 and 11'          | [daily_window: '10:00-11:00']                                                           | '2026-08-17T10:00:00Z'
+        'popup' | 'one-week delay'  | 'Defer training one week'                  | [not_before: '2026-08-24T09:00:00Z']                                                    | null
+        'slash' | 'one-week delay'  | 'Defer training one week'                  | [not_before: '2026-08-24T09:00:00Z']                                                    | null
+        'popup' | 'named months'    | 'Birthday shopping in January or early February' | [not_before: '2027-01-01T00:00:00Z', not_after: '2027-02-11T00:00:00Z']             | null
+        'slash' | 'named months'    | 'Birthday shopping in January or early February' | [not_before: '2027-01-01T00:00:00Z', not_after: '2027-02-11T00:00:00Z']             | null
+        'popup' | 'date interval'   | 'Schedule between 10:15 and 11 on Monday'  | [not_before: '2026-08-17T10:15:00Z', not_after: '2026-08-17T11:00:00Z']                   | '2026-08-17T10:15:00Z'
+        'slash' | 'date interval'   | 'Schedule between 10:15 and 11 on Monday'  | [not_before: '2026-08-17T10:15:00Z', not_after: '2026-08-17T11:00:00Z']                   | '2026-08-17T10:15:00Z'
     }
 
     def 'popup revisions use exact validated temporary overrides repeatedly without source edits or old-candidate authority'() {
@@ -1325,7 +1630,7 @@ class SmartPlannerDaemonSpec extends Specification {
         pending.pendingConfirmation.planId == pending.planId
         surface.replies.last().text.contains('45')
         parts[1].planStore.load(pending.planId).tasks*.effectiveDuration*.toMinutes() == [30L, 30L]
-        surface.replies.last().text.contains('Confirm with a configured `replan` phrase')
+        surface.replies.last().text.contains('configured replan phrase')
         parts[2].dueUpdates.empty
         parts[3].upserts.empty
 
@@ -1593,7 +1898,7 @@ class SmartPlannerDaemonSpec extends Specification {
         new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
             .find('C123', proposal.threadTs).pendingConfirmation.isEmpty()
         parts[1].planStore.listPlanIds().size() == 1
-        parts[4].replies.last().text =~ /(?i)(no validated task override|exact reviewed planning range)/
+        parts[4].replies.last().text =~ /(?i)(no temporary changes to confirm|exact reviewed planning range)/
         parts[2].dueUpdates.empty
         parts[3].upserts.empty
 
