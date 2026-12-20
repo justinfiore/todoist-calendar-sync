@@ -238,6 +238,7 @@ class ProposalReviewSpec extends Specification {
 
         then:
         submissionAck.statusCode == 200
+        submissionAck.contentType.startsWith('application/json')
         new JsonSlurper().parseText(submissionAck.body).response_action == 'errors'
         preview.review.intent == 'preview'
         preview.text == 'Give this task 45 minutes'

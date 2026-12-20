@@ -177,9 +177,9 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         app.viewSubmission('review_feedback') { req, ctx ->
             boolean accepted = enqueueReview(sdkPayload(req.payload))
             // Keep the form open while interpretation runs. No slow inference in Slack's ack deadline.
-            Response.builder().statusCode(200).body(JsonOutput.toJson([response_action: 'errors',
+            Response.json(200, [response_action: 'errors',
                 errors: [feedback: accepted ? 'Interpreting. The popup or shared thread will report the result.' :
-                    'Busy; nothing accepted. Try again.']])).build()
+                    'Busy; nothing accepted. Try again.']])
         }
         app
     }
