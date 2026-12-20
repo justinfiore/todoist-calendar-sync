@@ -69,22 +69,37 @@ class AiSubscriptionFailClosedSpec extends Specification {
         error.message.contains('secret_env is not allowed')
     }
 
-    def "xAI stream default accounts for framing while explicit and other provider bounds remain unchanged"() {
+    def "subscription streams have a separate budget while explicit structured and other provider bounds remain unchanged"() {
         when:
         def defaults=PlannerConfig.fromMap(planner:[availability:[working_windows:[weekday:['09:00-12:00']]],
             ai:[enabled:false,provider:provider]])
         def explicit=PlannerConfig.fromMap(planner:[availability:[working_windows:[weekday:['09:00-12:00']]],
-            ai:[enabled:false,provider:provider,max_response_bytes:32768]])
+            ai:[enabled:false,provider:provider,max_response_bytes:32768,max_stream_bytes:524288]])
 
         then:
         defaults.ai.maxResponseBytes==expected
+        defaults.ai.maxStreamBytes==4194304
         explicit.ai.maxResponseBytes==32768
+        explicit.ai.maxStreamBytes==524288
 
         where:
         provider                  | expected
         'grok_build_subscription' | 262144
         'codex_subscription'      | 65536
         'openai_compatible'       | 65536
+    }
+
+    def "stream budget rejects unsafe bounds"() {
+        when:
+        PlannerConfig.fromMap(planner:[availability:[working_windows:[weekday:['09:00-12:00']]],
+            ai:[enabled:false,max_stream_bytes:limit]])
+
+        then:
+        def error=thrown(IllegalArgumentException)
+        error.message.contains('planner.ai.max_stream_bytes')
+
+        where:
+        limit << [1023,16777217]
     }
 
     def "xAI auth operation dispatches only the Hermes-style device flow and owns its credential"() {

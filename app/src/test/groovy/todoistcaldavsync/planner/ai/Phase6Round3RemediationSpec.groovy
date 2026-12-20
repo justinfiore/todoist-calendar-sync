@@ -160,6 +160,7 @@ class Phase6Round3RemediationSpec extends Specification {
         'timeout'                   | 'token was EXACT-SENSITIVE-VALUE'                       | ['EXACT-SENSITIVE-VALUE']
         'max_request_bytes'         | 'private@example.com'                                   | ['private@example.com']
         'max_response_bytes'        | '+1-202-555-0199'                                       | ['+1-202-555-0199']
+        'max_stream_bytes'          | 'private@example.com'                                   | ['private@example.com']
         'max_items'                 | 'client_secret=EXACT-SENSITIVE-VALUE'                   | ['EXACT-SENSITIVE-VALUE']
         'max_string_chars'          | 'https://hooks.slack.com/services/EXACT/SENSITIVE/VALUE' | ['EXACT','SENSITIVE','VALUE']
         'max_tokens'                | 'Bearer EXACT-SENSITIVE-VALUE'                          | ['EXACT-SENSITIVE-VALUE']

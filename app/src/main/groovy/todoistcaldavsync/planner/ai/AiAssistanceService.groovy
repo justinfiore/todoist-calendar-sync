@@ -139,6 +139,8 @@ final class AiAssistanceService {
             startedAt: start, completedAt: end,
             requestBytes: requestBytes, responseBytes: responseBytes,
             structuredTextBytes: structuredTextBytes, responseTruncated: error?.responseTruncated ?: false,
+            maxResponseBytes: config.maxResponseBytes,
+            maxStreamBytes: config.provider in ['codex_subscription','grok_build_subscription'] ? config.maxStreamBytes : null,
             statusCode: error?.statusCode, reasonCode: error?.reasonCode,
             redactionCount: context.redactionCount, omittedCount: context.omittedCount,
             promptTokens: promptTokens, completionTokens: completionTokens,

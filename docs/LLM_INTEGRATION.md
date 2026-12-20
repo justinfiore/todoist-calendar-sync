@@ -18,6 +18,7 @@ planner:
     request_timeout: PT30S
     max_request_bytes: 65536
     max_response_bytes: 65536
+    max_stream_bytes: 4194304
     max_items: 250
     max_string_chars: 500
     max_tokens: 1200
@@ -38,6 +39,22 @@ Output schemas, task IDs, confirmation payloads and authority checks retain thei
 The default `max_items` is 250 total task/event rows, with tasks selected first in ID order and events
 using the remaining budget. Explicit configured values still apply. The existing byte budget can
 reduce the selected rows below 250, so this is a ceiling rather than a guaranteed task count.
+
+Subscription providers (`grok_build_subscription` and `codex_subscription`) use two response budgets.
+`max_stream_bytes` bounds the whole SSE body, including framing and reasoning metadata; its default
+is 4,194,304 bytes (4 MiB), with allowed values 1,024–16,777,216. `max_response_bytes` bounds the
+cumulative extracted feedback JSON in UTF-8 bytes before schema validation; existing explicit values
+still apply, with defaults of 262,144 bytes for Grok and 65,536 for Codex. API-key providers retain
+their existing `max_response_bytes` HTTP-envelope limit and do not use `max_stream_bytes`.
+No path disables schema, completion, tool-call, identity or confirmation checks.
+
+Stream overflow reports `response_stream_too_large`; structured JSON overflow reports
+`structured_response_too_large`. Slack feedback errors identify the limit and its configured byte
+budget. Audits retain both configured budgets, HTTP status, measured body/text byte counts and
+transport truncation, without recording model content. A truncated stream's byte count is a lower
+bound, and its structured-text count is unknown. A text-limit refusal records the cumulative text
+bytes at the first overflowing delta, not a claim about the final answer size. Neither failure
+automatically retries inference or prepares an actionable confirmation.
 
 Only allowlisted HTTPS hosts/default port are accepted; redirects and tool/function calls are
 rejected. The request fixes temperature zero, caps tokens/body sizes, supplies a strict JSON schema,

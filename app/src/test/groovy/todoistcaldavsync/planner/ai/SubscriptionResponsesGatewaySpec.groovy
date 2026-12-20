@@ -13,10 +13,10 @@ class SubscriptionResponsesGatewaySpec extends Specification {
     def setup(){root=File.createTempDir('responses-subscription-','')}
     def cleanup(){root?.deleteDir()}
 
-    private PlannerConfig.AiConfig config(String provider='codex_subscription', String model='gpt-test') {
+    private PlannerConfig.AiConfig config(String provider='codex_subscription', String model='gpt-test', Map limits=[:]) {
         PlannerConfig.fromMap(planner:[availability:[working_windows:[weekday:['09:00-12:00']]],ai:[
             enabled:true,provider:provider,model:model,subscription:[auth_root:root.path,
-            experimental_protocol_acknowledged:true,codex:[allowed_hosts:['api.openai.com']],grok:[allowed_hosts:['api.x.ai']]]]]).ai
+            experimental_protocol_acknowledged:true,codex:[allowed_hosts:['api.openai.com']],grok:[allowed_hosts:['api.x.ai']]]] + limits]).ai
     }
     private LlmRequest request(Map patch=[:]){new LlmRequest([correlationId:'corr-1',suggestionType:'task_suggestions',provider:'codex_subscription',
         model:'gpt-test',planId:'plan-1',planVersion:1,planHash:'a'*64,planningInputHash:'b'*64,context:[tasks:[]],
@@ -88,7 +88,7 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         then:
         result.success
         captured.endpoint.toString()=='https://api.x.ai/v1/responses'
-        captured.maxResponseBytes==262144
+        captured.maxResponseBytes==4194304
         body.max_output_tokens==expectedTokens
         body.reasoning==effort
         !body.containsKey('tools') && !body.containsKey('tool_choice')
@@ -149,6 +149,80 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         !error.message.contains('token-secret')
     }
 
+    def "subscription stream budget accepts metadata-heavy output at the limit and refuses one byte over"() {
+        given:
+        def cfg=config('grok_build_subscription','grok-4.7',[max_response_bytes:1024,max_stream_bytes:300000])
+        Map output=[schemaVersion:1,suggestionType:'task_suggestions',correlationId:'corr-1',suggestions:[]]
+        byte[] answer=stream(output)
+        String metadata=JsonOutput.toJson([type:'response.output_item.done',item:[type:'reasoning',encrypted_content:'x' * 270000]])
+        String prefix='data: '+metadata+'\n\n'
+        // SSE comments pad the wire only; none of this is feedback JSON.
+        String padding=':' + ('x' * (300000 + extraBytes - prefix.bytes.length - answer.length - 3)) + '\n\n'
+        byte[] wire=(prefix+padding+new String(answer,'UTF-8')).getBytes('UTF-8')
+        LlmHttpTransport transport={r->
+            assert r.maxResponseBytes==300000
+            new LlmTransportResponse(200,[:],wire)
+        } as LlmHttpTransport
+
+        when:
+        def result=new SubscriptionResponsesLlmGateway(cfg,credentials('grok'),transport)
+            .complete(request(provider:'grok_build_subscription',model:'grok-4.7'))
+
+        then:
+        wire.length==300000+extraBytes
+        result.success==(extraBytes==0)
+        if (extraBytes==0) {
+            assert result.response.jsonText==JsonOutput.toJson(output)
+            assert result.response.responseBytes==300000
+        } else {
+            assert result.error.errorClass==LlmErrorClass.RESPONSE_TOO_LARGE
+            assert result.error.reasonCode=='response_stream_too_large'
+            assert result.error.statusCode==200
+            assert result.error.responseBytes==300001
+            assert result.error.structuredTextBytes==null
+            assert result.error.responseTruncated
+        }
+
+        where:
+        extraBytes << [0,1]
+    }
+
+    def "feedback JSON has its own cumulative UTF-8 byte limit independent of stream metadata"() {
+        given:
+        def cfg=config('codex_subscription','gpt-test',[max_response_bytes:1024])
+        String json=JsonOutput.toJson([schemaVersion:1,suggestionType:'task_suggestions',correlationId:'corr-1',suggestions:[
+            [suggestionId:'s1',taskId:'task-1',kind:'duration',proposedValue:45,confidence:0.8,rationale:'Café',evidenceIds:[]]]])
+            .replace('\\u00e9','é')
+        String text=(' ' * (1024+extraBytes-json.getBytes('UTF-8').length))+json
+        List<Map> events=[
+            [type:'response.output_text.delta',delta:text.substring(0,600)],
+            [type:'response.output_text.delta',delta:text.substring(600)],
+            [type:'response.completed',response:[:]]]
+        byte[] wire=events.collect { 'data: '+JsonOutput.toJson(it)+'\n\n' }.join('').getBytes('UTF-8')
+        LlmHttpTransport transport={r->new LlmTransportResponse(200,[:],wire)} as LlmHttpTransport
+
+        when:
+        def result=new SubscriptionResponsesLlmGateway(cfg,credentials(),transport).complete(request())
+
+        then:
+        text.getBytes('UTF-8').length==1024+extraBytes
+        text.length()==1023+extraBytes
+        result.success==(extraBytes==0)
+        if (extraBytes==0) {
+            assert result.response.jsonText==text
+        } else {
+            assert result.error.reasonCode=='structured_response_too_large'
+            assert result.error.errorClass==LlmErrorClass.RESPONSE_TOO_LARGE
+            assert result.error.statusCode==200
+            assert result.error.responseBytes==wire.length
+            assert result.error.structuredTextBytes==1025
+            assert !result.error.responseTruncated
+        }
+
+        where:
+        extraBytes << [0,1]
+    }
+
     def "transport failures retain safe classifications and measured lower bounds"() {
         given:
         LlmHttpTransport transport={r->throw problem} as LlmHttpTransport
@@ -163,6 +237,7 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         result.error.responseBytes==bytes
         result.error.structuredTextBytes==null
         result.error.responseTruncated==truncated
+        if (kind==LlmErrorClass.RESPONSE_TOO_LARGE) assert result.error.reasonCode=='response_stream_too_large'
         !result.error.detail.contains('private-secret-canary')
 
         where:

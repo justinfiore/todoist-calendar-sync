@@ -35,7 +35,8 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
             Throwable cause = e
             for (int depth = 0; cause != null && depth < 10; depth++, cause = cause.cause) {
                 if (cause instanceof LlmBodyLimitException) {
-                    return LlmGatewayResult.failure(new LlmError(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response body exceeded')
+                    return LlmGatewayResult.failure(new LlmError(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response stream exceeded',
+                        null, null, false, [reasonCode:'response_stream_too_large'])
                         .withResponseMetadata(cause.statusCode, cause.responseBytes, null, true))
                 }
                 if (cause instanceof java.net.http.HttpTimeoutException || cause instanceof java.util.concurrent.TimeoutException) {
@@ -92,10 +93,11 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
         try {
             response = transport.post(new LlmTransportRequest(endpoint,
                 ['Authorization':"Bearer ${token}",'Content-Type':'application/json','Accept':'text/event-stream'],
-                body,config.connectTimeout,config.requestTimeout,config.maxResponseBytes,false))
+                body,config.connectTimeout,config.requestTimeout,config.maxStreamBytes,false))
         } finally { token = null }
-        if (response.body.length > config.maxResponseBytes) return LlmGatewayResult.failure(
-            new LlmError(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response body exceeded')
+        if (response.body.length > config.maxStreamBytes) return LlmGatewayResult.failure(
+            new LlmError(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response stream exceeded',
+                null, null, false, [reasonCode:'response_stream_too_large'])
                 .withResponseMetadata(response.statusCode, response.body.length, null, true))
         if (response.statusCode == 401) return fail(LlmErrorClass.AUTHENTICATION, 'subscription credential rejected', 401, null, response.body.length)
         if (response.statusCode == 403) return fail(LlmErrorClass.ENTITLEMENT, 'subscription entitlement unavailable', 403, null, response.body.length)
@@ -106,10 +108,10 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
         }
         if (response.statusCode < 200 || response.statusCode >= 300) return fail(LlmErrorClass.HTTP_STATUS,'provider returned non-success HTTP status',response.statusCode, null, response.body.length)
         SubscriptionSseResult parsed
-        try { parsed = SubscriptionSseParser.parse(response.body) }
+        try { parsed = SubscriptionSseParser.parse(response.body, config.maxResponseBytes) }
         catch (SubscriptionSseException e) {
             return LlmGatewayResult.failure(new LlmError(e.errorClass, e.code, response.statusCode, null, false,
-                [reasonCode:e.code, responseBytes:response.body.length]))
+                [reasonCode:e.code, responseBytes:response.body.length, structuredTextBytes:e.structuredTextBytes]))
         }
         ValidationResult validation = validator.validate(request, parsed.text)
         if (!validation.accepted) return LlmGatewayResult.failure(validation.error.withResponseMetadata(
@@ -125,7 +127,7 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
 
 final class SubscriptionSseParser {
     private SubscriptionSseParser() {}
-    static SubscriptionSseResult parse(byte[] body) {
+    static SubscriptionSseResult parse(byte[] body, int maxTextBytes = 262144) {
         if (body == null) throw new SubscriptionSseException(LlmErrorClass.MALFORMED_JSON,'empty_stream')
         StringBuilder text = new StringBuilder(); boolean completed=false; Integer input=null; Integer output=null
         String wire = new String(body, StandardCharsets.UTF_8)
@@ -139,6 +141,9 @@ final class SubscriptionSseParser {
             if (type == 'response.output_text.delta') {
                 if (!(event.delta instanceof String)) throw new SubscriptionSseException(LlmErrorClass.SCHEMA_REJECTED,'invalid_text_delta')
                 text.append(event.delta)
+                int textBytes = text.toString().getBytes(StandardCharsets.UTF_8).length
+                if (textBytes > maxTextBytes) throw new SubscriptionSseException(
+                    LlmErrorClass.RESPONSE_TOO_LARGE, 'structured_response_too_large', textBytes)
             } else if (type?.contains('function_call') || type?.contains('tool_call') || type in ['response.output_item.added','response.output_item.done'] &&
                 (event.item instanceof Map) && event.item.type in ['function_call','tool_call']) {
                 throw new SubscriptionSseException(LlmErrorClass.UNSAFE_OUTPUT,'provider_attempted_tool_use')
@@ -173,5 +178,8 @@ final class SubscriptionSseResult {
 }
 final class SubscriptionSseException extends RuntimeException {
     final LlmErrorClass errorClass; final String code
-    SubscriptionSseException(LlmErrorClass errorClass,String code) { super(code);this.errorClass=errorClass;this.code=code }
+    final Integer structuredTextBytes
+    SubscriptionSseException(LlmErrorClass errorClass,String code,Integer structuredTextBytes = null) {
+        super(code);this.errorClass=errorClass;this.code=code;this.structuredTextBytes=structuredTextBytes
+    }
 }

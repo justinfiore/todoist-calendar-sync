@@ -173,6 +173,7 @@ final class LlmError {
             'duplicate_suggestion', 'duplicate_target', 'schema_violation',
             'invalid_label', 'invalid_summary', 'invalid_identifier',
             'empty_stream', 'malformed_sse_event', 'invalid_text_delta',
+            'response_stream_too_large', 'structured_response_too_large',
             'provider_attempted_tool_use', 'provider_stream_error', 'response_failed',
             'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable',
             'response_incomplete', 'stream_interrupted_before_completion', 'completed_response_has_no_text'
@@ -245,6 +246,8 @@ final class LlmAuditReceipt {
     final int requestBytes
     final Integer responseBytes
     final Integer structuredTextBytes
+    final Integer maxResponseBytes
+    final Integer maxStreamBytes
     final boolean responseTruncated
     final Integer statusCode
     final String reasonCode
@@ -270,6 +273,8 @@ final class LlmAuditReceipt {
         requestBytes = (v.requestBytes ?: 0) as int
         responseBytes = v.responseBytes as Integer
         structuredTextBytes = v.structuredTextBytes as Integer
+        maxResponseBytes = v.maxResponseBytes as Integer
+        maxStreamBytes = v.maxStreamBytes as Integer
         responseTruncated = v.responseTruncated == true
         statusCode = v.statusCode as Integer
         reasonCode = LlmError.safeReasonCode(v.reasonCode)
@@ -292,6 +297,7 @@ final class LlmAuditReceipt {
          startedAt: startedAt?.toString(), completedAt: completedAt?.toString(),
          requestBytes: requestBytes, responseBytes: responseBytes,
          structuredTextBytes: structuredTextBytes, responseTruncated: responseTruncated,
+         maxResponseBytes: maxResponseBytes, maxStreamBytes: maxStreamBytes,
          statusCode: statusCode, reasonCode: reasonCode,
          redactionCount: redactionCount, omittedCount: omittedCount,
          promptTokens: promptTokens, completionTokens: completionTokens,

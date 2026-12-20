@@ -3,6 +3,7 @@ package todoistcaldavsync.planner
 import groovy.json.JsonOutput
 import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.ai.AssistanceResult
+import todoistcaldavsync.planner.ai.LlmError
 import todoistcaldavsync.planner.ai.LlmErrorClass
 import todoistcaldavsync.planner.feedback.DeadlineRiskReplyHandler
 import todoistcaldavsync.planner.feedback.DeadlineRiskReplyWiring
@@ -497,7 +498,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     statusCode: error?.statusCode,
                     outcome: !suggestion?.accepted ? 'REJECTED' : (!suggestion.bundle?.suggestions ? 'EMPTY' : 'ACCEPTED')])
                 if (!suggestion?.accepted) {
-                    refusalReason = temporaryFeedbackError(error?.errorClass)
+                    refusalReason = temporaryFeedbackError(error)
                     throw new IllegalArgumentException('interpretation rejected')
                 }
                 if (!suggestion.bundle?.suggestions) {
@@ -566,8 +567,15 @@ final class SmartPlannerDaemon implements AutoCloseable {
         }
     }
 
-    private static String temporaryFeedbackError(LlmErrorClass errorClass) {
-        switch (errorClass) {
+    private String temporaryFeedbackError(LlmError error) {
+        if (error?.reasonCode == 'response_stream_too_large') {
+            return "The AI response stream exceeded its ${orchestrator.plannerConfig.ai.maxStreamBytes}-byte transport limit, including stream metadata; " +
+                'the feedback JSON was not validated; no automatic retry was made'
+        }
+        if (error?.reasonCode == 'structured_response_too_large') {
+            return "The AI feedback JSON exceeded its ${orchestrator.plannerConfig.ai.maxResponseBytes}-byte limit; no automatic retry was made"
+        }
+        switch (error?.errorClass) {
             case LlmErrorClass.AUTHENTICATION: return 'AI authentication failed; check the configured credentials'
             case LlmErrorClass.ENTITLEMENT: return 'The AI account does not have the required access'
             case LlmErrorClass.RATE_LIMITED: return 'The AI provider rate or usage limit was reached; no automatic retry was made'

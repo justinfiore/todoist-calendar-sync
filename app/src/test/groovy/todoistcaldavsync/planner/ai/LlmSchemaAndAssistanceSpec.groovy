@@ -339,8 +339,10 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         audit.responseBytes==bytes
         audit.structuredTextBytes==textBytes
         audit.responseTruncated==truncated
+        audit.maxResponseBytes==65536 && audit.maxStreamBytes==null
         legacy.responseBytes==0
         legacy.reasonCode==null && legacy.statusCode==null && legacy.structuredTextBytes==null
+        legacy.maxResponseBytes==null && legacy.maxStreamBytes==null
         !legacy.responseTruncated
         new LlmError(kind,'safe',null,null,false,[reasonCode:'private-secret-canary']).reasonCode==kind.name().toLowerCase(Locale.ROOT)
 
@@ -348,6 +350,8 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         kind                            | reason               | status | bytes | textBytes | truncated
         LlmErrorClass.SCHEMA_REJECTED    | 'unknown_task'       | 200    | 1024  | 400       | false
         LlmErrorClass.RESPONSE_TOO_LARGE | 'response_too_large' | 200    | 65537 | null      | true
+        LlmErrorClass.RESPONSE_TOO_LARGE | 'response_stream_too_large' | 200 | 4194305 | null | true
+        LlmErrorClass.RESPONSE_TOO_LARGE | 'structured_response_too_large' | 200 | 80000 | 65537 | false
         LlmErrorClass.TRANSPORT          | 'transport'          | null   | null  | null      | false
     }
 }

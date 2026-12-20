@@ -958,7 +958,8 @@ class SmartPlannerDaemonSpec extends Specification {
         Closure factory = { ai ->
             { LlmRequest request ->
                 requests++
-                if (errorClass) return LlmGatewayResult.failure(new LlmError(errorClass, privateText, httpStatus))
+                if (errorClass) return LlmGatewayResult.failure(new LlmError(errorClass, privateText, httpStatus,
+                    null, false, [reasonCode:outcome]))
                 Map response = [schemaVersion: 1, suggestionType: request.suggestionType,
                     correlationId: request.correlationId, suggestions: []]
                 if (outcome == 'schema') response.unexpected = privateText
@@ -999,6 +1000,12 @@ class SmartPlannerDaemonSpec extends Specification {
         durable.audit.planHash == first.planHash
         durable.audit.errorClass == durable.errorClass
         durable.audit.requestBytes > 0
+        durable.audit.maxResponseBytes == 65536
+        if (errorClass == LlmErrorClass.RESPONSE_TOO_LARGE) {
+            assert durable.reasonCode == outcome
+            assert durable.audit.reasonCode == outcome
+            assert receipt.contains('no automatic retry was made')
+        }
         !durable.audit.containsKey('promptTokens')
         !durable.audit.containsKey('completionTokens')
         !JsonOutput.toJson(durable).contains(privateText)
@@ -1027,6 +1034,8 @@ class SmartPlannerDaemonSpec extends Specification {
         'timeout'   | LlmErrorClass.TIMEOUT             | null       | 'timed out'
         'config'    | LlmErrorClass.CONFIGURATION       | null       | 'configuration does not support'
         'context'   | LlmErrorClass.REQUEST_TOO_LARGE   | null       | 'context exceeds'
+        'response_stream_too_large'   | LlmErrorClass.RESPONSE_TOO_LARGE | 200 | '4194304-byte transport limit, including stream metadata'
+        'structured_response_too_large' | LlmErrorClass.RESPONSE_TOO_LARGE | 200 | 'feedback JSON exceeded its 65536-byte limit'
     }
 
     def 'slash feedback refuses unsupported input and cannot accidentally confirm a replaced deterministic interpretation'() {
