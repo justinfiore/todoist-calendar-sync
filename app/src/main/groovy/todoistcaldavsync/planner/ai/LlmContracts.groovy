@@ -1,5 +1,7 @@
 package todoistcaldavsync.planner.ai
 
+import groovy.json.JsonOutput
+
 import java.time.Duration
 import java.time.Instant
 
@@ -15,7 +17,7 @@ final class LlmRequest {
         'Use context.planningTimezone for civil dates and hours, and constraints.validationTime as now. ' +
         'not_before is an inclusive ISO instant earliest start; not_after is an exclusive ISO instant latest end. ' +
         'daily_window is a same-day HH:mm-HH:mm hard window in that timezone; interpret daytime as 08:00-18:00 unless specified otherwise. ' +
-        'Resolve a relative deferral from the task proposedStart when present, otherwise validationTime, using calendar arithmetic in the planner timezone. ' +
+        'Resolve a relative deferral from the task ps (proposed start) when present, otherwise validationTime, using calendar arithmetic in the planner timezone. ' +
         'Resolve named months and vague date ranges to concrete proposed bounds in the next applicable year; human confirmation must show those choices. ' +
         'Show the chosen bounds in rationale. Bounds may lie beyond the reviewed range: that leaves the task unscheduled in this candidate, never extends the range or edits source dates. ' +
         'expiresAt must cover rangeEnd, be after validationTime and at most maxOverrideExpiresAt. Do not replace date/time requests with cosmetic context labels. ' +
@@ -83,6 +85,20 @@ final class LlmRequest {
                 it in ['APPROVE','APPLY_SAFE','REJECT','REQUEST_CHANGES'] as Set
             }) throw new IllegalArgumentException('conversational feedback requires valid allowedFeedbackActions')
         }
+    }
+
+    /** Compact valid JSON, with each task/event row on its own line in the model's user message. */
+    static String serializeInput(Map input) {
+        Map context = new LinkedHashMap(input.context as Map)
+        ['tasks', 'events'].each { String key ->
+            if (context[key] instanceof Collection) {
+                List<String> rows = context[key].collect { JsonOutput.toJson(it) }
+                context[key] = JsonOutput.unescaped(rows ? '[\n' + rows.join(',\n') + '\n]' : '[]')
+            }
+        }
+        Map content = new LinkedHashMap(input)
+        content.context = context
+        JsonOutput.toJson(content)
     }
 
     private static String required(def value, String name) {

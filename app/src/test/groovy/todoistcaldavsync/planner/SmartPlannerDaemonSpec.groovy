@@ -1276,7 +1276,7 @@ class SmartPlannerDaemonSpec extends Specification {
         requests[0].suggestionType == 'temporary_planning_overrides'
         requests[0].context.feedback == feedback
         requests[0].context.planningTimezone == 'UTC'
-        requests[0].context.tasks.find { it.id == 't1' }.proposedStart == '2026-08-17T09:00:00Z'
+        requests[0].context.tasks.find { it.id == 't1' }.ps == '2026-08-17T09:00:00Z'
         pending.contentHash
         !pending.confirmedAt
         store.find('C123', first.threadTs).iteration == 1

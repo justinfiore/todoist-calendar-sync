@@ -105,7 +105,9 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         given:
         Instant reference=Instant.now()
         def req=request(suggestionType:'temporary_planning_overrides',requestedAt:reference,
-            planningRangeStart:reference.plusSeconds(3600),planningRangeEnd:reference.plusSeconds(8*3600))
+            planningRangeStart:reference.plusSeconds(3600),planningRangeEnd:reference.plusSeconds(8*3600),
+            context:[tasks:[[id:'task-1',ps:reference.toString(),ti:'Text },{ "quoted"\nnext'],[id:'task-2',dm:45]],
+                events:[]])
         LlmTransportRequest captured
         Map output=[schemaVersion:1,suggestionType:req.suggestionType,correlationId:'corr-1',suggestions:[
             [suggestionId:'override-1',planId:'plan-1',planVersion:1,planHash:'a'*64,planningInputHash:'b'*64,
@@ -121,11 +123,14 @@ class SubscriptionResponsesGatewaySpec extends Specification {
 
         then:
         result.success
+        input.context == req.context
+        body.input[0].content.readLines().findAll { it.startsWith('{"id":') }.size() == 2
+        !new String(captured.body, 'UTF-8').contains('\n')
         input.constraints==[planningRangeStart:reference.plusSeconds(3600).toString(),
             planningRangeEnd:reference.plusSeconds(8*3600).toString(),validationTime:reference.toString(),
             maxOverrideExpiresAt:reference.plusSeconds(31L*86400).toString()]
         body.instructions.contains('context.planningTimezone')
-        body.instructions.contains('proposedStart')
+        body.instructions.contains('ps (proposed start)')
         body.instructions.contains('08:00-18:00')
         body.instructions.contains('Bounds may lie beyond the reviewed range')
         body.text.format.schema.get('properties').correlationId.const=='corr-1'

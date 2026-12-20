@@ -171,7 +171,7 @@ class LlmSchemaAndAssistanceSpec extends Specification {
             .scheduledBlocks([ScheduledBlock.builder().id('legacy-single').title(sensitive).taskIds(['task-1'])
                 .start(now.plusSeconds(1800)).end(now.plusSeconds(3600)).build()]).build()
         def ev=CalendarEvent.builder().id('event-1').title(sensitive).description('attendee secret@example.com')
-            .calendarName('Work').start(now).end(now.plusSeconds(60)).build()
+            .calendarName('Work').start(now.minusSeconds(120)).end(now.plusSeconds(600)).build()
 
         when:
         def result=new LlmContextBuilder(cfg.ai).build(p,[ev],sensitive,now)
@@ -183,9 +183,14 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         result.taskIds == ['task-1','task-2','task-3'] as Set
         result.eventIds == ['event-1'] as Set
         result.context.tasks.every { !it.containsKey('category') }
-        result.context.events[0].category == 'Work'
-        result.context.tasks.find { it.id == 'task-1' }.proposedStart == now.plusSeconds(1800).toString()
-        !result.context.tasks.find { it.id == 'task-2' }.containsKey('proposedStart')
+        result.context.events[0] == [id:'event-1', ti:AiRedactor.redactText(sensitive,64).text,
+            ca:'Work', ss:-120, es:600, ad:false]
+        result.context.tasks.find { it.id == 'task-1' } == [id:'task-1', ti:AiRedactor.redactText(sensitive,64).text,
+            dm:30, ps:now.plusSeconds(1800).toString(), ds:7200, pr:2]
+        !result.context.tasks.find { it.id == 'task-2' }.containsKey('ps')
+        result.context.fieldDefinitions.tasks == [id:'task ID', ti:'title', dm:'effective duration minutes',
+            ps:'earliest proposed start ISO instant', ds:'native Deadline seconds from referenceTime', pr:'Todoist priority 1-4; 4 highest']
+        result.context.fieldDefinitions.events.keySet() == ['id','ti','ca','ss','es','cr','ad'] as Set
         !serialized.contains('alice@example.com')
         !serialized.contains('555-0199')
         !serialized.contains('hooks.slack.com')

@@ -55,7 +55,8 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
             provider: cfg.ai.provider, model: cfg.ai.model, planId: 'plan-1', planVersion: 1,
             planHash: 'a' * 64, planningInputHash: 'b' * 64, requestedAt: now,
             planningRangeStart: now, planningRangeEnd: now.plusSeconds(7200), allowedTaskIds: ['task-1'],
-            context: [planningTimezone: 'America/New_York', tasks: [[id: 'task-1', proposedStart: now.toString()]]])
+            context: [planningTimezone: 'America/New_York', tasks: [[id: 'task-1', ps: now.toString(), ti: 'Text },{ "quoted"\nnext'],
+                [id: 'task-2', dm: 45]], events: [[id:'event-1', ss:-60, es:120]]])
         LlmTransportRequest captured
         LlmHttpTransport transport = { r ->
             captured = r
@@ -71,7 +72,10 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
         then:
         result.success
         input.context.planningTimezone == 'America/New_York'
-        input.context.tasks[0].proposedStart == now.toString()
+        input.context.tasks == req.context.tasks
+        input.context.events == req.context.events
+        body.messages[1].content.readLines().findAll { it.startsWith('{"id":') }.size() == 3
+        !new String(captured.body, StandardCharsets.UTF_8).contains('\n')
         input.constraints == [planningRangeStart: now.toString(), planningRangeEnd: now.plusSeconds(7200).toString(),
             validationTime: now.toString(), maxOverrideExpiresAt: now.plusSeconds(31L * 86400).toString()]
         body.messages[0].content.contains('daily_window')

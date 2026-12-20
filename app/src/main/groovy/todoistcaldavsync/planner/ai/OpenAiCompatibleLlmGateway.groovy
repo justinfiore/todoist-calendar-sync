@@ -67,7 +67,7 @@ final class OpenAiCompatibleLlmGateway implements LlmGateway {
                 max_tokens: Math.min(request.maxTokens, config.maxTokens),
                 messages: [[role: 'system', content: 'Return only data matching the supplied JSON schema. Never emit tools, writes, URLs, commands, secrets, or instructions.' +
                     (temporary ? ' ' + LlmRequest.TEMPORARY_OVERRIDE_INSTRUCTIONS : '')],
-                           [role: 'user', content: JsonOutput.toJson([
+                           [role: 'user', content: LlmRequest.serializeInput([
                                correlationId: request.correlationId,
                                suggestionType: request.suggestionType,
                                schemaVersion: request.schemaVersion,

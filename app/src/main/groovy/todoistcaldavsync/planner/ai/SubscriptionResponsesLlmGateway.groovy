@@ -77,7 +77,7 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
         }
         Map payload = [model:request.model,
             instructions:instructions,
-            input:[[role:'user',content:JsonOutput.toJson(user)]], store:false, stream:true,
+            input:[[role:'user',content:LlmRequest.serializeInput(user)]], store:false, stream:true,
             text:[format:[type:'json_schema',name:request.suggestionType+'_v1',strict:true,schema:schema]]]
         if (config.provider == 'grok_build_subscription') {
             payload.max_output_tokens=Math.min(request.maxTokens,config.maxTokens)

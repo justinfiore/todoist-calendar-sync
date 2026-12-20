@@ -26,7 +26,15 @@ planner:
     require_confirmation: true
 ```
 
-Task context omits the project-name `category` field; event context retains its calendar category.
+Task context omits project names; event context retains its calendar name. A single
+`context.fieldDefinitions` key precedes the rows and defines their abbreviated fields:
+tasks use `id` (task ID), `ti` (title), `dm` (effective duration minutes), `ps` (earliest proposed
+start as an ISO instant), `ds` (native Deadline seconds from `referenceTime`), and `pr` (Todoist
+priority, 1–4 with 4 highest). Events use `id`, `ti`, `ca` (calendar name), `ss`/`es` (start/end
+seconds from `referenceTime`), `cr` (current role), and `ad` (all-day boolean).
+Both provider adapters send valid JSON with one compact task/event object per line in the model's
+user message. The enclosing HTTP JSON stays minified; it escapes those newlines inside the string.
+Output schemas, task IDs, confirmation payloads and authority checks retain their existing names.
 The default `max_items` is 250 total task/event rows, with tasks selected first in ID order and events
 using the remaining budget. Explicit configured values still apply. The existing byte budget can
 reduce the selected rows below 250, so this is a ceiling rather than a guaranteed task count.
