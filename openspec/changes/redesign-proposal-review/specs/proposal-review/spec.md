@@ -101,6 +101,17 @@ Temporary planning feedback SHALL bind to the displayed candidate and use existi
 - **WHEN** an accepted revision request produces no placement change
 - **THEN** the result SHALL distinguish request acceptance from observed effects and SHALL NOT claim an improvement
 
+#### Scenario: Source data changes before generating a revision
+- **WHEN** Todoist task fields, inventory or calendar availability change after the reviewed candidate
+- **THEN** a new revision SHALL fetch current task and calendar data and schedule against those inputs plus the confirmed temporary constraints
+- **AND** the earlier source fingerprint SHALL NOT veto generation; immutable snapshots SHALL remain available for comparison and exact-candidate application safety
+- **AND** task IDs, constraint values, reviewed range and expiry SHALL remain unchanged without another model interpretation
+
+#### Scenario: A confirmed feedback target disappears
+- **WHEN** a target task is absent, completed or no longer planning-eligible in the refreshed inventory
+- **THEN** generation SHALL identify the missing target, refuse without source writes and release the interpretation for replacement
+- **AND** a task with a similar title SHALL NOT inherit the constraint
+
 ### Requirement: Revision progress survives leaving review
 An accepted revision request SHALL receive a shared thread receipt with actual progress and either a linked successor or an explicit failure. Closing review SHALL NOT cancel or repeat accepted work. Duplicate submissions and restart recovery SHALL reuse the durable request and successor identity.
 
@@ -113,6 +124,11 @@ An accepted revision request SHALL receive a shared thread receipt with actual p
 - **THEN** the originating thread SHALL report actual accepted/running/result state and retain the reviewed candidate until a successor is confirmed published
 - **AND** the result SHALL provide a review entry point or an explicit failure without automatically reopening the popup
 - **AND** a later revision request SHALL remain possible; the flow SHALL NOT be limited to the prototype's three revisions
+
+#### Scenario: The reviewer remains in the popup during generation
+- **WHEN** Generate revision is queued and subsequently accepted
+- **THEN** the popup SHALL show queued and generating status followed by actual completion, refusal or pending recovery
+- **AND** completion SHALL offer explicit navigation to the successor without silently retargeting the old candidate
 
 ### Requirement: Interactive decisions never retarget a different candidate
 Every interactive decision SHALL bind to the displayed candidate, authorized actor and originating workspace/channel/thread. Approval SHALL explicitly name application and require confirmation of scope and unresolved risks. The system SHALL recheck current authority before execution and refuse stale or mismatched intents without retargeting them.

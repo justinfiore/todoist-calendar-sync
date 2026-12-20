@@ -959,8 +959,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (action in ['acknowledge', 'reject', 'approve', 'apply_safe'])
                 refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
         } catch (Throwable t) {
-            if (t instanceof IllegalArgumentException && t.message ==
-                'Temporary time constraints conflict with a protected current placement; no source fields changed') {
+            if (t instanceof IllegalArgumentException && (t.message ==
+                'Temporary time constraints conflict with a protected current placement; no source fields changed' ||
+                t.message?.startsWith('Feedback targets are no longer eligible or present: '))) {
                 withWriter('temporary_constraint_refusal') {
                     ConversationRecord current = conversations.find(event.channelId, event.threadTs)
                     if (sameProposal(current, conversation, 'ACTIVE') &&

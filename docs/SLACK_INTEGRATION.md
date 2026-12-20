@@ -236,9 +236,20 @@ unsupported, changed and expired requests fail closed. Shared receipts report ac
 publication or failure, and actual comparison effects, including no effect. Closing does not stop accepted
 work, and later revisions are not limited to the example's three candidates.
 
-AI successor plans retain a hash-covered source-task fingerprint. A later confirmation checks fresh
-source data against that fingerprint and applies only its newly confirmed temporary suggestions;
-it does not copy the predecessor's transformed tasks. A context-only successor restores source durations.
+Every new revision reads the latest eligible Todoist inventory and calendar events before scheduling.
+Edits, new tasks, removed tasks and changed availability do not invalidate the old candidate's feedback.
+AI confirmation preserves the reviewed task IDs, values, range and expiry, then revalidates those exact
+constraints against the refreshed inputs without another model call. A missing/completed/ineligible
+feedback target produces an explicit refusal and releases the interpretation for replacement; a similarly
+named task is never substituted. Confirmed temporary values override fresh source values only in the preview.
+Planning currently uses full task/project reads and bounded calendar reads, not incremental planning caches;
+background incremental sync cursors are separate and unchanged.
+
+AI successor plans retain a hash-covered source-task fingerprint for audit. Snapshots preserve review,
+comparison and exact-candidate application safety; the old fingerprint no longer blocks generation.
+Each new confirmation applies only its newly confirmed temporary suggestions to fresh source copies;
+a context-only successor restores current source durations. Recovery of an already saved successor
+reuses that exact snapshot even if source data subsequently changed; it does not generate a second candidate.
 Existing deterministic settings included in an AI confirmation are listed explicitly in its interpretation.
 Long interpretations and task reasons have their own bounded pages. An expired confirmation releases
 its pending interpretation without authorizing a revision; request a fresh interpretation to continue.

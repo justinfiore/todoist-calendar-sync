@@ -66,6 +66,16 @@ Use task/member identity plus change/interval identity for comparisons, not titl
 
 Store the actual reviewed range and predecessor/successor link with publication state. Normal replans currently use a rolling `now + horizon`; AI-confirmed replans can use a fixed reviewed range. Never label an expanded range as unchanged. Legacy candidates without a trustworthy range or predecessor get an explicit unavailable comparison, not inferred zero changes.
 
+### Refresh source inputs when generating revisions
+
+Justin's implementation follow-up permits ordinary Todoist and calendar changes between review and replan. Preserve the old snapshot as review/comparison evidence and retain exact-candidate application checks. Do not require fresh source inventory or calendar events to equal the old candidate's input fingerprint before generating a new candidate.
+
+Authenticate and validate the retained confirmed interpretation against its reviewed identity first. Fetch current eligible tasks and calendar events, preserve the task IDs, values, range and expiry, then revalidate the same constraints against a fresh input binding before existing confirmation and pure task-copy transformation. No second model call, source edit or application approval occurs. Missing/ineligible targets refuse explicitly and release the interpretation; renamed or similarly named tasks cannot redirect authority. A persisted successor wins on recovery even if provider data changed again, preventing a second generation for the same intent.
+
+The current planning gateways perform full Todoist task/project reads and bounded calendar reads. Their separate incremental lifecycle/projection cursors do not own a complete planning inventory. This follow-up uses the existing fresh reads rather than consuming those cursors or treating deltas as complete inventory; incremental planning caches remain unimplemented.
+
+While the popup remains open, Generate revision shows queued, generating and actual complete/refused/recovering states. Only successful publication offers explicit successor navigation. The shared thread remains durable when private view updates fail or the reviewer closes the popup.
+
 ### Keep Slack latency and authority boundaries separate
 
 Slack supports interactive payloads over [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode), so a panel does not require a public endpoint. [Modals](https://docs.slack.dev/surfaces/modals) require a user interaction's trigger within three seconds, allow at most three stacked views, and support race-checked view updates. Use one updated, paginated modal with native section/choice controls rather than pretending to embed HTML tabs or a drag calendar. Private modal content is not the shared discussion; accepted requests and outcomes go back to the bound proposal thread.

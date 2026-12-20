@@ -403,13 +403,15 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         Instant start = Instant.parse(pending.rangeStart.toString()), end = Instant.parse(pending.rangeEnd.toString())
         if (!end.isAfter(now) || start != plan.slots*.start.min() || end != plan.slots*.end.max())
             throw new IllegalArgumentException('reviewed planning range is no longer valid')
-        List<Task> inventory = normalizedInventory()
-        List<Task> source = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, conversation.overrides)
-        if (PlanningInputHash.taskSetHash(source) != ConfirmedOverrideApplier.sourceTaskSetHash(plan))
-            throw new IllegalArgumentException('source tasks changed; request fresh review')
-        List<CalendarEvent> events = calendarRead.fetchEvents(start, end)
-        def restored = new LlmSchemaValidator().restore(pending.canonicalJson?.toString(),
-            pending.correlationId?.toString(), plan, events, now)
+        if (PlanHash.compute(plan) != pending.planHash)
+            throw new IllegalArgumentException('reviewed candidate snapshot changed; request fresh review')
+        def validator = new LlmSchemaValidator()
+        // The signed pending intent binds the reviewed interpretation, not a veto on future source edits.
+        def reviewedRequest = new LlmRequest(correlationId: pending.correlationId.toString(),
+            suggestionType: 'temporary_planning_overrides', planId: plan.id, planVersion: plan.version,
+            planHash: pending.planHash.toString(), planningInputHash: pending.planningInputHash.toString(),
+            allowedTaskIds: plan.tasks*.id, planningRangeStart: start, planningRangeEnd: end, requestedAt: now)
+        def restored = validator.validate(reviewedRequest, pending.canonicalJson?.toString(), now)
         if (!restored.accepted || restored.bundle.contentHash != pending.contentHash ||
             restored.bundle.planningInputHash != pending.planningInputHash ||
             restored.bundle.suggestions*.suggestionId != pending.suggestionIds)
@@ -427,16 +429,28 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             validateCapture?.call()
             return retained
         }
+        List<Task> inventory = inPhase(RunDiagnostics.current(), 'todoist_input_read') { normalizedInventory() }
+        List<Task> source = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, conversation.overrides)
+        List<CalendarEvent> events = inPhase(RunDiagnostics.current(), 'calendar_input_read') { calendarRead.fetchEvents(start, end) }
+        Set<String> currentIds = source*.id as Set
+        List<String> missing = bundle.suggestions.collectMany { it.taskIds }.unique().findAll { !currentIds.contains(it) }
+        if (missing) throw new IllegalArgumentException('Feedback targets are no longer eligible or present: ' +
+            missing.join(', ') + '. Request a new interpretation; no task was substituted.')
+        Plan inputPlan = Plan.builder().id(plan.id).version(plan.version).createdAt(plan.createdAt)
+            .mode(plan.mode).tasks(source).slots(plan.slots).build()
+        def rebound = validator.rebindTemporaryOverrides(bundle, inputPlan, events, now)
+        if (!rebound.accepted) throw new IllegalArgumentException('confirmed constraints cannot be used with the latest inputs; request fresh review')
+        bundle = rebound.bundle
         def confirmation = new AiSuggestionConfirmationService(store,
             AiSuggestionConfirmationService.allowlist(integrationConfig.feedback.allowedActors))
         List<String> decisionIds = bundle.suggestions.collect { suggestion ->
-            String correlation = 'confirm-' + AiValues.sha256(pending.sourceEventId + '|' + suggestion.suggestionId).substring(0, 32)
-            def result = confirmation.decide(bundle, suggestion.suggestionId, plan, events, actor, correlation, 'CONFIRM', now)
+            String correlation = 'confirm-' + AiValues.sha256(pending.sourceEventId + '|' + suggestion.suggestionId + '|' + bundle.planningInputHash).substring(0, 32)
+            def result = confirmation.decide(bundle, suggestion.suggestionId, inputPlan, events, actor, correlation, 'CONFIRM', now)
             if (result.confirmed) return result.record.decisionId
             if (result.outcome == 'IDEMPOTENT_REPLAY') return result.record.priorDecisionId
             throw new IllegalArgumentException('exact AI decision was refused')
         }
-        List<Task> transformed = new ConfirmedOverrideApplier().apply(source, store, decisionIds, bundle, plan, events, start, end, now)
+        List<Task> transformed = new ConfirmedOverrideApplier().apply(source, store, decisionIds, bundle, inputPlan, events, start, end, now)
         List<PlanningExplanation> explanations = bundle.suggestions.collect { TemporaryPlanningOverride o ->
             PlanningExplanation.of('AI_CONFIRMED_TEMPORARY_OVERRIDE',
                 "Confirmed temporary ${o.overrideType}: ${o.value}", 'task', o.taskIds.join(','),

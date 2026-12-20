@@ -1112,41 +1112,82 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon?.close()
     }
 
-    def 'popup generation reports source drift without a successor or source writes'() {
+    def '#entry generation refreshes task inventory and calendar while preserving confirmed task identity'() {
         given:
         File state = Files.createTempDirectory('smartplanner-popup-drift-').toFile()
         def now = new AtomicReference<>(initial)
         List<Map> calls = [], modalResults = []
         def socket = reviewSocket(state, calls)
         socket.metaClass.reviewResult = { MessagingEvent event, Map result -> modalResults << result }
-        def parts = build(state, now, socket, validatedOverrides(now), null, null, new ManualScheduler())
+        List<Map> rows = ['t1', 't2', 't3'].collect { [id: it, content: 'Same title', labels: ['schedule'],
+            priority: 2, duration: [amount: 30, unit: 'minute']] }
+        TodoistReadGateway reader = { -> rows } as TodoistReadGateway
+        def parts = build(state, now, socket, validatedOverrides(now), reader, null, new ManualScheduler(), null,
+            [availability: [working_windows: [weekday: ['09:00-17:00']], calendars: [
+                [calendar: 'Planned', default_role: 'managed_output'], [calendar: 'Work', default_role: 'hard_blocker']]]])
         SmartPlannerDaemon daemon = parts[0]
         daemon.start()
         def first = daemon.runNow('daily')
         def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
         Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
-        daemon.handleEvent(new MessagingEvent(eventId: 'drift-preview', type: 'review_intent', actorId: 'U1',
+        daemon.handleEvent(entry == 'popup' ? new MessagingEvent(eventId: 'drift-preview', type: 'review_intent', actorId: 'U1',
             channelId: 'C123', threadTs: first.threadTs, text: 'Give Target report 45 minutes',
-            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']))
+            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']) :
+            new MessagingEvent(eventId: 'drift-preview', type: 'command', actorId: 'U1', channelId: 'C123',
+                messageTs: 'command.1', text: 'replan daily Give Target report 45 minutes'))
         Map pending = store.find('C123', first.threadTs).pendingConfirmation
-        parts[2].getTask('t1').duration.amount = 60
+        def original = parts[1].planStore.load(first.planId)
+        rows[0].putAll([content: 'Renamed target', description: 'Edited in Todoist', priority: 4,
+            due: [date: '2026-08-17'], deadline: [date: '2026-08-17'], duration: [amount: 60, unit: 'minute']])
+        rows[1].duration = [amount: 20, unit: 'minute']
+        rows.removeAll { it.id == 't3' }
+        rows << [id: 't4', content: 'Same title', labels: ['schedule'], priority: 3, duration: [amount: 25, unit: 'minute']]
+        def busy = CalendarEvent.builder().id('new-meeting').uid('new-meeting').title('New meeting')
+            .calendarName('Work').start(Instant.parse('2026-08-17T09:00:00Z'))
+            .end(Instant.parse('2026-08-17T10:00:00Z')).build()
+        parts[3].seed(busy)
 
         when:
-        daemon.handleEvent(new MessagingEvent(eventId: 'drift-generate', type: 'review_intent', actorId: 'U1',
+        def generate = entry == 'popup' ? new MessagingEvent(eventId: 'drift-generate', type: 'review_intent', actorId: 'U1',
             channelId: 'C123', threadTs: first.threadTs,
-            review: [reference: retained.reference, intent: 'generate', workspace: 'T1', confirmationHash: pending.contentHash]))
+            review: [reference: retained.reference, intent: 'generate', workspace: 'T1', confirmationHash: pending.contentHash]) :
+            new MessagingEvent(eventId: 'drift-generate', type: 'command', actorId: 'U1', channelId: 'C123',
+                messageTs: 'command.2', text: 'replan daily')
+        daemon.handleEvent(generate)
+        daemon.handleEvent(generate)
+        def revised = parts[1].planStore.load(store.find('C123', first.threadTs).planId)
 
         then:
-        modalResults.findAll { it.revisionPhase }*.revisionPhase == ['generating', 'refused']
-        modalResults.last().revisionMessage == 'Feedback failed safely: source tasks changed; request fresh review'
-        store.find('C123', first.threadTs).iteration == 1
-        parts[1].planStore.listPlanIds().size() == 1
+        entry != 'popup' || modalResults.findAll { it.revisionPhase }*.revisionPhase == ['generating', 'complete']
+        store.find('C123', first.threadTs).iteration == 2
+        parts[1].planStore.listPlanIds().size() == 2
+        revised.tasks*.id.toSet() == ['t1', 't2', 't4'].toSet()
+        def target = revised.tasks.find { it.id == 't1' }
+        target.content == 'Renamed target'
+        target.description == 'Edited in Todoist'
+        target.priority == 4
+        target.todoistDue.date == '2026-08-17'
+        target.deadlineDate.toString() == '2026-08-17'
+        target.nativeDuration.toMinutes() == 60
+        target.effectiveDuration.toMinutes() == 45
+        target.labels.contains('deep-focus')
+        revised.tasks.find { it.id == 't2' }.effectiveDuration.toMinutes() == 20
+        revised.tasks.find { it.id == 't4' }.effectiveDuration.toMinutes() == 25
+        revised.scheduledBlocks
+        revised.scheduledBlocks.every { !(it.start < busy.end && it.end > busy.start) }
+        original.scheduledBlocks.any { it.start < busy.end && it.end > busy.start }
+        PlanHash.compute(parts[1].planStore.load(original.id)) == PlanHash.compute(original)
+        rows[0].duration.amount == 60
+        rows[0].labels == ['schedule']
         parts[2].dueUpdates.empty
         parts[2].priorityUpdates.empty
         parts[3].upserts.empty
 
         cleanup:
         daemon?.close()
+
+        where:
+        entry << ['popup', 'slash']
     }
 
     def 'a protected-placement refusal releases confirmed feedback so a fresh interpretation remains possible'() {
@@ -1835,7 +1876,9 @@ class SmartPlannerDaemonSpec extends Specification {
         when:
         daemon.close()
         now.set(initial.plusSeconds(120))
-        parts = build(state, now, new InMemoryMessagingSurface(), provider)
+        def changedSource = new InMemoryTodoistGateway([[id: 't1', content: 'Changed after generation', labels: ['schedule'],
+            priority: 4, duration: [amount: 90, unit: 'minute']]])
+        parts = build(state, now, new InMemoryMessagingSurface(), provider, changedSource, changedSource)
         daemon = parts[0]
         daemon.start() // recovers the interrupted confirmation event
         new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
@@ -1849,6 +1892,7 @@ class SmartPlannerDaemonSpec extends Specification {
         resolved.resolvedAiConfirmation.successorPlanId == successor.id
         parts[1].planStore.listPlanIds().size() == 2
         parts[1].planStore.load(successor.id).createdAt == successor.createdAt
+        PlanHash.compute(parts[1].planStore.load(successor.id)) == PlanHash.compute(successor)
         parts[4].replies.count { it.text.contains('Revised proposal') } == 1
         parts[2].dueUpdates.empty
         parts[3].upserts.empty
@@ -1863,8 +1907,10 @@ class SmartPlannerDaemonSpec extends Specification {
         def now = new AtomicReference<>(initial)
         def source = new InMemoryTodoistGateway([[id: 't1', content: 'Target', labels: ['schedule'],
             priority: 2, duration: [amount: 30, unit: 'minute']]])
+        boolean targetDeleted = false
+        TodoistReadGateway reader = { -> targetDeleted ? [] : source.fetchTasks() } as TodoistReadGateway
         def provider = validatedOverrides(now)
-        def parts = build(state, now, new InMemoryMessagingSurface(), provider, source, source)
+        def parts = build(state, now, new InMemoryMessagingSurface(), provider, reader, source)
         SmartPlannerDaemon daemon = parts[0]
         daemon.start()
         def proposal = daemon.runNow('daily')
@@ -1880,19 +1926,14 @@ class SmartPlannerDaemonSpec extends Specification {
             case 'legacy pending map': pending = [action: 'replan', overrides: [exclude_task_ids: ['t1']]]; break
             case 'wrong thread binding': pending.threadTs = 'different-thread'; break
             case 'stale plan': pending.planHash = 'f' * 64; break
-            case 'source duration drift': source.getTask('t1').duration.amount = 60; break
-            case 'source description drift': source.getTask('t1').description = 'changed planning notes'; break
-            case 'calendar event drift':
-                parts[3].seed(CalendarEvent.builder().id('new-event').uid('new-event').title('New meeting')
-                    .calendarName('Planned').start(Instant.parse('2026-08-17T10:00:00Z'))
-                    .end(Instant.parse('2026-08-17T11:00:00Z')).build())
-                break
+            case 'feedback target no longer eligible': source.getTask('t1').labels = []; break
+            case 'deleted feedback target': targetDeleted = true; break
             case 'expired confirmation': now.set(initial.plusSeconds(901)); break
             case 'missing signing key': Files.delete(parts[5].decisionsDir.resolve('.ai-suggestion-signing-key')); break
             case 'corrupt signing key': Files.write(parts[5].decisionsDir.resolve('.ai-suggestion-signing-key'), new byte[32]); break
         }
         store.save(record.withPendingConfirmation(pending, now.get()))
-        parts = build(state, now, new InMemoryMessagingSurface(), provider, source, source,
+        parts = build(state, now, new InMemoryMessagingSurface(), provider, reader, source,
             null, null, [:], parts[3])
         daemon = parts[0]
         daemon.start()
@@ -1910,14 +1951,17 @@ class SmartPlannerDaemonSpec extends Specification {
         source.deadlineUpdates.empty
         parts[3].upserts.empty
         !Files.exists(parts[5].decisionsDir.resolve('ai-suggestion-decisions.json'))
+        !(fault in ['feedback target no longer eligible', 'deleted feedback target']) ||
+            (parts[4].replies.last().text.contains('no task was substituted') &&
+                store.find('C123', proposal.threadTs).pendingConfirmation.isEmpty())
 
         cleanup:
         daemon?.close()
 
         where:
         fault << ['tampered content', 'unknown suggestion', 'legacy pending map', 'wrong thread binding',
-            'stale plan', 'source duration drift', 'source description drift', 'expired confirmation',
-            'missing signing key', 'corrupt signing key', 'unauthorized actor', 'calendar event drift']
+            'stale plan', 'feedback target no longer eligible', 'deleted feedback target', 'expired confirmation',
+            'missing signing key', 'corrupt signing key', 'unauthorized actor']
     }
 
     def 'AI #result overrides never become an actionable pending confirmation'() {
