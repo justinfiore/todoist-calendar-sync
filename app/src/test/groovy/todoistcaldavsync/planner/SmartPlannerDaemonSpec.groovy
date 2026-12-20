@@ -969,6 +969,10 @@ class SmartPlannerDaemonSpec extends Specification {
         expect:
         calls.find { it.method == 'chat.postMessage' }.payload.text.contains('Nothing applied')
         calls.find { it.method == 'chat.postMessage' }.payload.text.length() < 1500
+        calls.findAll { it.method == 'chat.postMessage' && it.payload.thread_ts == first.threadTs }
+            .take(4)*.payload*.text == ['Plan ID:', first.planId,
+                'Copy the next message to request a revision. This command targets the latest active proposal for this planning run, not the plan ID above.',
+                "${parts[5].slack.command ?: '/smartplanner'} replan daily"]
 
         when: 'explicitly re-confirm the temporary duration and context for each successor, including a fourth revision'
         (1..3).each { int n ->

@@ -1181,6 +1181,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             if (existing == null) conversations.save(record)
         }
+        publishCopyablePlanReference(record)
         runtimeStatus[name] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
             proposalId: proposal.id, threadTs: published.threadTs,
             nextRunAt: run.interval ? clock.get().plus(run.interval as Duration).toString() : null]
@@ -1423,9 +1424,24 @@ final class SmartPlannerDaemon implements AutoCloseable {
             }
             !obsolete && (existing == null || existing.status == 'ACTIVE')
         }
-        if (activated) runtimeStatus[record.runName] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
-            proposalId: record.proposalId, threadTs: record.threadTs]
+        if (activated) {
+            publishCopyablePlanReference(record)
+            runtimeStatus[record.runName] = [state: 'WAITING_FOR_FEEDBACK', completedAt: clock.get().toString(),
+                proposalId: record.proposalId, threadTs: record.threadTs]
+        }
         true
+    }
+
+    private void publishCopyablePlanReference(ConversationRecord record) {
+        if (!(surface instanceof SlackSocketModeMessagingSurface)) return
+        String key = "plan-reference:${record.channelId}:${record.threadTs}"
+        safeReply(record.channelId, record.threadTs, 'Plan ID:', "${key}:label")
+        safeReply(record.channelId, record.threadTs, record.planId, "${key}:id")
+        safeReply(record.channelId, record.threadTs,
+            'Copy the next message to request a revision. This command targets the latest active proposal for this planning run, not the plan ID above.',
+            "${key}:command-label")
+        safeReply(record.channelId, record.threadTs,
+            "${config.slack.command ?: '/smartplanner'} replan ${record.runName}", "${key}:command")
     }
 
     private long proposalRetryDelay(int failures) {
