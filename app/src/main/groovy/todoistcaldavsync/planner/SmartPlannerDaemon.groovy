@@ -963,9 +963,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (action in ['acknowledge', 'reject', 'approve', 'apply_safe'])
                 refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
         } catch (Throwable t) {
-            if (t instanceof IllegalArgumentException && (t.message ==
-                'Temporary time constraints conflict with a protected current placement; no source fields changed' ||
-                t.message?.startsWith('Feedback targets are no longer eligible or present: '))) {
+            if (t instanceof IllegalArgumentException &&
+                t.message?.startsWith('Feedback targets are no longer eligible or present: ')) {
                 withWriter('temporary_constraint_refusal') {
                     ConversationRecord current = conversations.find(event.channelId, event.threadTs)
                     if (sameProposal(current, conversation, 'ACTIVE') &&
@@ -1226,7 +1225,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
         Map comparison = retained ? resolveReview(retained.reference.toString(), event.actorId, next.channelId, next.threadTs)?.comparison as Map : null
         String observed = comparison?.available ? (comparison.entries ? "${comparison.entries.size()} comparison entries; inspect placement/risk effects and range-only context separately." :
             'Request accepted; no placement or risk inventory changed.') : 'Comparison unavailable; inspect the new candidate.'
-        String result = "Revision ${next.iteration} published. ${observed} ${(next.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks. Nothing applied. Review the exact successor above."
+        int conflicts = (work.message?.metadata?.reviewFacts?.feedbackConflicts ?: []).size()
+        String conflictNotice = conflicts ? " Feedback not satisfied for ${conflicts} protected ${conflicts == 1 ? 'task' : 'tasks'}; inspect Feedback not satisfied." : ''
+        String result = "Revision ${next.iteration} published. ${observed}${conflictNotice} ${(next.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks. Nothing applied. Review the exact successor above."
         conversations.reviewWork(event.eventId, [state: 'COMPLETE', result: result])
         reviewReceipt(event, result, "review-result:${event.eventId}", 'complete')
         refreshReviewRoot(next)

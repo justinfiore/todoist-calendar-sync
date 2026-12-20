@@ -1199,11 +1199,12 @@ class SmartPlannerDaemonSpec extends Specification {
         entry << ['popup', 'slash']
     }
 
-    def 'a protected-placement refusal releases confirmed feedback so a fresh interpretation remains possible'() {
+    def 'protected feedback publishes a successor without reinterpreting and allows fresh feedback'() {
         given:
         File state = Files.createTempDirectory('smartplanner-protected-time-').toFile()
         def now = new AtomicReference<>(Instant.parse('2026-08-17T08:00:00Z'))
-        def parts = build(state, now, new InMemoryMessagingSurface(), validatedOverrides(now, [], { rows ->
+        List<String> requestedTypes = []
+        def parts = build(state, now, new InMemoryMessagingSurface(), validatedOverrides(now, requestedTypes, { rows ->
             [rows[0] + [overrideType: 'not_before', value: '2026-08-17T11:00:00Z']]
         }), null, null, new ManualScheduler())
         SmartPlannerDaemon daemon = parts[0]
@@ -1217,17 +1218,35 @@ class SmartPlannerDaemonSpec extends Specification {
 
         when:
         command('preview-protected', 'Defer until 11 today')
+        def pending = store.find('C123', first.threadTs).pendingConfirmation
+        daemon.close()
+        def resumed = build(state, now, parts[4], { a, b, c, d -> throw new AssertionError('Generation must not call AI again') },
+            parts[2], parts[2], new ManualScheduler(), null, [:], parts[3])
+        daemon = resumed[0]
+        daemon.start()
         command('confirm-protected', '')
+        command('confirm-protected', '')
+        def revised = store.find('C123', first.threadTs)
+        def successor = resumed[1].planStore.load(revised.planId)
 
         then:
-        store.find('C123', first.threadTs).pendingConfirmation.isEmpty()
-        store.find('C123', first.threadTs).iteration == 1
-        parts[1].planStore.listPlanIds() == [first.planId]
-        parts[4].replies.any { it.text.contains('conflict with a protected current placement') }
+        requestedTypes == ['temporary_planning_overrides']
+        pending.canonicalJson.contains('2026-08-17T11:00:00Z')
+        revised.pendingConfirmation.isEmpty()
+        revised.iteration == 2
+        resumed[1].planStore.listPlanIds().size() == 2
+        successor.scheduledBlocks*.start == [Instant.parse('2026-08-17T09:00:00Z')]
+        successor.explanations.find { it.code == 'TEMPORARY_FEEDBACK_PROTECTED_PLACEMENT' }.details.constraints == [not_before: '2026-08-17T11:00:00Z']
+        parts[4].replies.any { it.text.contains('Temporary feedback not satisfied') && it.text.contains('Write report') }
+        !parts[4].replies.any { it.text.contains('Feedback failed safely') }
         parts[2].dueUpdates.empty
         parts[3].upserts.empty
 
         when:
+        daemon.close()
+        daemon = build(state, now, parts[4], validatedOverrides(now), parts[2], parts[2],
+            new ManualScheduler(), null, [:], parts[3])[0]
+        daemon.start()
         command('fresh-preview', 'Try another interpretation')
 
         then:

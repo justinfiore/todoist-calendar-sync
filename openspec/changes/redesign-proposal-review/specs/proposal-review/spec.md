@@ -112,6 +112,13 @@ Temporary planning feedback SHALL bind to the displayed candidate and use existi
 - **THEN** generation SHALL identify the missing target, refuse without source writes and release the interpretation for replacement
 - **AND** a task with a similar title SHALL NOT inherit the constraint
 
+#### Scenario: Confirmed time feedback conflicts with a protected placement
+- **WHEN** a confirmed temporary time constraint conflicts with a placement retained by existing freeze, manual-move or group protection
+- **THEN** revision generation SHALL retain that placement and continue planning other work without another model interpretation
+- **AND** the successor, shared result and native review SHALL identify feedback that was not satisfied, including the affected task, retained interval and protection reason
+- **AND** each affected task SHALL emit a structured warning identifying the candidate, task, retained interval, protection and constraint values without task titles or raw feedback/model text
+- **AND** application authority and existing placement protections SHALL remain unchanged
+
 ### Requirement: Revision progress survives leaving review
 An accepted revision request SHALL receive a shared thread receipt with actual progress and either a linked successor or an explicit failure. Closing review SHALL NOT cancel or repeat accepted work. Duplicate submissions and restart recovery SHALL reuse the durable request and successor identity.
 

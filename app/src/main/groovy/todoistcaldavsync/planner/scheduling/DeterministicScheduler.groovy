@@ -142,16 +142,6 @@ class DeterministicScheduler {
         Instant approvalHorizon = clock + config.stability.requireApprovalForMoveWithin
         boolean weatherOn = weatherEvaluator.isEnabled()
 
-        previousByTask.each { id, prev ->
-            boolean inFreeze = !config.stability.freezeWithin.isZero() &&
-                !prev.start.isBefore(clock) && !prev.start.isAfter(freezeUntil)
-            boolean protectedPlacement = prev.frozen || inFreeze ||
-                (manualIds.contains(id) && config.stability.keepManualMoves)
-            if (protectedPlacement && prev.start.isBefore(rangeEnd) && prev.end.isAfter(rangeStart) &&
-                !timeConstraints.allows(id, prev.start, prev.end))
-                throw new IllegalArgumentException('Temporary time constraints conflict with a protected current placement; no source fields changed')
-        }
-
         // Preserve multi-task frozen/manual focus blocks as whole units first
         Set<String> preservedFocusBlockIds = new HashSet<>()
         previousPlan?.scheduledBlocks?.each { prevBlock ->
@@ -176,8 +166,7 @@ class DeterministicScheduler {
             Instant bEnd = members.collect { it.end }.max()
             boolean deadlinesOk = prevBlock.taskIds.every { tid ->
                 Task t = taskById[tid]
-                (constraintDeadline(t) == null || !previousByTask[tid].end.isAfter(constraintDeadline(t))) &&
-                    timeConstraints.allows(tid, previousByTask[tid].start, previousByTask[tid].end)
+                constraintDeadline(t) == null || !previousByTask[tid].end.isAfter(constraintDeadline(t))
             }
             if (!deadlinesOk) {
                 return
@@ -233,6 +222,8 @@ class DeterministicScheduler {
             prevBlock.taskIds.each { tid ->
                 scheduledTaskIds.add(tid)
                 def p = previousByTask[tid]
+                def conflict = timeConstraints.retainedConflict(taskById[tid], p.start, p.end, block.reason)
+                if (conflict) explanations << conflict
                 changes << PlanChange.builder()
                     .id("chg-keep-${tid}")
                     .type('keep')
@@ -241,7 +232,7 @@ class DeterministicScheduler {
                     .previousEnd(p.end)
                     .newStart(p.start)
                     .newEnd(p.end)
-                    .reason(block.reason)
+                    .reason(conflict?.message ?: block.reason)
                     .metadata([focusBlockId: block.id])
                     .build()
             }
@@ -275,8 +266,7 @@ class DeterministicScheduler {
                     }
                 }
                 if (canOccupy(remaining, occupied, prev.start, prev.end, bufferMinutes, rangeStart, rangeEnd) &&
-                    (constraintDeadline(task) == null || !prev.end.isAfter(constraintDeadline(task))) &&
-                    timeConstraints.allows(task.id, prev.start, prev.end)) {
+                    (constraintDeadline(task) == null || !prev.end.isAfter(constraintDeadline(task)))) {
                     occupy(remaining, occupied, prev.start, prev.end, bufferMinutes, rangeStart, rangeEnd)
                     boolean frozen = inFreeze || prevFrozen
                     List<MemberInterval> singles = [new MemberInterval(task.id, prev.start, prev.end)]
@@ -291,6 +281,11 @@ class DeterministicScheduler {
                     } else {
                         stability = 'freeze'
                         reason = 'Preserved frozen near-term placement'
+                    }
+                    def conflict = timeConstraints.retainedConflict(task, prev.start, prev.end, reason)
+                    if (conflict) {
+                        explanations << conflict
+                        reason = conflict.message
                     }
                     Map meta = [source: 'previous', stability: stability]
                     if (priorWeather != null && priorWeather.result != WeatherEvaluation.RESULT_NOT_APPLICABLE) {

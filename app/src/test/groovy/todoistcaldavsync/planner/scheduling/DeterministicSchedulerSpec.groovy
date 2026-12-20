@@ -3,6 +3,7 @@ package todoistcaldavsync.planner.scheduling
 import spock.lang.Specification
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.Plan
+import todoistcaldavsync.planner.domain.MemberInterval
 import todoistcaldavsync.planner.domain.ScheduledBlock
 import todoistcaldavsync.planner.domain.Task
 import todoistcaldavsync.planner.domain.TimeSlot
@@ -176,29 +177,46 @@ class DeterministicSchedulerSpec extends Specification {
         result.slots*.end.max() <= dayEnd
     }
 
-    def 'temporary date requests cannot move a #kind protected placement'() {
+    def 'temporary date requests retain a #kind protected placement and continue other work (grouped #grouped)'() {
         given:
         def cfg = baseConfig()
         def owner = task(id: 'protected')
-        def home = slot('09:00', '09:30')
-        def previous = Plan.builder().id('previous').tasks([owner]).scheduledBlocks([
-            ScheduledBlock.builder().id('home').taskIds([owner.id]).title('Protected')
+        def sibling = task(id: 'sibling', minutes: 20)
+        def control = task(id: 'control')
+        def home = slot('09:00', grouped ? '09:50' : '09:30')
+        List members = [new MemberInterval(owner.id, home.start, home.start.plusSeconds(1800))]
+        if (grouped) members << new MemberInterval(sibling.id, home.start.plusSeconds(1800), home.end)
+        List candidates = grouped ? [owner, sibling, control] : [owner, control]
+        def previous = Plan.builder().id('previous').tasks(candidates).scheduledBlocks([
+            ScheduledBlock.builder().id('home').taskIds(members*.taskId).memberIntervals(members).focusBlock(grouped).title('Protected')
                 .start(home.start).end(home.end).frozen(kind == 'frozen')
                 .manualOverride(kind == 'manual').build()]).build()
-        Map bounds = [protected: [not_before: '2026-08-06T15:00:00Z']]
+        Map bounds = [protected: [not_before: '2026-08-06T15:00:00Z'],
+            control: [daily_window: '11:00-12:00']]
 
         when:
-        new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), bounds)
-            .propose([owner], fullDaySlots(), dayStart, dayEnd,
+        def result = new DeterministicScheduler(cfg, new WeatherEvaluator(cfg), bounds)
+            .propose(candidates, fullDaySlots(), dayStart, dayEnd,
                 kind == 'freeze-window' ? now : now.minusSeconds(3L * 86400), previous)
 
         then:
-        def error = thrown(IllegalArgumentException)
-        error.message.contains('conflict with a protected current placement')
+        result.unscheduled.empty
+        result.scheduledBlocks.find { owner.id in it.taskIds }.memberIntervals*.toMap() == members*.toMap()
+        result.scheduledBlocks.find { control.id in it.taskIds }.start == Instant.parse('2026-08-06T15:00:00Z')
+        result.explanations.findAll { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }*.subjectId == [owner.id]
+        result.explanations.find { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }.details.constraints == bounds.protected
+        result.changes.find { it.taskId == owner.id }.type == 'keep'
+        result.changes.find { it.taskId == owner.id }.reason.contains('Temporary feedback not satisfied')
         previous.scheduledBlocks[0].start == home.start
 
         where:
-        kind << ['frozen', 'manual', 'freeze-window']
+        kind            | grouped
+        'frozen'        | false
+        'manual'        | false
+        'freeze-window' | false
+        'frozen'        | true
+        'manual'        | true
+        'freeze-window' | true
     }
 
     def "scheduled block uses native or legacy duration from parsed configuration"() {

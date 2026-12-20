@@ -1,5 +1,8 @@
 package todoistcaldavsync.planner.scheduling
 
+import todoistcaldavsync.planner.domain.PlanningExplanation
+import todoistcaldavsync.planner.domain.Task
+
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalTime
@@ -7,6 +10,7 @@ import java.time.ZoneId
 
 /** Candidate-local hard placement bounds, never source due dates or Deadline edits. */
 final class TaskTimeConstraints {
+    static final String PROTECTED_CONFLICT = 'TEMPORARY_FEEDBACK_PROTECTED_PLACEMENT'
     final Map<String, Map> byTask
     final ZoneId zone
 
@@ -47,6 +51,24 @@ final class TaskTimeConstraints {
             if (start.isBefore(from) || end.isAfter(until)) return false
         }
         true
+    }
+
+    /** A retained placement is an explicit exception, never evidence that the feedback was satisfied. */
+    PlanningExplanation retainedConflict(Task task, Instant start, Instant end, String protection) {
+        if (allows(task.id, start, end)) return null
+        Map bounds = byTask[task.id]
+        String requested = bounds.collect { type, value ->
+            switch (type) {
+                case 'not_before': return "earliest start ${value}"
+                case 'not_after': return "finish by ${value}"
+                case 'daily_window': return "daily window ${value.toString().replace('-', ' to ')}"
+            }
+        }.join('; ')
+        PlanningExplanation.of(PROTECTED_CONFLICT,
+            "Kept protected placement for ${task.content} (${task.id}) at ${start} to ${end} (${zone.id}): ${protection}. " +
+                "Temporary feedback not satisfied: ${requested}. No source fields changed.",
+            'task', task.id, [start: start.toString(), end: end.toString(), timezone: zone.id,
+                protection: protection, constraints: bounds])
     }
 
     /** Include constraint boundaries; checking only the free slot's start can miss a feasible interior. */

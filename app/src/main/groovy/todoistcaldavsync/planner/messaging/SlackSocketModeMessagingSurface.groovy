@@ -282,7 +282,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             int index = Integer.parseInt(name.substring(5))
             if (index < 0 || index >= (state.visible ?: []).size()) return
             state.putAll([entry: state.visible[index], screen: 'detail', detailPage: 0])
-        } else if (name == 'risks') state.putAll([section: 'risks', page: 0, screen: 'plan'])
+        } else if (name in ['risks', 'feedback_conflicts']) state.putAll([section: name, page: 0, screen: 'plan'])
         else if (name == 'unchanged') { state.includeUnchanged = !state.includeUnchanged; state.page = 0 }
         else if (name == 'back') state.screen = 'plan'
         else if (name == 'confirm_apply') state.screen = 'apply'

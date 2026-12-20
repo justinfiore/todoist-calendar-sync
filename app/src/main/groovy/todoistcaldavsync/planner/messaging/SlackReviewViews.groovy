@@ -14,7 +14,8 @@ import java.time.format.DateTimeParseException
 /** Native Block Kit presentation. All state and authority stay on the server. */
 final class SlackReviewViews {
     static final int PAGE_SIZE = 4
-    static final Map SECTIONS = [changes: 'Changes', risks: 'Deadline risks', agenda: 'By day', comparison: 'Since last revision']
+    static final Map SECTIONS = [changes: 'Changes', risks: 'Deadline risks', agenda: 'By day', comparison: 'Since last revision',
+        feedback_conflicts: 'Feedback not satisfied']
 
     static Message brief(Message message, String reference, String status = 'ACTIVE') {
         Map f = message.metadata.reviewFacts as Map
@@ -25,6 +26,8 @@ final class SlackReviewViews {
             "${f.risks.size()} unresolved Deadline risks · ${f.unchangedCount} unchanged placements",
             "Full text: reply `details ${message.proposalId} ${message.planHash.take(12)}` in this thread."
         ])]
+        if (f.feedbackConflicts) sections << MessageSections.text(null,
+            ["Feedback not satisfied for ${f.feedbackConflicts.size()} protected ${f.feedbackConflicts.size() == 1 ? 'task' : 'tasks'}. Inspect Feedback not satisfied in review."])
         Map copy = message.toMap()
         copy.body = MessageSections.plainText(sections)
         copy.metadata = new LinkedHashMap(message.metadata) + [(MessageSections.KEY): sections,
@@ -48,6 +51,10 @@ final class SlackReviewViews {
             "*${f.changeCount} changes · ${f.safeCount} apply-safe eligible change records*\n" +
             "*${f.risks.size()} unresolved Deadline risks* · ${f.unchangedCount} unchanged placements")
         blocks << section("Candidate: `${escape(m.proposalId)}` · `${m.planHash.take(12)}`")
+        if (f.feedbackConflicts) {
+            blocks << section("*⚠️ Feedback not satisfied for ${f.feedbackConflicts.size()} protected ${f.feedbackConflicts.size() == 1 ? 'task' : 'tasks'}*\nProtected placements were kept. Other planning continued; accepting feedback does not mean every request could be fulfilled.")
+            blocks << actions([button('Inspect feedback conflicts', 'feedback_conflicts')])
+        }
         if (review.previousProposalId && !review.comparison?.available)
             blocks << section('Comparison unavailable: trustworthy predecessor or reviewed range is missing. Changes uses the calendar baseline.')
         blocks << actions([button('Inspect remaining risks', 'risks'), button('Full text in thread', 'details')])
@@ -122,6 +129,9 @@ final class SlackReviewViews {
                         'Reviewed range unchanged. Request acceptance alone does not establish improvement.') :
                     'Comparison unavailable: trustworthy predecessor or reviewed range is missing.')
                 entries = c.entries ?: []
+            } else if (selected == 'feedback_conflicts') {
+                blocks << section('*Feedback not satisfied*\nThese tasks stayed in protected placements. Their conflicting temporary time requests were not fulfilled. No source fields changed.')
+                entries = f.feedbackConflicts ?: []
             } else if (selected == 'risks') {
                 blocks << section('*Deadline risks need a decision*\nThese warnings describe this proposal, not proof that no feasible schedule exists.\n' +
                     '*Source-edit authority:* explicit numbered thread replies can change native Todoist Deadline or priority immediately after validation. ' +
@@ -229,7 +239,7 @@ final class SlackReviewViews {
             "Timezone: ${zone}.\n\nConfirmation expires: ${formatTime(pending.expiresAt, zone)}.\n\n" +
             'These overrides apply only to the next candidate; source durations, labels, dates, Deadline and priority stay unchanged.\n' +
             'Date bounds outside this range leave tasks unscheduled here; they do not extend the range.\n' +
-            'Protected placements cannot be moved by temporary feedback. A conflicting request can be refused without creating a revision.'
+            'Protected placements cannot be moved by temporary feedback. The revision keeps them in place and explains any feedback it could not satisfy.'
     }
     static String summary(Map row, String zone) {
         "${row.number ? row.number.toString() + '. ' : ''}${link(row)}${row.unchanged ? ' · Unchanged context' : ''}\n" +

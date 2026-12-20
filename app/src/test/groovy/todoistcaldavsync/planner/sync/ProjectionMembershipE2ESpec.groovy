@@ -777,12 +777,19 @@ class ProjectionMembershipE2ESpec extends Specification {
         JsonOutput.toJson(tasks) != unchanged
     }
 
-    def 'confirmed temporal feedback cannot move a retained routed group or edit its source dates'() {
+    def 'confirmed #overrideType feedback retains protected routed members and logs the exception while planning continues'() {
         given:
         Map root = runtimeRoot()
         root.planner.stability = [freeze_within: 'P1D']
+        root.planner.availability.working_windows.weekday = ['00:00-23:59']
         root.planner.ai = [enabled: true, provider: 'fixture', model: 'fixture-model']
         root.planner.integration.feedback = [allowed_actors: ['U1']]
+        long offset = 0
+        tasks.values().each { task ->
+            task.due.date = Instant.parse(placementStart).plusSeconds(offset * 60).toString()
+            offset += task.duration.amount
+        }
+        initializeSource()
         Instant start = Instant.parse('2026-11-24T00:00:00Z'), end = start.plusSeconds(86400)
         def app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
             ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar, { start })
@@ -793,7 +800,7 @@ class ProjectionMembershipE2ESpec extends Specification {
             planningInputHash: PlanningInputHash.compute(first, inputs), allowedTaskIds: first.tasks*.id,
             planningRangeStart: first.slots*.start.min(), planningRangeEnd: first.slots*.end.max(), requestedAt: start)
         Map row = [suggestionId: 'delay-b', planId: first.id, planVersion: first.version, planHash: req.planHash,
-            planningInputHash: req.planningInputHash, taskIds: ['b'], overrideType: 'not_before', value: '2026-11-25T09:00:00Z',
+            planningInputHash: req.planningInputHash, taskIds: ['b'], overrideType: overrideType, value: bound,
             rangeStart: req.planningRangeStart.toString(), rangeEnd: req.planningRangeEnd.toString(),
             expiresAt: end.toString(), confidence: 0.9, rationale: 'Proposed one day deferral']
         def validated = new LlmSchemaValidator().validate(req, JsonOutput.toJson([schemaVersion: 1,
@@ -804,19 +811,47 @@ class ProjectionMembershipE2ESpec extends Specification {
             iteration: 1, createdAt: start, updatedAt: start, status: 'ACTIVE')
         conversation = conversation.withPendingConfirmation(app.prepareAiPending(validated.bundle, conversation, 'preview-time'), start)
         conversation = conversation.withPendingConfirmation(app.confirmAiIntent(conversation, 'U1'), start)
+        tasks.d = tasks.a + [id: 'd', content: 'Unprotected control', due: null]
         String beforeTasks = JsonOutput.toJson(tasks), beforeEvents = JsonOutput.toJson(events)
+        def logBytes = new ByteArrayOutputStream()
+        def logHandler = new java.util.logging.StreamHandler(logBytes, new java.util.logging.SimpleFormatter())
+        def logger = java.util.logging.Logger.getLogger(ProductionPlannerOrchestrator.name)
+        logger.addHandler(logHandler)
 
         when:
-        app.previewConfirmedAi(conversation, 'U1')
+        Plan revised = app.previewConfirmedAi(conversation, 'U1')
+        Plan loaded = app.planStore.load(revised.id)
+        logHandler.flush()
+        def message = new todoistcaldavsync.planner.messaging.MessageRenderer(ZoneId.of('UTC'), 'C123')
+            .renderProposal(loaded, start, 'daily', java.time.Duration.ofDays(1), null, 2)
 
         then:
-        def refused = thrown(IllegalArgumentException)
-        refused.message.contains('conflict with a protected current placement')
-        app.planStore.listPlanIds() == [first.id]
+        app.planStore.listPlanIds().size() == 2
+        originals.every { original -> loaded.scheduledBlocks.find { original.id in it.taskIds }.intervalFor(original.id).start == original.dueTime }
+        loaded.scheduledBlocks.any { 'd' in it.taskIds }
+        loaded.explanations.findAll { it.code == 'TEMPORARY_FEEDBACK_PROTECTED_PLACEMENT' }*.subjectId == ['b']
+        loaded.explanations.find { it.code == 'TEMPORARY_FEEDBACK_PROTECTED_PLACEMENT' }.details.constraints == [(overrideType): bound]
+        message.body.contains('Temporary feedback not satisfied')
+        message.metadata.reviewFacts.feedbackConflicts*.taskId == ['b']
+        logBytes.toString('UTF-8').contains('temporary_feedback_not_satisfied')
+        logBytes.toString('UTF-8').contains('"taskId":"b"')
+        logBytes.toString('UTF-8').contains('"protection":"automatic freeze window (PT24H)"')
+        logBytes.toString('UTF-8').contains('"planId":"' + loaded.id + '"')
+        !logBytes.toString('UTF-8').contains('Human note')
+        !logBytes.toString('UTF-8').contains('Task b')
         mutations.isEmpty()
         taskWrites.isEmpty()
         JsonOutput.toJson(tasks) == beforeTasks
         JsonOutput.toJson(events) == beforeEvents
+
+        cleanup:
+        logger?.removeHandler(logHandler)
+        logHandler?.close()
+
+        where:
+        overrideType   | bound                  | placementStart
+        'not_before'   | '2026-11-25T09:00:00Z' | '2026-11-24T09:00:00Z'
+        'daily_window' | '08:00-18:00'          | '2026-11-24T21:00:00Z'
     }
 
     def 'planning E2E replaces only eligible projections and keeps appointments plus manual tasks occupied'() {

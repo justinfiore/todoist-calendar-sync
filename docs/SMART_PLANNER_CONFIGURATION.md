@@ -321,6 +321,16 @@ context; sync itself never invents focus groups or work times. A mixed group wit
 is retained whole, not partly moved. Missing required calendars or disagreeing membership/schedules
 withhold planning rather than treating unavailable time as free.
 
+Temporary feedback cannot override these protections. If a confirmed time request conflicts with a
+retained placement, revision generation keeps that placement, continues planning other work, and
+records the task, protected interval, protection reason and unfulfilled request. The shared brief and
+native review expose **Feedback not satisfied**, separate from Deadline risks. Each affected task
+also emits a `smartplanner temporary_feedback_not_satisfied` warning with candidate/task IDs,
+interval, timezone, protection and constraint values, without task titles or raw feedback/model text.
+Generation reuses the exact persisted, validated feedback confirmed in preview and rebinds it to
+fresh provider inputs deterministically; it does not ask the LLM to reinterpret it. Application still
+requires review of the exact successor and fresh source-snapshot checks.
+
 Every routed proposal stores and hashes its original Due, native/resolved duration, occurrence,
 routing fingerprint and current resource/membership snapshots separately from proposed intervals.
 An exact approval authorizes those proposed intervals only while the source remains unchanged.

@@ -10,6 +10,7 @@ import todoistcaldavsync.planner.domain.Task
 import todoistcaldavsync.planner.domain.UnscheduledTask
 import todoistcaldavsync.planner.recurrence.LifecycleSupport
 import todoistcaldavsync.planner.scheduling.DeadlinePolicy
+import todoistcaldavsync.planner.scheduling.TaskTimeConstraints
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -303,6 +304,11 @@ class MessageRenderer {
         [revision: revision, rangeStart: start.toString(), rangeEnd: horizon == null ? null : start.plus(horizon).toString(),
          zone: zone.id, changeCount: changes.size(), safeCount: changes.count { it.safe },
          unchangedCount: unchanged.size(), changes: changes, agenda: agenda,
+         feedbackConflicts: plan.explanations.findAll { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }.collect { ex ->
+             [taskId: ex.subjectId, title: tasks[ex.subjectId]?.content ?: ex.subjectId,
+              url: taskSpan(ex.subjectId, '')?.url, type: 'Kept protected placement; feedback not satisfied',
+              start: ex.details.start, end: ex.details.end, reason: ex.message]
+         },
          risks: risks?.rows?.collect { it.toMap(zone) } ?: []]
     }
 
@@ -617,7 +623,8 @@ class MessageRenderer {
         plan.explanations?.each { ex ->
             if (ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('weather') ||
                 ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('capacity') ||
-                ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('risk')) {
+                ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('risk') ||
+                ex.code == TaskTimeConstraints.PROTECTED_CONFLICT) {
                 notes << "- [${ex.code}] ${ex.message}".toString()
             }
         }

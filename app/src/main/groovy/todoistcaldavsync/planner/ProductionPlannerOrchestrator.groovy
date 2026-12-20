@@ -33,6 +33,7 @@ import todoistcaldavsync.planner.recurrence.TodoistItemsPoller
 import todoistcaldavsync.planner.scheduling.AvailabilityCalculator
 import todoistcaldavsync.planner.scheduling.DeterministicScheduler
 import todoistcaldavsync.planner.scheduling.PlanDiffFormatter
+import todoistcaldavsync.planner.scheduling.TaskTimeConstraints
 import todoistcaldavsync.planner.state.*
 import todoistcaldavsync.planner.sync.RoutedPlanningInputs
 import todoistcaldavsync.planner.sync.RoutedSyncCycle
@@ -48,6 +49,7 @@ import java.util.function.Supplier
  * Deterministic planning remains separate from all mutation authority.
  */
 final class ProductionPlannerOrchestrator implements AutoCloseable {
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(ProductionPlannerOrchestrator.name)
     final PlannerConfig plannerConfig
     final ProductionIntegrationConfig integrationConfig
     final PlanStore planStore
@@ -300,11 +302,19 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                 throw inconsistent
             }
             Set<String> retained = routed.retained.collectMany { it.taskIds } as Set
-            def bounds = new todoistcaldavsync.planner.scheduling.TaskTimeConstraints(timeConstraints, plannerConfig.timezone)
-            if (routed.retained.any { block -> block.taskIds.any { id ->
-                def member = block.intervalFor(id)
-                !bounds.allows(id, member.start, member.end)
-            } }) throw new IllegalArgumentException('Temporary time constraints conflict with a protected current placement; no source fields changed')
+            def bounds = new TaskTimeConstraints(timeConstraints, plannerConfig.timezone)
+            routed.retained.each { ScheduledBlock block ->
+                String protection = block.taskIds.any { frozen.contains(it) } ? 'explicit task freeze' :
+                    block.manualOverride && plannerConfig.stability.keepManualMoves ? 'preserved manual move' :
+                    !plannerConfig.stability.freezeWithin.isZero() && !block.start.isBefore(now) &&
+                        !block.start.isAfter(now.plus(plannerConfig.stability.freezeWithin)) ?
+                            "automatic freeze window (${plannerConfig.stability.freezeWithin})" : 'protected group membership'
+                block.taskIds.each { String id ->
+                    def member = block.intervalFor(id)
+                    def conflict = bounds.retainedConflict(inventory.find { it.id == id }, member.start, member.end, protection)
+                    if (conflict) explanations = explanations + conflict
+                }
+            }
             tasks = tasks.findAll { !retained.contains(it.id) }
             classified = routed.events as List<CalendarEvent>
             previous = routed.previous as Plan
@@ -353,6 +363,12 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             if (routed != null) plan = builder.humanDiff(PlanDiffFormatter.toMarkdown(plan, plannerConfig.timezone)).build()
         }
         inPhase(RunDiagnostics.current(), 'plan_persist') { planStore.save(plan) }
+        plan.explanations.findAll { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }.each { conflict ->
+            // Task IDs identify affected work without logging task titles, feedback prose or model input/output.
+            LOG.warning('smartplanner temporary_feedback_not_satisfied ' + JsonOutput.toJson([
+                planId: plan.id, previousPlanId: previousPlanId, taskId: conflict.subjectId,
+                code: conflict.code] + conflict.details))
+        }
         return plan
     }
 

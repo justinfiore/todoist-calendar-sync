@@ -172,6 +172,43 @@ class ProposalReviewSpec extends Specification {
         empty.blocks.toString().contains('0 unresolved Deadline risks')
     }
 
+    def 'feedback exceptions stay visible across review sections and page into local-time task details without new authority'() {
+        given: 'authored presentation rows, not scheduler output'
+        Message message = candidate(2)
+        List rows = (0..<5).collect { int i ->
+            [taskId: "example-${i + 1}", title: "Protected task ${i + 1}", type: 'Kept protected placement; feedback not satisfied',
+             start: '2026-12-21T02:00:00Z', end: '2026-12-21T02:30:00Z',
+             reason: 'Kept by automatic freeze window (PT24H). Temporary feedback not satisfied: daily window 08:00 to 18:00.']
+        }
+        Map authored = message.toMap() + [metadata: message.metadata +
+            [reviewFacts: message.metadata.reviewFacts + [feedbackConflicts: rows]]]
+        Map review = [message: authored, status: 'ACTIVE']
+        Map state = [section: 'feedback_conflicts']
+
+        when:
+        Map first = SlackReviewViews.view(review, state, 'exact')
+        Map last = SlackReviewViews.view(review, state + [page: 1], 'exact')
+        Map detail = SlackReviewViews.view(review, [screen: 'detail', entry: rows.last()], 'exact')
+
+        then:
+        first.blocks.toString().contains('Feedback not satisfied for 5 protected tasks')
+        first.blocks.toString().contains('5 entries · Page 1 of 2')
+        state.visible*.taskId == rows.take(4)*.taskId
+        last.blocks.toString().contains('5 entries · Page 2 of 2')
+        last.blocks.toString().contains('Protected task 5')
+        detail.blocks.toString().contains('Sun Dec 20, 2026 9:00 PM EST')
+        detail.blocks.toString().contains(rows.last().reason)
+        !detail.blocks.toString().contains('review_apply')
+        SlackReviewViews.view(review, [section: 'risks'], 'exact').blocks.toString().contains('Feedback not satisfied for 5 protected tasks')
+        SlackReviewViews.view(review + [status: 'APPLIED'], state, 'exact').blocks.toString().contains('Feedback not satisfied for 5 protected tasks')
+
+        and: 'older candidates have an explicit empty section and no false conflict warning'
+        Map legacy = SlackReviewViews.view([message: candidate(1).toMap(), status: 'ACTIVE'], [section: 'feedback_conflicts'], 'legacy')
+        legacy.blocks.toString().contains('No entries for this section/date')
+        !legacy.blocks.toString().contains('⚠️')
+        legacy.blocks.find { it.type == 'actions' && it.elements[0].action_id == 'review_section' }.elements[0].initial_option.value == 'feedback_conflicts'
+    }
+
     def 'feedback groups each task once and presents local bounds and readable daily windows without changing confirmed data'() {
         given: 'authored interpretation values, not model or scheduler output'
         Plan plan = Plan.builder().id('presentation-only').tasks([
@@ -293,7 +330,25 @@ class ProposalReviewSpec extends Specification {
         opened.payload.view.blocks.toString().contains('Page 2 of 6')
         intents.empty
 
+        when: 'the protected-feedback warning opens read-only task inspection through the installed transport'
+        review.message.metadata.reviewFacts.feedbackConflicts = [review.message.metadata.reviewFacts.changes[0] +
+            [reason: 'Kept protected placement; temporary feedback not satisfied']]
+        interact('feedback_conflicts')
+        Map conflicts = opened.payload.view
+        interact('task_0')
+        Map conflictDetail = opened.payload.view
+        interact('back')
+
+        then:
+        conflicts.blocks.toString().contains('Feedback not satisfied for 1 protected task')
+        conflicts.blocks.toString().contains('1 entries · Page 1 of 1')
+        conflictDetail.blocks.toString().contains('Kept protected placement; temporary feedback not satisfied')
+        opened.payload.view.blocks.toString().contains('Feedback not satisfied')
+        intents.empty
+
         when: 'the installed submission handler keeps the form open and sends only a candidate-bound interpretation request'
+        interact('section', [selected_option: [value: 'changes']])
+        interact('next')
         interact('feedback')
         Map submission = [type: 'view_submission', team: [id: 'T1'], user: [id: 'U1'],
             view: [id: 'V1', hash: 'H1', callback_id: 'review_feedback', private_metadata: opened.payload.view.private_metadata,
