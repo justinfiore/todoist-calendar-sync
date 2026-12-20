@@ -70,8 +70,9 @@ final class SlackReviewViews {
             blocks << section('*Temporary planning feedback*\nThis request is bound to this candidate. It cannot edit source Todoist fields or apply a plan. ' +
                 'Explicitly repeat any earlier temporary duration you want to retain. Only supported deterministic or validated AI overrides can run.')
             blocks << [type: 'input', block_id: 'feedback', label: plain('Temporary planning feedback'),
-                element: [type: 'plain_text_input', action_id: 'request', multiline: true, max_length: 3000]]
-            blocks << actions([button('Back to plan', 'back')])
+                element: [type: 'plain_text_input', action_id: 'request', multiline: true, max_length: 3000] +
+                    (state.feedbackText ? [initial_value: state.feedbackText] : [:])]
+            blocks << actions([button('Preview interpretation', 'preview', 'primary'), button('Back to plan', 'back')])
         } else if (screen == 'interpreting') {
             blocks << section('*⏳ Interpreting your feedback…*\nPlease wait. No revision has been generated and nothing has been applied.')
             blocks << [type: 'divider']

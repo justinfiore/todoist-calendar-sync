@@ -97,6 +97,12 @@ Temporary planning feedback SHALL bind to the displayed candidate and use existi
 - **WHEN** feedback cannot be applied through an enabled supported path
 - **THEN** the review SHALL identify the limitation without claiming that merely retaining the text changed planning behavior
 
+#### Scenario: Interpretation fails and the reviewer retries in place
+- **WHEN** the provider fails or returns an incomplete or invalid interpretation
+- **THEN** the popup SHALL show a friendly failure reason, preserve the entered feedback and restore an in-pane Preview interpretation button without leaving the pane
+- **AND** an explicit retry SHALL create a new candidate-bound attempt, hide retry controls while waiting and grant no confirmation or application authority from failed output
+- **AND** provider failure logs SHALL capture bounded redacted response diagnostics, including terminal incomplete details when available, without outbound prompts or credentials
+
 #### Scenario: Request has no schedule effect
 - **WHEN** an accepted revision request produces no placement change
 - **THEN** the result SHALL distinguish request acceptance from observed effects and SHALL NOT claim an improvement

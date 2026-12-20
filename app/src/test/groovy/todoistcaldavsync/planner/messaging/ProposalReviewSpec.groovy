@@ -313,9 +313,10 @@ class ProposalReviewSpec extends Specification {
         opened.payload.trigger_id == 'trigger'
 
         when: 'navigate to page 2, inspect a task, and return to the same page'
-        Closure interact = { String action, Map extra = [:] ->
+        Closure interact = { String action, Map extra = [:], String feedback = null ->
             surface.handleReview([type: 'block_actions', team: [id: 'T1'], user: [id: 'U1'],
-                view: [id: 'V1', hash: 'H1', private_metadata: opened.payload.view.private_metadata],
+                view: [id: 'V1', hash: 'H1', private_metadata: opened.payload.view.private_metadata,
+                    state: [values: [feedback: [request: [value: feedback]]]]],
                 actions: [[action_id: 'review_' + action] + extra]])
             opened = calls.poll(2, TimeUnit.SECONDS)
             opened
@@ -435,6 +436,34 @@ class ProposalReviewSpec extends Specification {
         !opened.payload.view.blocks.toString().contains('⏳')
         !opened.payload.view.blocks.toString().contains('Feedback Interpretation Completed')
         opened.payload.view.submit.text == 'Preview interpretation'
+
+        and: 'the entered feedback and an in-pane retry are restored without reopening review'
+        opened.payload.view.blocks.find { it.type == 'input' }.element.initial_value == 'Give this task 45 minutes'
+        opened.payload.view.blocks.findAll { it.type == 'actions' }.elements.flatten().any {
+            it.action_id == 'review_preview' && it.text.text == 'Preview interpretation'
+        }
+
+        when: 'the retry button submits edited input as a new attempt bound to the same candidate'
+        String failedAttempt = preview.eventId
+        interact('preview', [:], 'Give this task 50 minutes')
+        def retry = intents.poll(2, TimeUnit.SECONDS)
+
+        then:
+        retry.eventId != failedAttempt
+        retry.review.reference == preview.review.reference
+        retry.review.intent == 'preview'
+        retry.text == 'Give this task 50 minutes'
+        opened.payload.view.blocks.toString().contains('⏳ Interpreting your feedback')
+        !opened.payload.view.blocks.toString().contains('review_preview')
+
+        when:
+        surface.reviewResult(retry, [screen: 'feedback', notice: 'The AI stopped before completing your feedback interpretation. Try again.'])
+        opened = calls.poll(2, TimeUnit.SECONDS)
+
+        then:
+        opened.payload.view.blocks.toString().contains('AI stopped before completing')
+        opened.payload.view.blocks.toString().contains('review_preview')
+        opened.payload.view.blocks.find { it.type == 'input' }.element.initial_value == 'Give this task 50 minutes'
 
         when: 'returning preserves the prior page'
         interact('back')

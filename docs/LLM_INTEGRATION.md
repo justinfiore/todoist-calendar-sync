@@ -60,6 +60,8 @@ Only allowlisted HTTPS hosts/default port are accepted; redirects and tool/funct
 rejected. The request fixes temperature zero, caps tokens/body sizes, supplies a strict JSON schema,
 and binds plan hash plus planning-input hash. Responses must have one assistant message and validate
 against the selected versioned schema. Errors/audit receipts omit raw prompts, responses, and secrets.
+Private error-only application logs capture bounded, redacted provider responses as described in
+[AI Assistance](AI_ASSISTANCE.md#contracts-and-flow), including terminal incomplete details when available.
 Rate-limit metadata is returned without automatic retry because a suggestion request is not safely
 replayed by assumption.
 
@@ -84,6 +86,12 @@ lower-bound observation rather than a complete response size. `structuredTextByt
 structured output's UTF-8 byte count only when known, not the wire size. See the
 [QA replay outcome guidance](SMARTPLANNER_QA_REPLAY.md#c-xai-status-optional-device-login-and-four-strict-schemas)
 for evidence handling. Diagnostics do not change validation, providers, limits, retries or authority.
+
+Provider-declared `response_incomplete` is reported to Slack as an unfinished interpretation, not as
+bad schema or semantic validation. The feedback pane preserves the entered request and exposes an
+in-pane **Preview interpretation** retry alongside the native submit control. A retry is an explicit
+new attempt bound to the same candidate; loading hides retry controls, and failed output never grants
+confirmation or application authority. No automatic inference retry occurs.
 
 Allowed types are task suggestions, event-classification suggestions, temporary planning overrides,
 and conversational feedback interpretation, subject to configuration. In daemon proposal threads,

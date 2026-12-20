@@ -95,6 +95,12 @@ final class SubscriptionResponsesLlmGateway implements LlmGateway {
                 ['Authorization':"Bearer ${token}",'Content-Type':'application/json','Accept':'text/event-stream'],
                 body,config.connectTimeout,config.requestTimeout,config.maxStreamBytes,false))
         } finally { token = null }
+        LlmGatewayResult result = responseResult(request, response)
+        if (!result.success) LlmFailureLog.record(request, response.body, result.error, response.statusCode)
+        result
+    }
+
+    private LlmGatewayResult responseResult(LlmRequest request, LlmTransportResponse response) {
         if (response.body.length > config.maxStreamBytes) return LlmGatewayResult.failure(
             new LlmError(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response stream exceeded',
                 null, null, false, [reasonCode:'response_stream_too_large'])

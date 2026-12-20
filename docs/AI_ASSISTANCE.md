@@ -23,7 +23,13 @@ feedback parser, and baseline CLI neither construct nor invoke an LLM gateway.
 4. Every request carries a server-computed, versioned `planningInputHash` over the complete tasks,
    slots, placements, plan fields, metadata, and supplied events before redaction. Task/event ordering
    is canonicalized, nulls are explicit, and instants/durations use stable ISO forms.
-5. Audit receipts contain metadata and hashes only. Raw prompts and model responses are not persisted.
+5. Audit receipts contain metadata and hashes only. Outbound prompts are not logged. On provider or
+   response-validation failure, `smartplanner llm_failure_response` logs a bounded, redacted response
+   with its correlation ID and error classification. It retains at most 65,536 response characters
+   plus an omission marker, preserving the beginning and end (including terminal SSE incomplete
+   reasons and usage when supplied). Escaped quotes and whitespace are normalized before capture;
+   this is diagnostic text, not a replayable wire transcript. Success responses are not logged.
+   These private application logs may contain task text and provider reasoning; do not publish them.
 
 The versioned source contracts are in `app/src/main/resources/planner/ai/schemas/v1/` for exactly:
 

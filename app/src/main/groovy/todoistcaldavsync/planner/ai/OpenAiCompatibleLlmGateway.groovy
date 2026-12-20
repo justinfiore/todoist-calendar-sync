@@ -110,6 +110,12 @@ final class OpenAiCompatibleLlmGateway implements LlmGateway {
             // Do not retain a separate credential-bearing request object beyond this call.
             secret = null
         }
+        LlmGatewayResult result = responseResult(request, http)
+        if (!result.success) LlmFailureLog.record(request, http.body, result.error, http.statusCode)
+        result
+    }
+
+    private LlmGatewayResult responseResult(LlmRequest request, LlmTransportResponse http) {
         if (http.body == null || http.body.length > config.maxResponseBytes) return fail(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response body exceeded')
         if (http.statusCode == 429) {
             Long seconds = RetryAfter.parseSeconds(http.headers, Instant.now())

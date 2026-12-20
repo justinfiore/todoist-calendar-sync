@@ -1036,6 +1036,8 @@ class SmartPlannerDaemonSpec extends Specification {
         'context'   | LlmErrorClass.REQUEST_TOO_LARGE   | null       | 'context exceeds'
         'response_stream_too_large'   | LlmErrorClass.RESPONSE_TOO_LARGE | 200 | '4194304-byte transport limit, including stream metadata'
         'structured_response_too_large' | LlmErrorClass.RESPONSE_TOO_LARGE | 200 | 'feedback JSON exceeded its 65536-byte limit'
+        'response_incomplete' | LlmErrorClass.SCHEMA_REJECTED | 200 | 'AI stopped before completing your feedback interpretation'
+        'stream_interrupted_before_completion' | LlmErrorClass.TRANSPORT | 200 | 'connection to the AI ended before the interpretation finished'
     }
 
     def 'slash feedback refuses unsupported input and cannot accidentally confirm a replaced deterministic interpretation'() {

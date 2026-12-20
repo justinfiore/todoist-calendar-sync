@@ -272,6 +272,35 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
         'malformed' | LlmErrorClass.MALFORMED_JSON
     }
 
+    def 'API-key validation errors log the rejected response without the request credential'() {
+        given:
+        def cfg = openAiConfig()
+        def records = []
+        def logger = java.util.logging.Logger.getLogger(LlmFailureLog.name)
+        def handler = new java.util.logging.Handler() {
+            void publish(java.util.logging.LogRecord record) { records << record.message }
+            void flush() {}
+            void close() {}
+        }
+        logger.addHandler(handler)
+        def gateway = new OpenAiCompatibleLlmGateway(cfg.ai,
+            { r -> new LlmTransportResponse(200, [:], envelope('{"unexpected":"diagnostic answer"}')) } as LlmHttpTransport,
+            { 'private-transport-credential' })
+
+        when:
+        def result = gateway.complete(request(cfg))
+
+        then:
+        result.error.reasonCode == 'schema_violation'
+        records.size() == 1
+        records[0].contains('diagnostic answer')
+        records[0].contains('corr-1')
+        !records[0].contains('private-transport-credential')
+
+        cleanup:
+        logger?.removeHandler(handler)
+    }
+
     def "adapter maps timeout and never leaks exception credentials"() {
         given:
         def cfg=openAiConfig()

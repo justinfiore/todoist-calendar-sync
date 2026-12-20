@@ -74,6 +74,59 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         kind << [LlmErrorClass.UNSAFE_OUTPUT,LlmErrorClass.ENTITLEMENT,LlmErrorClass.SCHEMA_REJECTED,LlmErrorClass.TRANSPORT]
     }
 
+    def 'failed responses log bounded redacted provider evidence including terminal incomplete reason but successful responses do not'() {
+        given:
+        def records = []
+        def logger = java.util.logging.Logger.getLogger(LlmFailureLog.name)
+        def handler = new java.util.logging.Handler() {
+            void publish(java.util.logging.LogRecord record) { records << record.message }
+            void flush() {}
+            void close() {}
+        }
+        logger.addHandler(handler)
+        String partial = JsonOutput.toJson([rationale: 'Diagnostic fixture', password: 'opaque-sensitive-value',
+            email: 'private@example.com'])
+        byte[] incomplete = ('data: ' + JsonOutput.toJson([type: 'response.output_text.delta', delta: partial]) + '\n\n' +
+            'data: ' + JsonOutput.toJson([type: 'response.reasoning.delta', delta: 'x' * 70000]) + '\n\n' +
+            'data: ' + JsonOutput.toJson([type: 'response.incomplete', response: [incomplete_details: [reason: 'max_output_tokens'],
+                usage: [input_tokens: 321, output_tokens: 1200]]]) + '\n\n').bytes
+        byte[] successful = stream([schemaVersion:1, suggestionType:'task_suggestions', correlationId:'corr-1', suggestions:[]])
+        byte[] body = incomplete
+        def gateway = new SubscriptionResponsesLlmGateway(config(), credentials(),
+            { r -> new LlmTransportResponse(200, [:], body) } as LlmHttpTransport)
+
+        when:
+        def result = gateway.complete(request(context: [feedback: 'PRIVATE REQUEST MUST NOT BE LOGGED']))
+        Map log = new JsonSlurper().parseText(records[0].replace('smartplanner llm_failure_response ', ''))
+
+        then:
+        !result.success
+        result.error.reasonCode == 'response_incomplete'
+        log.correlationId == 'corr-1'
+        log.responseBytes == incomplete.length
+        log.captureTruncated
+        log.response.length() < 65600
+        log.response.contains('Diagnostic fixture')
+        log.response.contains('max_output_tokens')
+        log.response.contains('output_tokens') && log.response.contains('1200')
+        log.response.contains('[REDACTED]')
+        !records.toString().contains(new JsonSlurper().parseText(partial).password)
+        !records.toString().contains('private@example.com')
+        !records.toString().contains('access-secret')
+        !records.toString().contains('PRIVATE REQUEST MUST NOT BE LOGGED')
+
+        when:
+        body = successful
+        def accepted = gateway.complete(request())
+
+        then:
+        accepted.success
+        records.size() == 1
+
+        cleanup:
+        logger?.removeHandler(handler)
+    }
+
     def "xAI honors the output token budget and uses low reasoning only on verified compatible models"() {
         given:
         LlmTransportRequest captured

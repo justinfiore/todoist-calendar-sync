@@ -243,6 +243,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             if (name == 'generate' && state.screen != 'confirm_feedback') return
             if (name == 'preview' && state.screen != 'feedback') return
             String feedback = name == 'preview' ? payload.view?.state?.values?.feedback?.request?.value?.toString() : ''
+            if (name == 'preview') state.feedbackText = feedback ?: ''
             String token = oldToken ?: "${session.reference}:details"
             MessagingEvent intent = new MessagingEvent(eventId: "review:${actor}:${token}:${name}", type: 'review_intent',
                 actorId: actor, channelId: session.channel, threadTs: session.thread,

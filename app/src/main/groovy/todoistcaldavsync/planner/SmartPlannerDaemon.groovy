@@ -564,6 +564,12 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     private String temporaryFeedbackError(LlmError error) {
+        if (error?.reasonCode == 'response_incomplete') {
+            return 'The AI stopped before completing your feedback interpretation. Your feedback is still here; select Preview interpretation to try again'
+        }
+        if (error?.reasonCode == 'stream_interrupted_before_completion') {
+            return 'The connection to the AI ended before the interpretation finished. Your feedback is still here; select Preview interpretation to try again'
+        }
         if (error?.reasonCode == 'response_stream_too_large') {
             return "The AI response stream exceeded its ${orchestrator.plannerConfig.ai.maxStreamBytes}-byte transport limit, including stream metadata; " +
                 'the feedback JSON was not validated; no automatic retry was made'
