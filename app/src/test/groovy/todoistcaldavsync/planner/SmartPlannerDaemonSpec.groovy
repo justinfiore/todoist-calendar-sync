@@ -1288,11 +1288,13 @@ class SmartPlannerDaemonSpec extends Specification {
         requests[0].context.tasks.find { it.id == 't1' }.ps == '2026-08-17T09:00:00Z'
         pending.contentHash
         !pending.confirmedAt
+        new JsonSlurper().parseText(pending.canonicalJson).suggestions.collectEntries { [(it.overrideType): it.value] } == bounds
         store.find('C123', first.threadTs).iteration == 1
         parts[1].planStore.listPlanIds().size() == 1
         calls.any { it.method == 'chat.postMessage' && it.payload.thread_ts == first.threadTs &&
             it.payload.text.contains('Timezone: UTC') && it.payload.text.contains('Nothing applied') &&
-            bounds.every { key, value -> it.payload.text.contains("${key} = ${value}") } }
+            it.payload.text.contains('• ') && it.payload.text.contains('\n\nConfirmation expires:') &&
+            !it.payload.text.contains('T09:00:00Z') }
         entry != 'popup' || modalResults.last().screen == 'confirm_feedback'
 
         when: 'confirmation uses persisted exact data without asking AI again'

@@ -2,11 +2,14 @@ package todoistcaldavsync.planner.messaging
 
 import todoistcaldavsync.planner.adapters.SlackMessagePages
 import todoistcaldavsync.planner.domain.Message
+import todoistcaldavsync.planner.domain.Plan
 
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 
 /** Native Block Kit presentation. All state and authority stay on the server. */
 final class SlackReviewViews {
@@ -16,7 +19,7 @@ final class SlackReviewViews {
     static Message brief(Message message, String reference, String status = 'ACTIVE') {
         Map f = message.metadata.reviewFacts as Map
         List<Map> sections = [MessageSections.text(null, [
-            "Planning run ${message.metadata.planningRun} · ${f.rangeStart} to ${f.rangeEnd ?: 'unavailable'} (${f.zone})",
+            "Planning run ${message.metadata.planningRun} · ${formatTime(f.rangeStart, f.zone)} to ${formatTime(f.rangeEnd, f.zone)} (${f.zone})",
             "Revision ${f.revision} · ${statusText(status)}",
             "${f.changeCount} proposed changes · ${f.safeCount} apply-safe eligible change records",
             "${f.risks.size()} unresolved Deadline risks · ${f.unchangedCount} unchanged placements",
@@ -40,7 +43,7 @@ final class SlackReviewViews {
         Map f = m.metadata.reviewFacts as Map
         List<Map> blocks = []
         blocks << section("*Planning run ${escape(m.metadata.planningRun)} · Revision ${f.revision}*\n" +
-            "${escape(f.rangeStart)} to ${escape(f.rangeEnd ?: 'Range unavailable')} (${escape(f.zone)})\n" +
+            "${formatTime(f.rangeStart, f.zone)} to ${formatTime(f.rangeEnd, f.zone)} (${escape(f.zone)})\n" +
             "${escape(statusText(review.status.toString()))}\n" +
             "*${f.changeCount} changes · ${f.safeCount} apply-safe eligible change records*\n" +
             "*${f.risks.size()} unresolved Deadline risks* · ${f.unchangedCount} unchanged placements")
@@ -49,7 +52,7 @@ final class SlackReviewViews {
             blocks << section('Comparison unavailable: trustworthy predecessor or reviewed range is missing. Changes uses the calendar baseline.')
         blocks << actions([button('Inspect remaining risks', 'risks'), button('Full text in thread', 'details')])
         String screen = state.screen ?: 'plan'
-        if (state.notice) blocks << section(escape(state.notice))
+        if (state.notice) blocks << section(escape(localDates(state.notice, f.zone.toString())))
         if (screen == 'apply') {
             blocks << section("*Apply revision ${f.revision}?*\nApply the full candidate in the reviewed range through existing safety gates. " +
                 "${f.changeCount} change records; ${f.safeCount} apply-safe eligible. This is not safe-only application.\n" +
@@ -75,7 +78,7 @@ final class SlackReviewViews {
                 complete: '✅ Revision ready for review', refused: '⚠️ Revision request needs attention',
                 recovering: '⏳ Revision not finished; recovery pending']
             blocks << section('*' + (labels[state.revisionPhase] ?: labels.queued) + '*\n' +
-                escape(state.revisionMessage ?: 'Waiting for the planner to process your confirmed request.'))
+                escape(localDates(state.revisionMessage ?: 'Waiting for the planner to process your confirmed request.', f.zone.toString())))
             blocks << section('Nothing has been applied. Closing this panel does not cancel accepted work. The proposal thread keeps the progress and result messages.')
             blocks << [type: 'divider']
             if (state.revisionPhase == 'complete' && review.latestReference)
@@ -85,7 +88,7 @@ final class SlackReviewViews {
             blocks << section('*Confirm temporary planning feedback*')
             blocks << [type: 'divider']
             blocks << [type: 'header', text: plain('Feedback interpretation response')]
-            List<String> parts = chunks(escape(state.interpretation ?: 'Interpretation unavailable'))
+            List<String> parts = chunks(escape(localDates(state.interpretation ?: 'Interpretation unavailable', f.zone.toString())))
             int page = Math.max(0, Math.min((state.detailPage ?: 0) as int, parts.size() - 1))
             blocks << section(parts[page])
             blocks << section("Interpretation page ${page + 1} of ${parts.size()}")
@@ -115,7 +118,7 @@ final class SlackReviewViews {
                 Map c = review.comparison ?: [available: false]
                 blocks << section(c.available ? "*Since last revision*\n${c.previousRiskCount} → ${c.riskCount} risks; " +
                     "${c.remainingRisks} preexisting risks remain. ${c.unchanged} unchanged member placements in shared scope.\n" +
-                    (c.rangeChanged ? "*Reviewed range changed.*\nPrevious: ${escape(c.previousRange)}\nCurrent: ${escape(c.currentRange)}" :
+                    (c.rangeChanged ? "*Reviewed range changed.*\nPrevious: ${escape(localDates(c.previousRange, f.zone.toString()))}\nCurrent: ${escape(localDates(c.currentRange, f.zone.toString()))}" :
                         'Reviewed range unchanged. Request acceptance alone does not establish improvement.') :
                     'Comparison unavailable: trustworthy predecessor or reviewed range is missing.')
                 entries = c.entries ?: []
@@ -180,22 +183,67 @@ final class SlackReviewViews {
         if (limit > 0 && title.length() > limit) title = title.take(limit - 1) + '…'
         row.url ? "<${row.url}|${escape(title)}>" : escape(title)
     }
-    private static String when(Object value, String zone) {
-        value ? DateTimeFormatter.ofPattern('EEE MMM d, yyyy h:mm a z').format(Instant.parse(value.toString()).atZone(ZoneId.of(zone))) : 'No placement'
+    static String formatTime(Object value, String zone) {
+        value ? DateTimeFormatter.ofPattern('EEE MMM d, yyyy h:mm a z', Locale.US).format(Instant.parse(value.toString()).atZone(ZoneId.of(zone))) : 'No placement'
+    }
+    /** Presentation only: retained facts, constraint values and confirmation hashes stay unchanged. */
+    static String localDates(Object text, String zone) {
+        (text ?: '').toString().replaceAll(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/) { String timestamp ->
+            try { formatTime(timestamp, zone) }
+            catch (DateTimeParseException ignored) { timestamp } // Model prose is not a validated instant field.
+        }
+    }
+    private static String dailyWindow(String value) {
+        value.split('-').collect { LocalTime.parse(it).format(DateTimeFormatter.ofPattern('h:mm a', Locale.US)) }.join(' to ')
+    }
+    static String feedbackInterpretation(Plan plan, Collection suggestions, Map pending, String zone) {
+        Map<String, List> byTask = new LinkedHashMap<>()
+        suggestions.each { suggestion ->
+            suggestion.taskIds.each { String id ->
+                if (!byTask.containsKey(id)) byTask[id] = []
+                byTask[id] << suggestion
+            }
+        }
+        String requests = byTask.collect { String id, List overrides ->
+            String title = plan.tasks.find { it.id == id }.content
+            List<String> lines = overrides.collect { s ->
+                switch (s.overrideType) {
+                    case 'not_before': return "Earliest start: ${formatTime(s.value, zone)}"
+                    case 'not_after': return "Finish by: ${formatTime(s.value, zone)}"
+                    case 'daily_window': return "Schedule only from ${dailyWindow(s.value.toString())} each day (${zone}). The whole task must fit within this interval."
+                    case 'duration_minutes': return "Temporary duration: ${s.value} minutes"
+                    case 'context_label': return "Temporary context: ${s.value}"
+                    default: return "${s.overrideType}: ${s.value}"
+                }
+            }
+            overrides*.rationale.findAll { it }.unique().each { rationale ->
+                // Avoid colon-delimited time-range tokens in Slack prose as well as in the canonical display.
+                String explanation = localDates(rationale, zone).replaceAll(/\b((?:[01]\d|2[0-3]):[0-5]\d)-((?:[01]\d|2[0-3]):[0-5]\d)\b/) { String all, String from, String to ->
+                    dailyWindow("${from}-${to}")
+                }
+                lines << "Why: ${explanation}"
+            }
+            "• ${title} (${todoistcaldavsync.planner.recurrence.LifecycleSupport.taskLink(id)})\n    " + lines.join('\n    ')
+        }.join('\n\n')
+        requests + "\n\nScope: ${formatTime(pending.rangeStart, zone)} to ${formatTime(pending.rangeEnd, zone)}.\n" +
+            "Timezone: ${zone}.\n\nConfirmation expires: ${formatTime(pending.expiresAt, zone)}.\n\n" +
+            'These overrides apply only to the next candidate; source durations, labels, dates, Deadline and priority stay unchanged.\n' +
+            'Date bounds outside this range leave tasks unscheduled here; they do not extend the range.\n' +
+            'Protected placements cannot be moved by temporary feedback. A conflicting request can be refused without creating a revision.'
     }
     static String summary(Map row, String zone) {
         "${row.number ? row.number.toString() + '. ' : ''}${link(row)}${row.unchanged ? ' · Unchanged context' : ''}\n" +
             "${escape(row.effect ?: row.type ?: row.mode ?: 'Proposed placement')}\n" +
-            (row.previousStart ? "Now / previous: ${when(row.previousStart, zone)} → ${when(row.previousEnd, zone)}\n" : '') +
-            (row.start ? "Proposed: ${when(row.start, zone)} → ${when(row.end, zone)}\n" : '') +
+            (row.previousStart ? "Now / previous: ${formatTime(row.previousStart, zone)} → ${formatTime(row.previousEnd, zone)}\n" : '') +
+            (row.start ? "Proposed: ${formatTime(row.start, zone)} → ${formatTime(row.end, zone)}\n" : '') +
             (row.number ? "Project: ${escape((row.projectName ?: row.projectId ?: 'Unavailable').toString().take(160))} · Deadline: ${escape(row.deadlineDate)} · ${escape(row.mode)} · ${escape(row.priority)}\n" : '') +
-            "${escape(row.eligibility ?: '')}\n${escape((row.reason ?: 'Reason unavailable').toString().take(500))}"
+            "${escape(row.eligibility ?: '')}\n${escape(localDates(row.reason ?: 'Reason unavailable', zone).take(500))}"
     }
     static String detail(Map row, String zone) {
         // Plain full title is separate so a long link is never cut across blocks.
-        "${link(row)}\n${escape(row.title ?: row.content)}\n${summary(row, zone)}\nComplete reason: ${escape(row.reason ?: 'Reason unavailable')}" +
+        "${link(row)}\n${escape(row.title ?: row.content)}\n${summary(row, zone)}\nComplete reason: ${escape(localDates(row.reason ?: 'Reason unavailable', zone))}" +
             (row.number ? "\nComplete project: ${escape(row.projectName ?: row.projectId)}" : '') +
-            (row.conflict ? "\nPolicy conflict: ${escape(row.conflict)}" : '')
+            (row.conflict ? "\nPolicy conflict: ${escape(localDates(row.conflict, zone))}" : '')
     }
     static List<String> chunks(String value) {
         List<String> result = []

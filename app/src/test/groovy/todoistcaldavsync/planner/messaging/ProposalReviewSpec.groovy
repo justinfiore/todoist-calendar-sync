@@ -172,6 +172,73 @@ class ProposalReviewSpec extends Specification {
         empty.blocks.toString().contains('0 unresolved Deadline risks')
     }
 
+    def 'feedback groups each task once and presents local bounds and readable daily windows without changing confirmed data'() {
+        given: 'authored interpretation values, not model or scheduler output'
+        Plan plan = Plan.builder().id('presentation-only').tasks([
+            Task.builder().id('training').content('Scout Safety Training').effectiveDuration(Duration.ofMinutes(30)).durationSource('fixture').build(),
+            Task.builder().id('alarm').content('Simplisafe Alarm').effectiveDuration(Duration.ofMinutes(30)).durationSource('fixture').build(),
+            Task.builder().id('gifts').content('Jamie bday presents').effectiveDuration(Duration.ofMinutes(30)).durationSource('fixture').build()]).build()
+        List suggestions = [
+            [taskIds: ['training'], overrideType: 'not_before', value: '2026-12-28T02:15:00Z', rationale: 'Deferred to 2026-12-28T02:15:00Z.'],
+            [taskIds: ['alarm'], overrideType: 'daily_window', value: '08:00-18:00', rationale: 'Hard window 08:00-18:00 in planner timezone.'],
+            [taskIds: ['gifts'], overrideType: 'not_before', value: '2027-01-01T05:00:00Z', rationale: 'January through early February.'],
+            [taskIds: ['gifts'], overrideType: 'not_after', value: '2027-02-11T05:00:00Z', rationale: 'January through early February.']]
+        Map pending = [rangeStart: '2026-12-21T05:00:00Z', rangeEnd: '2026-12-28T05:00:00Z',
+            expiresAt: '2026-12-20T21:30:00.123456789Z', contentHash: 'unchanged-confirmation']
+        String original = JsonOutput.toJson([suggestions, pending])
+
+        when:
+        String text = SlackReviewViews.feedbackInterpretation(plan, suggestions, pending, zone.id)
+        Map rendered = SlackReviewViews.view([message: candidate(1).toMap(), status: 'ACTIVE'],
+            [screen: 'confirm_feedback', interpretation: text, confirmationHash: pending.contentHash], 'token')
+        String displayed = rendered.blocks.findAll { it.type == 'section' }.collect { it.text.text }.join('\n')
+
+        then:
+        displayed.readLines().count { it.startsWith('• ') } == 3
+        displayed.count('Jamie bday presents') == 1
+        displayed.contains('Earliest start: Sun Dec 27, 2026 9:15 PM EST')
+        displayed.contains('Schedule only from 8:00 AM to 6:00 PM each day (America/New_York)')
+        displayed.contains('The whole task must fit within this interval.')
+        displayed.contains('Why: Hard window 8:00 AM to 6:00 PM in planner timezone.')
+        !displayed.contains('08:00-18:00')
+        displayed.contains('Earliest start: Fri Jan 1, 2027 12:00 AM EST')
+        displayed.contains('Finish by: Thu Feb 11, 2027 12:00 AM EST')
+        displayed.contains('\n\nScope: Mon Dec 21, 2026 12:00 AM EST')
+        displayed.contains('\n\nConfirmation expires: Sun Dec 20, 2026 4:30 PM EST.\n\nThese overrides')
+        displayed.contains('Protected placements cannot be moved')
+        !displayed.contains('T05:00:00Z')
+        rendered.blocks.last().text.text == '✅ Feedback Interpretation Completed'
+        JsonOutput.toJson([suggestions, pending]) == original
+    }
+
+    def 'native review uses planner timezone across range comparison detail and status including daylight saving boundaries'() {
+        given:
+        Map message = new JsonSlurper().parseText(JsonOutput.toJson(candidate(1).toMap()))
+        message.metadata.reviewFacts = message.metadata.reviewFacts + [rangeStart: '2026-03-08T06:30:00Z', rangeEnd: '2026-03-08T07:30:00Z']
+        Map review = [message: message, status: 'ACTIVE', comparison: [available: true,
+            previousRiskCount: 4, riskCount: 4, remainingRisks: 4, unchanged: 0, entries: [], rangeChanged: true,
+            previousRange: '2026-03-08T06:30:00Z to 2026-03-08T07:30:00Z',
+            currentRange: '2026-03-09T03:15:00Z to 2026-03-09T04:15:00Z']]
+        Map row = [title: 'Keep date-only 2026-12-21', deadlineDate: '2026-12-21', number: 1,
+            start: '2026-03-08T06:30:00Z', end: '2026-03-08T07:30:00Z',
+            reason: 'After 2026-03-08T07:00:00Z; invalid model prose 2026-99-99T12:00:00Z',
+            conflict: 'Unavailable until 2026-03-09T03:15:00Z']
+
+        expect:
+        SlackReviewViews.brief(Message.fromMap(message), 'reference').body.contains('Sun Mar 8, 2026 1:30 AM EST to Sun Mar 8, 2026 3:30 AM EDT')
+        SlackReviewViews.view(review, [section: 'comparison'], 'comparison').blocks.toString()
+            .contains('Current: Sun Mar 8, 2026 11:15 PM EDT to Mon Mar 9, 2026 12:15 AM EDT')
+        SlackReviewViews.view(review, [screen: 'detail', entry: row], 'detail').blocks.toString()
+            .contains('After Sun Mar 8, 2026 3:00 AM EDT; invalid model prose 2026-99-99T12:00:00Z')
+        SlackReviewViews.detail(row, zone.id).contains('Keep date-only 2026-12-21')
+        SlackReviewViews.detail(row, zone.id).contains('Policy conflict: Unavailable until Sun Mar 8, 2026 11:15 PM EDT')
+        SlackReviewViews.view(review, [screen: 'revision_status', revisionMessage: 'Accepted 2026-03-08T07:30:00Z'], 'status')
+            .blocks.toString().contains('Accepted Sun Mar 8, 2026 3:30 AM EDT')
+        SlackReviewViews.view(review, [notice: 'Expires 2026-03-08T07:30:00Z'], 'notice')
+            .blocks.toString().contains('Expires Sun Mar 8, 2026 3:30 AM EDT')
+        review.message.metadata.reviewFacts.rangeStart == '2026-03-08T06:30:00Z'
+    }
+
     def 'installed Bolt handlers acknowledge promptly and injected view transport keeps actor workspace location and intent bound'() {
         given:
         def calls = new LinkedBlockingQueue<Map>()

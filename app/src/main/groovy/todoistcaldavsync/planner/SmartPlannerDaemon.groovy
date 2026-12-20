@@ -484,8 +484,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 pending = [kind: 'deterministic_review', action: 'replan', actor: event.actorId,
                     planId: conversation.planId, planHash: conversation.planHash, contentHash: contentHash,
                     overrides: normalized, expiresAt: clock.get().plusSeconds(900).toString()]
-                interpretation = "Supported deterministic replan. Temporary overrides: ${JsonOutput.toJson(match.overrides)}. " +
-                    "Scope: this planning run's next candidate only. Confirmation expires ${pending.expiresAt}. Acceptance may have no schedule effect."
+                interpretation = "Supported deterministic replan. Temporary overrides: ${JsonOutput.toJson(match.overrides)}.\n\n" +
+                    "Scope: this planning run's next candidate only.\n\n" +
+                    "Confirmation expires: ${SlackReviewViews.formatTime(pending.expiresAt, orchestrator.plannerConfig.timezone.id)}.\n" +
+                    "Timezone: ${orchestrator.plannerConfig.timezone.id}.\n\nAcceptance may have no schedule effect."
             } else {
                 if (!orchestrator.plannerConfig.ai.enabled) throw new IllegalArgumentException('AI is disabled; that request has no supported deterministic interpretation')
                 def suggestion = aiSuggestion(conversation.planId, 'temporary_planning_overrides', correlation, event.text)
@@ -508,14 +510,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 stage = 'PREPARING'
                 pending = orchestrator.prepareAiPending(suggestion.bundle, conversation, event.eventId)
                 Plan plan = orchestrator.planStore.load(conversation.planId)
-                interpretation = suggestion.bundle.suggestions.collect { s ->
-                    s.taskIds.collect { id ->
-                        Task task = plan.tasks.find { it.id == id }
-                        "${task.content} (${todoistcaldavsync.planner.recurrence.LifecycleSupport.taskLink(id)}): ${s.overrideType} = ${s.value}. ${s.rationale}"
-                    }.join('; ')
-                }.join('\n') + "\nScope: ${pending.rangeStart} to ${pending.rangeEnd}. Confirmation expires ${pending.expiresAt}. " +
-                    "Timezone: ${orchestrator.plannerConfig.timezone.id}. These overrides apply only to the next candidate; source durations, labels, dates, Deadline and priority stay unchanged. " +
-                    'Date bounds outside this range leave tasks unscheduled here; they do not extend the range. Protected placements cannot be moved by temporary feedback.'
+                interpretation = SlackReviewViews.feedbackInterpretation(plan, suggestion.bundle.suggestions, pending,
+                    orchestrator.plannerConfig.timezone.id)
                 Map included = conversation.overrides.findAll { k, v -> k in ['priority_overrides', 'exclude_task_ids', 'freeze_task_ids', 'horizon'] }
                 if (included) interpretation += "\nExisting deterministic settings explicitly included in this confirmation: ${JsonOutput.toJson(included)}"
             }
