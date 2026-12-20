@@ -1112,6 +1112,43 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon?.close()
     }
 
+    def 'popup generation reports source drift without a successor or source writes'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-popup-drift-').toFile()
+        def now = new AtomicReference<>(initial)
+        List<Map> calls = [], modalResults = []
+        def socket = reviewSocket(state, calls)
+        socket.metaClass.reviewResult = { MessagingEvent event, Map result -> modalResults << result }
+        def parts = build(state, now, socket, validatedOverrides(now), null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        daemon.handleEvent(new MessagingEvent(eventId: 'drift-preview', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs, text: 'Give Target report 45 minutes',
+            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']))
+        Map pending = store.find('C123', first.threadTs).pendingConfirmation
+        parts[2].getTask('t1').duration.amount = 60
+
+        when:
+        daemon.handleEvent(new MessagingEvent(eventId: 'drift-generate', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs,
+            review: [reference: retained.reference, intent: 'generate', workspace: 'T1', confirmationHash: pending.contentHash]))
+
+        then:
+        modalResults.findAll { it.revisionPhase }*.revisionPhase == ['generating', 'refused']
+        modalResults.last().revisionMessage == 'Feedback failed safely: source tasks changed; request fresh review'
+        store.find('C123', first.threadTs).iteration == 1
+        parts[1].planStore.listPlanIds().size() == 1
+        parts[2].dueUpdates.empty
+        parts[2].priorityUpdates.empty
+        parts[3].upserts.empty
+
+        cleanup:
+        daemon?.close()
+    }
+
     def 'a protected-placement refusal releases confirmed feedback so a fresh interpretation remains possible'() {
         given:
         File state = Files.createTempDirectory('smartplanner-protected-time-').toFile()
@@ -1255,8 +1292,9 @@ class SmartPlannerDaemonSpec extends Specification {
         given:
         File state = Files.createTempDirectory('smartplanner-popup-loop-').toFile()
         def now = new AtomicReference<>(initial)
-        List<Map> calls = []
+        List<Map> calls = [], modalResults = []
         def socket = reviewSocket(state, calls, [rootUpdate: true])
+        socket.metaClass.reviewResult = { MessagingEvent event, Map result -> modalResults << result }
         boolean omitDuration = false
         def parts = build(state, now, socket, validatedOverrides(now, [], { rows ->
             omitDuration ? rows.findAll { it.overrideType != 'duration_minutes' } : rows
@@ -1296,11 +1334,14 @@ class SmartPlannerDaemonSpec extends Specification {
                     } catch (IllegalStateException expected) {
                         assert expected.message.contains('retained interactive intent')
                     }
+                    assert modalResults.last().revisionPhase == 'recovering'
                     assert store.recoverableEventPayloads()*.eventId == ['generate-1']
                 } finally { busy.set(false) }
             }
             intent("generate-${n}", 'generate', retained, '', pending.contentHash.toString())
             assert store.find('C123', first.threadTs).iteration == n + 1
+            assert modalResults.findAll { it.revisionPhase }[-2..-1]*.revisionPhase == ['generating', 'complete']
+            assert modalResults.last().revisionMessage.startsWith("Revision ${n + 1} published.")
         }
         def latest = store.find('C123', first.threadTs)
 
@@ -1323,6 +1364,8 @@ class SmartPlannerDaemonSpec extends Specification {
 
         then:
         store.find('C123', first.threadTs).iteration == 4
+        modalResults.last().revisionPhase == 'refused'
+        modalResults.last().revisionMessage.contains('interpretation expired or changed')
         parts[2].dueUpdates.empty
         parts[3].upserts.empty
         new todoistcaldavsync.planner.state.DecisionStore(parts[5].decisionsDir).listIds().empty

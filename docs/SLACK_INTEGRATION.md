@@ -225,6 +225,11 @@ placeholder under **Feedback interpretation response**. A successful response re
 messages, appears under that heading between dividers, and ends with **✅ Feedback Interpretation Completed**.
 Refusals return to the feedback form with their error notice and no success checkmark. Loading and result
 updates share the review lane and current view hash so a fast result cannot be overwritten by loading.
+Generate revision stays on a **Revision generation status** screen: queued, generating, ready for review,
+refused, or pending recovery. Actual daemon receipts update the open panel; successful publication offers
+**Review new revision**, which explicitly opens the successor rather than silently retargeting the old
+candidate. A refusal shows the same reason as the thread, never a success mark. Closing or navigating
+away can end private updates; the shared thread remains the durable progress/result record.
 Explicitly repeat previous temporary durations you want retained. The form
 never enters numbered Deadline/priority source-edit handling and never approves application. AI-disabled,
 unsupported, changed and expired requests fail closed. Shared receipts report accepted/running work,

@@ -252,14 +252,15 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             if (!queued) {
                 state.notice = 'Busy; no request accepted. Try again.'
             } else {
-                state.notice = name == 'preview' ? null :
+                state.notice = name in ['preview', 'generate'] ? null :
                     'Request queued. The shared thread will report accepted work and its actual outcome. Closing does not cancel work.'
                 if (name == 'preview') state.screen = 'interpreting'
-                if (name in ['generate', 'apply']) state.screen = 'plan'
+                if (name == 'generate') state.putAll([screen: 'revision_status', revisionPhase: 'queued', revisionMessage: null])
+                if (name == 'apply') state.screen = 'plan'
             }
             if (!oldToken) return
-            // Keep the same token until the async interpretation result, so it can update this view.
-            if (name == 'preview') {
+            // Keep the same token while asynchronous interpretation/generation updates this view.
+            if (name in ['preview', 'generate']) {
                 showReview(review, session, null, payload.view?.id?.toString(), payload.view?.hash?.toString(), oldToken, queued)
                 return
             }
@@ -323,7 +324,8 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                 if (!review) return
                 Map session = new LinkedHashMap(prior)
                 session.state = new LinkedHashMap(prior.state as Map) + result
-                try { showReview(review, session, null, prior.viewId?.toString(), prior.viewHash?.toString(), token) }
+                try { showReview(review, session, null, prior.viewId?.toString(), prior.viewHash?.toString(), token,
+                    result.screen == 'revision_status') }
                 catch (Throwable ignored) { /* shared receipts and fallback remain authoritative */ }
             } as Runnable)
         } catch (java.util.concurrent.RejectedExecutionException ignored) { /* shared receipt remains authoritative */ }

@@ -381,6 +381,8 @@ final class SmartPlannerDaemon implements AutoCloseable {
             reviewReceipt(event, "Review request refused: ${safeError(refused)}. No new authority was granted.", "review-refused:${event.eventId}")
             completed = true
         } catch (Throwable failure) {
+            revisionReviewStatus(event, 'recovering',
+                'Revision work did not finish. Its retained request will be reconciled; check the proposal thread for recovery or a result. Nothing applied by this request.')
             if (event.review) safeReply(event.channelId, event.threadTs,
                 'Review work did not finish. Its retained intent will be reconciled; no successful revision or application is implied. Use status or reopen review.',
                 "review-interrupted:${event.eventId}")
@@ -594,7 +596,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             if (work.resultingStatus && retained.status == 'ACTIVE') withWriter {
                 if (activeProposal(current)) conversations.save(current.withStatus(work.resultingStatus.toString(), clock.get()))
             }
-            reviewReceipt(event, work.result.toString(), "review-result:${event.eventId}")
+            reviewReceipt(event, work.result.toString(), "review-result:${event.eventId}", 'complete')
             refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
             return
         }
@@ -623,7 +625,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
         if (pending.kind == 'deterministic_review' && pending.actor != event.actorId)
             throw new IllegalArgumentException('That interpretation belongs to another reviewer; request your own interpretation')
         reviewReceipt(event, 'Revision request accepted. Generating a candidate; nothing applied. Closing review does not cancel this request.',
-            "review-accepted:${event.eventId}")
+            "review-accepted:${event.eventId}", 'generating')
         if (pending.kind == 'deterministic_review') {
             replanInThread(event, current, pending.overrides as Map)
         } else {
@@ -678,10 +680,19 @@ final class SmartPlannerDaemon implements AutoCloseable {
         refreshReviewRoot(conversations.find(event.channelId, event.threadTs))
     }
 
-    private void reviewReceipt(MessagingEvent event, String text, String key) {
+    private void reviewReceipt(MessagingEvent event, String text, String key, String revisionPhase = 'refused') {
         PublishedMessage sent = surface.reply(event.channelId, event.threadTs, text, key)
         if (!sent?.delivered() || sent.channelId != event.channelId || sent.threadTs != event.threadTs)
             throw new IllegalStateException('Shared review receipt is incomplete; retain the intent for recovery')
+        revisionReviewStatus(event, revisionPhase, text)
+    }
+
+    private void revisionReviewStatus(MessagingEvent event, String phase, String text) {
+        if (event.review.intent != 'generate' || !(surface instanceof SlackSocketModeMessagingSurface)) return
+        try {
+            ((SlackSocketModeMessagingSurface) surface).reviewResult(event,
+                [screen: 'revision_status', revisionPhase: phase, revisionMessage: text])
+        } catch (Throwable ignored) { /* presentation cannot change durable revision work */ }
     }
 
     private void refreshReviewRoot(ConversationRecord current) {
@@ -957,7 +968,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                         conversations.save(current.withPendingConfirmation([:], clock.get()))
                 }
             }
-            safeReply(event.channelId, event.threadTs, "Feedback failed safely: ${safeError(t)}", "feedback-error:${event.eventId}")
+            String failureText = "Feedback failed safely: ${safeError(t)}"
+            revisionReviewStatus(event, t instanceof IllegalArgumentException ? 'refused' : 'recovering', failureText)
+            safeReply(event.channelId, event.threadTs, failureText, "feedback-error:${event.eventId}")
             if (!(t instanceof IllegalArgumentException) &&
                 (!(t instanceof ProposalRetryable) || deadlineReceipt(event.eventId).deadlineConversation)) throw t
         } finally {
@@ -1210,7 +1223,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             'Request accepted; no placement or risk inventory changed.') : 'Comparison unavailable; inspect the new candidate.'
         String result = "Revision ${next.iteration} published. ${observed} ${(next.overrides.deadlineRisks ?: []).size()} unresolved Deadline risks. Nothing applied. Review the exact successor above."
         conversations.reviewWork(event.eventId, [state: 'COMPLETE', result: result])
-        reviewReceipt(event, result, "review-result:${event.eventId}")
+        reviewReceipt(event, result, "review-result:${event.eventId}", 'complete')
         refreshReviewRoot(next)
     }
 

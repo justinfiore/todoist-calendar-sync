@@ -265,7 +265,41 @@ class ProposalReviewSpec extends Specification {
         !opened.payload.view.blocks.toString().contains('⏳')
         opened.payload.view.blocks.toString().contains('Generate revision')
 
+        when: 'generation stays on an explicit queued and running status screen'
+        interact('generate')
+        def generation = intents.poll(2, TimeUnit.SECONDS)
+
+        then:
+        generation.review.intent == 'generate'
+        generation.review.confirmationHash == 'exact'
+        opened.payload.view.private_metadata == generation.review.sessionToken
+        opened.payload.view.blocks.toString().contains('⏳ Revision request queued')
+        !opened.payload.view.blocks.toString().contains('Generate revision')
+
+        when:
+        surface.reviewResult(generation, [screen: 'revision_status', revisionPhase: 'generating', revisionMessage: 'Generating a candidate; nothing applied.'])
+        opened = calls.poll(2, TimeUnit.SECONDS)
+
+        then:
+        opened.payload.view.blocks.toString().contains('⏳ Generating revision')
+        opened.payload.view.private_metadata == generation.review.sessionToken
+        !opened.payload.view.blocks.toString().contains('Revision ready for review')
+
+        when: 'completion offers explicit successor navigation without retargeting the old candidate'
+        review.latestReference = 'successor'
+        surface.reviewResult(generation, [screen: 'revision_status', revisionPhase: 'complete', revisionMessage: 'Revision 2 published. Nothing applied.'])
+        opened = calls.poll(2, TimeUnit.SECONDS)
+
+        then:
+        opened.payload.view.blocks.toString().contains('✅ Revision ready for review')
+        opened.payload.view.blocks.toString().contains('Revision 2 published. Nothing applied.')
+        opened.payload.view.blocks.toString().contains('Review new revision')
+        opened.payload.view.blocks.toString().contains(review.message.proposalId)
+        !opened.payload.view.blocks.toString().contains('⏳')
+        intents.empty
+
         when: 'a refused replacement clears loading without falsely claiming success'
+        interact('back')
         interact('feedback')
         submission.view.private_metadata = opened.payload.view.private_metadata
         surface.handleReview(submission)

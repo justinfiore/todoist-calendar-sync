@@ -68,6 +68,19 @@ final class SlackReviewViews {
             blocks << [type: 'header', text: plain('Feedback interpretation response')]
             blocks << section('⏳ Loading interpretation… Your interpreted feedback will appear here when it is ready.')
             blocks << [type: 'divider']
+        } else if (screen == 'revision_status') {
+            blocks << [type: 'divider']
+            blocks << [type: 'header', text: plain('Revision generation status')]
+            Map labels = [queued: '⏳ Revision request queued', generating: '⏳ Generating revision…',
+                complete: '✅ Revision ready for review', refused: '⚠️ Revision request needs attention',
+                recovering: '⏳ Revision not finished; recovery pending']
+            blocks << section('*' + (labels[state.revisionPhase] ?: labels.queued) + '*\n' +
+                escape(state.revisionMessage ?: 'Waiting for the planner to process your confirmed request.'))
+            blocks << section('Nothing has been applied. Closing this panel does not cancel accepted work. The proposal thread keeps the progress and result messages.')
+            blocks << [type: 'divider']
+            if (state.revisionPhase == 'complete' && review.latestReference)
+                blocks << actions([button('Review new revision', 'latest', 'primary')])
+            blocks << actions([button('Back to plan', 'back')])
         } else if (screen == 'confirm_feedback') {
             blocks << section('*Confirm temporary planning feedback*')
             blocks << [type: 'divider']
