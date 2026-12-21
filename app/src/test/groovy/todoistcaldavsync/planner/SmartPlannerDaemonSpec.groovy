@@ -1087,6 +1087,41 @@ class SmartPlannerDaemonSpec extends Specification {
         daemon?.close()
     }
 
+    def 'a writer-busy revision confirmation stays pending for recovery'() {
+        given:
+        File state = Files.createTempDirectory('smartplanner-busy-confirmation-').toFile()
+        def now = new AtomicReference<>(initial)
+        def parts = build(state, now, reviewSocket(state, []), validatedOverrides(now), null, null, new ManualScheduler())
+        SmartPlannerDaemon daemon = parts[0]
+        daemon.start()
+        def first = daemon.runNow('daily')
+        def store = new ConversationStore(parts[5].deliveriesDir.resolve('conversations'))
+        Map retained = store.reviewByCandidate('C123', first.threadTs, first.proposalId, first.planHash)
+        daemon.handleEvent(new MessagingEvent(eventId: 'busy-preview', type: 'review_intent', actorId: 'U1',
+            channelId: 'C123', threadTs: first.threadTs, text: 'Give Target report 45 minutes',
+            review: [reference: retained.reference, intent: 'preview', workspace: 'T1']))
+        Map pending = store.find('C123', first.threadTs).pendingConfirmation
+        daemon.@mutationLock.lock()
+
+        when:
+        try {
+            daemon.handleEvent(new MessagingEvent(eventId: 'busy-generate', type: 'review_intent', actorId: 'U1',
+                channelId: 'C123', threadTs: first.threadTs,
+                review: [reference: retained.reference, intent: 'generate', workspace: 'T1', confirmationHash: pending.contentHash]))
+        } finally {
+            daemon.@mutationLock.unlock()
+        }
+
+        then:
+        store.find('C123', first.threadTs).pendingConfirmation.contentHash == pending.contentHash
+        store.find('C123', first.threadTs).pendingConfirmation.confirmedAt == null
+        parts[1].planStore.listPlanIds().size() == 1
+        store.recoverableEventPayloads()*.eventId.contains('busy-generate')
+
+        cleanup:
+        daemon?.close()
+    }
+
     def 'conflicting interpreted date bounds refuse both feedback entry points without a pending confirmation'() {
         given:
         File state = Files.createTempDirectory('smartplanner-conflicting-time-').toFile()

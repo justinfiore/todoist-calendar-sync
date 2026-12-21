@@ -997,6 +997,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 reason: todoistcaldavsync.planner.ai.AiRedactor.redactText(safeError(t), 240).text]))
             revisionReviewStatus(event, t instanceof IllegalArgumentException ? 'refused' : 'recovering', failureText)
             safeReply(event.channelId, event.threadTs, failureText, "feedback-error:${event.eventId}")
+            if (t instanceof ProposalRetryable && !deadlineReceipt(event.eventId).deadlineConversation) {
+                throw t
+            }
             if (!(t instanceof IllegalArgumentException) &&
                 (!(t instanceof ProposalRetryable) || deadlineReceipt(event.eventId).deadlineConversation)) throw t
         } finally {
