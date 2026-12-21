@@ -17,6 +17,43 @@ class Phase7MainCliSpec extends Specification {
     @TempDir
     Path directory
 
+    def 'configured DEBUG file receives SLF4J and bridged JUL once while wire logging stays disabled'() {
+        given:
+        File cfg = directory.resolve('planner.yaml').toFile()
+        cfg.text = 'planner: {}\n'
+        File output = directory.resolve('application.log').toFile()
+        File logging = directory.resolve('log4j.groovy').toFile()
+        logging.text = new File('../conf/log4j.groovy').text.replace('logs/todoist-ical-sync.log', output.path)
+        def julRoot = java.util.logging.Logger.getLogger('')
+        def previousHandlers = julRoot.handlers
+        def previousLevel = julRoot.level
+        previousHandlers.each { julRoot.removeHandler(it) }
+        julRoot.level = java.util.logging.Level.WARNING
+
+        when:
+        2.times {
+            assert TodoistCalDavSync.run(['-f', cfg.path, '-l', logging.path, '--operation', 'invalid'] as String[],
+                new StringBuilder(), new StringBuilder()) == 2
+        }
+        org.slf4j.LoggerFactory.getLogger('todoistcaldavsync.logging.fixture').debug('slf4j-debug-fixture')
+        java.util.logging.Logger.getLogger('todoistcaldavsync.logging.jul.fixture').fine('jul-debug-fixture')
+        org.slf4j.LoggerFactory.getLogger('org.apache.http.wire').debug('private-wire-fixture')
+        java.util.logging.Logger.getLogger('com.google.api.client.http.HttpTransport').fine('private-http-fixture')
+        String text = output.text
+
+        then:
+        text.count('slf4j-debug-fixture') == 1
+        text.count('jul-debug-fixture') == 1
+        !text.contains('private-wire-fixture')
+        !text.contains('private-http-fixture')
+
+        cleanup:
+        julRoot.handlers.each { julRoot.removeHandler(it) }
+        previousHandlers.each { julRoot.addHandler(it) }
+        julRoot.level = previousLevel
+        org.apache.log4j.LogManager.resetConfiguration()
+    }
+
     def "existing main entry point exposes Phase 7 operations and help needs no config"() {
         given:
         def out = new StringBuilder()

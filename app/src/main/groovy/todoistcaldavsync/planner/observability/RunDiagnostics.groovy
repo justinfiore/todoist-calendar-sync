@@ -19,8 +19,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Consumer
 import java.util.function.LongSupplier
 import java.util.function.Supplier
-import java.util.logging.Level
-import java.util.logging.Logger
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 
 /**
  * Bounded, privacy-safe SmartPlanner run diagnostics.
@@ -89,7 +89,7 @@ final class RunDiagnostics {
     static final Set<String> LOCK_KINDS = ['daemon_monitor', 'state_monitor', 'file_lock'] as Set
     static final Set<String> COMMAND_OUTCOMES = ['committed', 'rejected', 'ambiguous'] as Set
 
-    private static final Logger LOG = Logger.getLogger(RunDiagnostics.name)
+    private static final Logger LOG = LoggerFactory.getLogger(RunDiagnostics)
     private static final ThreadLocal<Scope> CURRENT = new ThreadLocal<>()
     private static final RunDiagnostics SHARED = new RunDiagnostics()
 
@@ -157,7 +157,7 @@ final class RunDiagnostics {
         dispatch.daemon = true
         dispatch.start()
         timer?.scheduleAtFixedRate({
-            if (lockOutput.get() && (!liveLocks.isEmpty() || diagnosticDrops.get() || lockOverflow.get() || sinkFailures.get())) {
+            if ((lockOutput.get() || LOG.isDebugEnabled()) && (!liveLocks.isEmpty() || diagnosticDrops.get() || lockOverflow.get() || sinkFailures.get())) {
                 emit([event: 'progress', scope: 'process', heartbeat: true, schema_version: SCHEMA_VERSION,
                     process_instance_id: PROCESS_INSTANCE, timestamp: clock.get().toString()] + lockSnapshot())
             }
@@ -245,7 +245,7 @@ final class RunDiagnostics {
      * required for the caller to unlock.
      */
     void recordLock(Map payload) {
-        if (!lockOutput.get()) return
+        if (!lockOutput.get() && !LOG.isDebugEnabled()) return
         Map event = new LinkedHashMap(payload ?: [:])
         event.event = event.event ?: 'lock_acquired'
         event.lock_schema_version = LOCK_SCHEMA_VERSION
@@ -436,15 +436,14 @@ final class RunDiagnostics {
             String human = event.remove('_human') as String
             if (sink != null) sink.accept(Collections.unmodifiableMap(event))
             String line = JsonOutput.toJson(event)
-            Level level = event.event in ['request_start', 'request_end'] ? Level.FINE : Level.INFO
-            if (level == Level.FINE && !LOG.isLoggable(Level.FINE) && !debugDispatches) return
-            LOG.log(level, line)
+            if (event.event in ['request_start', 'request_end']) LOG.debug(line)
+            else LOG.info(line)
             if (human != null) LOG.info(human)
         } catch (Throwable failure) {
             countDrop(event)
             sinkFailures.incrementAndGet()
             if (sinkFailed.compareAndSet(false, true)) {
-                try { LOG.log(Level.WARNING, 'smartplanner diagnostic sink failed; diagnostic coverage is incomplete') }
+                try { LOG.warn('smartplanner diagnostic sink failed; diagnostic coverage is incomplete') }
                 catch (Throwable ignored) {}
             }
         }
@@ -734,7 +733,7 @@ final class RunDiagnostics {
             totals.attempts.incrementAndGet()
             totals.inFlight.incrementAndGet()
             long started = owner.nanoClock.getAsLong()
-            if (owner.debugDispatches) {
+            if (owner.debugDispatches || LOG.isDebugEnabled()) {
                 emit('request_start', [
                     schema_version: SCHEMA_VERSION, event: 'request_start', run_id: runId, work_id: workId,
                     attempt: attempt, logical_token: token, ordinal: ordinal, provider: provider,
@@ -978,7 +977,7 @@ final class RunDiagnostics {
             else if (failure == 'interrupted') totals.interruptions.incrementAndGet()
             else if (failure == 'response_processing') totals.processing.incrementAndGet()
             scope.finishRequest(request, terminal, status, failure, requestMs)
-            if (scope.owner.debugDispatches) {
+            if (scope.owner.debugDispatches || LOG.isDebugEnabled()) {
                 scope.emit('request_end', [
                     schema_version: SCHEMA_VERSION, event: 'request_end', run_id: scope.runId,
                     logical_token: request.token, ordinal: ordinal, provider: request.provider,

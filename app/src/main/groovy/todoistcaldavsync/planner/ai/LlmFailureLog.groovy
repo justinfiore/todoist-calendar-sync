@@ -2,11 +2,12 @@ package todoistcaldavsync.planner.ai
 
 import groovy.json.JsonOutput
 import java.nio.charset.StandardCharsets
-import org.apache.log4j.Logger
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 
 /** Error-only provider response capture. Never log outbound prompts, headers or credentials. */
 final class LlmFailureLog {
-    private static final Logger LOG = Logger.getLogger(LlmFailureLog.name)
+    private static final Logger LOG = LoggerFactory.getLogger(LlmFailureLog)
     static final int MAX_CHARS = 65536
 
     static void record(LlmRequest request, byte[] body, LlmError error, Integer statusCode) {

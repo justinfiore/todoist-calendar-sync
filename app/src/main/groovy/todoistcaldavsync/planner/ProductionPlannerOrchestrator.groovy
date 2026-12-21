@@ -3,6 +3,8 @@ package todoistcaldavsync.planner
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.yaml.YamlSlurper
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.adapters.*
 import todoistcaldavsync.planner.ai.AiAssistanceService
 import todoistcaldavsync.planner.ai.LlmGateway
@@ -49,7 +51,7 @@ import java.util.function.Supplier
  * Deterministic planning remains separate from all mutation authority.
  */
 final class ProductionPlannerOrchestrator implements AutoCloseable {
-    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(ProductionPlannerOrchestrator.name)
+    private static final Logger LOG = LoggerFactory.getLogger(ProductionPlannerOrchestrator)
     final PlannerConfig plannerConfig
     final ProductionIntegrationConfig integrationConfig
     final PlanStore planStore
@@ -168,7 +170,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         TodoistLifecycleGateway lifecycle = gateway as TodoistLifecycleGateway
         def manager = new RecurrenceLifecycleManager(plannerConfig,
             new LifecycleMarkerWriter(lifecycle, plannerConfig),
-            { String message -> System.err.println("SmartPlanner recurrence: ${message}") },
+            { String message -> LOG.warn("SmartPlanner recurrence: ${message}".toString()) },
             new todoistcaldavsync.planner.recurrence.NativeEditAdoption(plannerConfig, applicationState, lifecycle))
         def state = new ItemsSyncStateStore(integrationConfig.applicationsDir.resolve('recurrence'))
         new TodoistItemsPoller(lifecycle, state, { Map item ->
@@ -287,6 +289,32 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                          String confirmedPlanId, List<Task> inventory, Map captured = null, Closure validateCapture = null,
                          Map<String, Map> timeConstraints = [:]) {
         if (captured == null) new MigrationState(applicationState.directory).requireAuthority('planning')
+        if (LOG.isDebugEnabled()) {
+            LOG.debug('smartplanner planning_inputs ' + JsonOutput.toJson([
+                runId: RunDiagnostics.current()?.runId, rangeStart: rangeStart.toString(), rangeEnd: rangeEnd.toString(),
+                now: now.toString(), timezone: plannerConfig.timezone.id, previousPlanId: previousPlanId,
+                inventoryCount: inventory.size(), candidateCount: tasks.size(), eventCount: events.size(),
+                bufferMinutes: plannerConfig.stability.minimumBufferBetweenBlocksMinutes,
+                freezeWithin: plannerConfig.stability.freezeWithin.toString(),
+                keepManualMoves: plannerConfig.stability.keepManualMoves]))
+            inventory.each { Task task ->
+                Task candidate = tasks.find { it.id == task.id }
+                LOG.debug('smartplanner planning_task ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    taskId: task.id, eligible: plannerConfig.planningEligible(task), candidate: candidate != null,
+                    priority: task.priority, projectId: task.projectId, manual: task.manual, allDayDue: task.allDayDue,
+                    dueTime: task.dueTime?.toString(), deadline: task.deadline?.toString(),
+                    sourceDueDate: task.todoistDue?.date,
+                    manualEligible: !task.manual || task.allDayDue,
+                    routeEligible: plannerConfig.routing == null || plannerConfig.projectionDestination(task) != null,
+                    labelEligible: !plannerConfig.schedulingEligibleLabels || task.labels.any { label ->
+                        plannerConfig.schedulingEligibleLabels.any { it.equalsIgnoreCase(label) }
+                    },
+                    durationMinutes: (candidate ?: task).effectiveDuration.toMinutes(),
+                    durationSource: (candidate ?: task).durationSource,
+                    timeConstraints: timeConstraints[task.id] ?: [:]]))
+            }
+        }
         List<CalendarEvent> classified = new EventClassifier(plannerConfig).classifyAll(events)
         Plan previous = plannerConfig.routing == null ? loadPrevious(previousPlanId ?: integrationConfig.previousPlanId) : null
         Set<String> frozen = overrides.freeze_task_ids instanceof Collection
@@ -309,6 +337,12 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                     !plannerConfig.stability.freezeWithin.isZero() && !block.start.isBefore(now) &&
                         !block.start.isAfter(now.plus(plannerConfig.stability.freezeWithin)) ?
                             "automatic freeze window (${plannerConfig.stability.freezeWithin})" : 'protected group membership'
+                if (LOG.isDebugEnabled()) LOG.debug('smartplanner planning_retained ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    taskIds: block.taskIds, start: block.start.atZone(plannerConfig.timezone).toString(),
+                    end: block.end.atZone(plannerConfig.timezone).toString(), frozen: block.frozen,
+                    manualOverride: block.manualOverride, focusBlock: block.focusBlock,
+                    protection: protection, source: routed.source]))
                 block.taskIds.each { String id ->
                     def member = block.intervalFor(id)
                     def conflict = bounds.retainedConflict(inventory.find { it.id == id }, member.start, member.end, protection)
@@ -363,9 +397,32 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             if (routed != null) plan = builder.humanDiff(PlanDiffFormatter.toMarkdown(plan, plannerConfig.timezone)).build()
         }
         inPhase(RunDiagnostics.current(), 'plan_persist') { planStore.save(plan) }
+        LOG.info('smartplanner planning_result ' + JsonOutput.toJson([
+            runId: RunDiagnostics.current()?.runId, planId: plan.id, previousPlanId: previousPlanId,
+            rangeStart: rangeStart.toString(), rangeEnd: rangeEnd.toString(), timezone: plannerConfig.timezone.id,
+            scheduledTasks: plan.scheduledBlocks.sum(0) { it.taskIds.size() }, unscheduledTasks: plan.unscheduled.size(),
+            changes: plan.changes.countBy { it.type }]))
+        if (LOG.isDebugEnabled()) {
+            plan.changes.each { change ->
+                LOG.debug('smartplanner planning_change ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    planId: plan.id, taskId: change.taskId, type: change.type,
+                    previousStart: change.previousStart?.atZone(plannerConfig.timezone)?.toString(),
+                    previousEnd: change.previousEnd?.atZone(plannerConfig.timezone)?.toString(),
+                    newStart: change.newStart?.atZone(plannerConfig.timezone)?.toString(),
+                    newEnd: change.newEnd?.atZone(plannerConfig.timezone)?.toString()]))
+            }
+            plan.unscheduled.each { item ->
+                LOG.debug('smartplanner planning_unscheduled ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    planId: plan.id, taskId: item.task.id, code: item.code,
+                    requiredMinutes: item.task.effectiveDuration.toMinutes(),
+                    timeConstraints: timeConstraints[item.task.id] ?: [:]]))
+            }
+        }
         plan.explanations.findAll { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }.each { conflict ->
             // Task IDs identify affected work without logging task titles, feedback prose or model input/output.
-            LOG.warning('smartplanner temporary_feedback_not_satisfied ' + JsonOutput.toJson([
+            LOG.warn('smartplanner temporary_feedback_not_satisfied ' + JsonOutput.toJson([
                 planId: plan.id, previousPlanId: previousPlanId, taskId: conflict.subjectId,
                 code: conflict.code] + conflict.details))
         }

@@ -172,7 +172,8 @@ class CalendarRunJournalSpec extends Specification {
 
     def 'OS ownership is released when a separate JVM is forcibly killed'() {
         given:
-        String cp = [CalendarRunJournal, groovy.ui.GroovyMain, groovy.json.JsonOutput].collect {
+        String cp = [CalendarRunJournal, groovy.ui.GroovyMain, groovy.json.JsonOutput,
+                     org.slf4j.LoggerFactory, org.slf4j.reload4j.Reload4jLoggerFactory, org.apache.log4j.Logger].collect {
             Path.of(it.protectionDomain.codeSource.location.toURI()).toString()
         }.unique().join(File.pathSeparator)
         String source = '''

@@ -915,18 +915,20 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
             waits << millis
             now.updateAndGet { it.plusMillis(millis) }
         })
-        def logger = java.util.logging.Logger.getLogger(GoogleCalendarApiGateway.name)
-        def handler = new java.util.logging.Handler() {
-            @Override void publish(java.util.logging.LogRecord record) {
-                if (record.message.startsWith('Google Calendar rate limit HTTP 429')) {
+        def logger = org.apache.log4j.Logger.getLogger(GoogleCalendarApiGateway.name)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.WARN
+        def handler = new org.apache.log4j.AppenderSkeleton() {
+            @Override protected void append(org.apache.log4j.spi.LoggingEvent record) {
+                if (record.renderedMessage.startsWith('Google Calendar rate limit HTTP 429')) {
                     entered.countDown()
                     release.await(10, java.util.concurrent.TimeUnit.SECONDS)
                 }
             }
-            @Override void flush() {}
+            @Override boolean requiresLayout() { false }
             @Override void close() {}
         }
-        logger.addHandler(handler)
+        logger.addAppender(handler)
         def workers = java.util.concurrent.Executors.newFixedThreadPool(2)
 
         when:
@@ -951,7 +953,8 @@ class GoogleCalendarApiGatewayWireMockSpec extends Specification {
 
         cleanup:
         release?.countDown()
-        if (handler != null) logger.removeHandler(handler)
+        if (handler != null) logger.removeAppender(handler)
+        logger.level = previousLevel
         workers?.shutdownNow()
     }
 

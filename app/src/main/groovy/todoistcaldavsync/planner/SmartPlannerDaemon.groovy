@@ -1,6 +1,8 @@
 package todoistcaldavsync.planner
 
 import groovy.json.JsonOutput
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.ai.AssistanceResult
 import todoistcaldavsync.planner.ai.LlmError
@@ -33,6 +35,7 @@ import java.util.function.Supplier
 
 /** Long-running multi-horizon planning and feedback lifecycle. */
 final class SmartPlannerDaemon implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(SmartPlannerDaemon)
     private final ProductionPlannerOrchestrator orchestrator
     private final ProductionIntegrationConfig config
     private final MessagingSurface surface
@@ -499,6 +502,10 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     errorClass: error?.errorClass?.name(), reasonCode: error?.reasonCode,
                     statusCode: error?.statusCode,
                     outcome: !suggestion?.accepted ? 'REJECTED' : (!suggestion.bundle?.suggestions ? 'EMPTY' : 'ACCEPTED')])
+                LOG.info('smartplanner feedback_interpretation ' + JsonOutput.toJson([
+                    correlationId: correlation, eventId: event.eventId, planId: conversation.planId,
+                    accepted: suggestion?.accepted == true, suggestionCount: suggestion?.bundle?.suggestions?.size() ?: 0,
+                    audit: audit, errorClass: error?.errorClass?.name(), reasonCode: error?.reasonCode]))
                 if (!suggestion?.accepted) {
                     refusalReason = temporaryFeedbackError(error)
                     throw new IllegalArgumentException('interpretation rejected')
@@ -521,6 +528,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                     throw new IllegalArgumentException('The proposal changed; request fresh review')
                 conversations.save(conversation.withPendingConfirmation(pending, clock.get()))
             }
+            LOG.info('smartplanner feedback_confirmation_ready ' + JsonOutput.toJson([
+                correlationId: correlation, eventId: event.eventId, planId: conversation.planId,
+                kind: pending.kind, expiresAt: pending.expiresAt]))
             String confirmation = socket ? 'Confirm Generate revision in this popup; reopening requires a fresh interpretation.' :
                 "Reply with a configured replan phrase in this proposal thread, or run `${config.slack.command ?: '/smartplanner'} replan ${conversation.runName}` without feedback, to confirm this interpretation."
             safeReply(event.channelId, event.threadTs, interpretation + '\nNothing applied. ' + confirmation,
@@ -557,6 +567,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 conversations.reviewWork(workKey, [outcome: 'REFUSED', reasonCode: reasonCode])
             }
             conversations.reviewWork(workKey, [correlationId: correlation, stage: stage])
+            LOG.warn('smartplanner feedback_preview_refused ' + JsonOutput.toJson([
+                correlationId: correlation, eventId: event.eventId, planId: conversation.planId,
+                stage: stage, reasonCode: reasonCode]))
             String refusal = "Temporary feedback was not accepted: ${refusalReason}. Reference: ${correlation}. No source fields or Calendar entries changed."
             safeReply(event.channelId, event.threadTs, refusal, "review-refused:${event.eventId}")
             socket?.reviewResult(event, [screen: 'feedback', notice: refusal])
@@ -979,6 +992,9 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 }
             }
             String failureText = "Feedback failed safely: ${safeError(t)}"
+            LOG.warn('smartplanner feedback_failed ' + JsonOutput.toJson([
+                eventId: event.eventId, planId: conversation.planId, errorClass: t.class.simpleName,
+                reason: todoistcaldavsync.planner.ai.AiRedactor.redactText(safeError(t), 240).text]))
             revisionReviewStatus(event, t instanceof IllegalArgumentException ? 'refused' : 'recovering', failureText)
             safeReply(event.channelId, event.threadTs, failureText, "feedback-error:${event.eventId}")
             if (!(t instanceof IllegalArgumentException) &&
@@ -1713,7 +1729,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 runtimeStatus[name] = [state: 'RETRYABLE_FAILURE', at: clock.get().toString(),
                     error: safeError(t), retryAttempt: attempt, retryIn: Duration.ofMillis(delay).toString(),
                     nextRunAt: clock.get().plusMillis(delay).toString()]
-                System.err.println("SmartPlanner run ${name} failed; retry ${attempt} in ${delay}ms: ${safeError(t)}")
+                LOG.warn("SmartPlanner run ${name} failed; retry ${attempt} in ${delay}ms: ${safeError(t)}".toString())
                 if (started.get() && !scheduler.isShutdown() && scheduledRetries.add(name)) {
                     try {
                         scheduler.schedule({
@@ -1770,7 +1786,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
                 }.take(16).collect { [class: it.className, method: it.methodName, line: it.lineNumber] }]
                 cause = cause.cause
             }
-            System.err.println('SmartPlanner sync failure ' + JsonOutput.toJson([
+            LOG.error('SmartPlanner sync failure ' + JsonOutput.toJson([
                 event: 'sync_failure', retry_attempt: attempt, retry_delay_ms: delay, causes: causes]))
             if (isFatalRequiredProviderAuth(failure)) requestFatalShutdown(failure)
         }
@@ -1788,7 +1804,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
             runtimeStatus['todoist-items'] = [state: 'RETRYABLE_FAILURE', at: clock.get().toString(),
                 error: safeError(t), nextRunAt: clock.get().plus(TodoistItemsPoller.POLL_INTERVAL).toString()]
             if (isFatalRequiredProviderAuth(t)) requestFatalShutdown(t)
-            else System.err.println("SmartPlanner Todoist items poll failed: ${safeError(t)}")
+            else LOG.warn("SmartPlanner Todoist items poll failed: ${safeError(t)}".toString())
         }
     }
 
@@ -1852,7 +1868,7 @@ final class SmartPlannerDaemon implements AutoCloseable {
     }
 
     private void requestFatalShutdown(Throwable failure) {
-        System.err.println("SmartPlanner fatal required-provider authentication failure: ${safeError(failure)}")
+        LOG.error("SmartPlanner fatal required-provider authentication failure: ${safeError(failure)}".toString())
         fatalFailure = failure
         started.set(false)
         scheduler.shutdown()
@@ -1887,17 +1903,17 @@ final class SmartPlannerDaemon implements AutoCloseable {
 
     private PublishedMessage safeReply(String channel, String thread, String text, String key) {
         try { surface.reply(channel, thread, text, key) }
-        catch (Throwable t) { System.err.println("SmartPlanner reply failed: ${safeError(t)}"); null }
+        catch (Throwable t) { LOG.warn("SmartPlanner reply failed: ${safeError(t)}".toString()); null }
     }
 
     private void safeStatus(String channel, String thread) {
         try { surface.setWorkingStatus(channel, thread, config.slack.workingStatus.toString(), config.slack.loadingMessages as List<String>) }
-        catch (Throwable t) { System.err.println("SmartPlanner status update failed non-fatally: ${safeError(t)}") }
+        catch (Throwable t) { LOG.warn("SmartPlanner status update failed non-fatally: ${safeError(t)}".toString()) }
     }
 
     private void safeClearStatus(String channel, String thread) {
         try { surface.clearWorkingStatus(channel, thread) }
-        catch (Throwable t) { System.err.println("SmartPlanner status clear failed non-fatally: ${safeError(t)}") }
+        catch (Throwable t) { LOG.warn("SmartPlanner status clear failed non-fatally: ${safeError(t)}".toString()) }
     }
 
     private String formatStatus() {

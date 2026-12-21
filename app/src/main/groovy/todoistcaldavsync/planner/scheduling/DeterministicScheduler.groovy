@@ -1,5 +1,8 @@
 package todoistcaldavsync.planner.scheduling
 
+import groovy.json.JsonOutput
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.MemberInterval
 import todoistcaldavsync.planner.domain.Plan
@@ -13,6 +16,7 @@ import todoistcaldavsync.planner.domain.WeatherEvaluation
 import todoistcaldavsync.planner.domain.WeatherForecast
 import todoistcaldavsync.planner.scheduling.ProjectBatcher.SchedulingUnit
 import todoistcaldavsync.planner.recurrence.DuePreferenceCodec
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -47,6 +51,7 @@ import java.util.TreeSet
  * proposed changes/exceptions rather than silently kept.
  */
 class DeterministicScheduler {
+    private static final Logger LOG = LoggerFactory.getLogger(DeterministicScheduler)
     private final PlannerConfig config
     private final PlanScorer scorer
     private final DeadlinePolicy deadlinePolicy
@@ -657,17 +662,22 @@ class DeterministicScheduler {
             MutableSlot slot = remaining[i]
             Instant usableStart = slot.start.isBefore(rangeStart) ? rangeStart : slot.start
             Instant usableEnd = slot.end.isAfter(outerBound) ? outerBound : slot.end
-            if (!usableEnd.isAfter(usableStart)) {
-                continue
-            }
             long avail = Duration.between(usableStart, usableEnd).toMinutes()
-            if (avail < need) {
+            if (!usableEnd.isAfter(usableStart) || avail < need) {
+                if (LOG.isDebugEnabled()) LOG.debug('smartplanner placement_slot_rejected ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    taskIds: orderedMembers*.id, start: slot.start.atZone(config.timezone).toString(),
+                    end: slot.end.atZone(config.timezone).toString(), requiredMinutes: need,
+                    usableMinutes: Math.max(0L, avail), outerBound: outerBound.toString(),
+                    code: usableEnd.isAfter(usableStart) ? 'duration_does_not_fit' : 'outside_deadline_or_range']))
                 continue
             }
 
             List<Instant> candidateStarts = candidateStartsForSlot(
                 unit, orderedMembers, usableStart, usableEnd, need, previousByTask, forecast
             )
+            Map<String, Integer> rejected = [:].withDefault { 0 }
+            Placement slotBest = null
             // Usable fragment for scoring: clip to outer bound so fragmentation ignores capacity past it
             TimeSlot faux = TimeSlot.builder().start(usableStart).end(usableEnd).build()
             boolean batched = unit.focusBlock && orderedMembers.size() > 1
@@ -681,16 +691,24 @@ class DeterministicScheduler {
                     Instant mEnd = cursor + t.effectiveDuration
                     if (constraintDeadline(t) != null && mEnd.isAfter(constraintDeadline(t))) {
                         membersOk = false
+                        rejected.deadline++
                     }
                     if (mEnd.isAfter(usableEnd)) {
                         membersOk = false
+                        rejected.slot_end++
                     }
-                    if (!timeConstraints.allows(t.id, cursor, mEnd)) membersOk = false
+                    if (!timeConstraints.allows(t.id, cursor, mEnd)) {
+                        membersOk = false
+                        rejected.temporary_time_constraint++
+                    }
                     if (t.manual && t.allDayDue) {
                         def date = DuePreferenceCodec.preferredDate(t, config.timezone)
                         Instant dateStart = date.atStartOfDay(config.timezone).toInstant()
                         Instant dateEnd = date.plusDays(1).atStartOfDay(config.timezone).toInstant()
-                        if (cursor.isBefore(dateStart) || mEnd.isAfter(dateEnd)) membersOk = false
+                        if (cursor.isBefore(dateStart) || mEnd.isAfter(dateEnd)) {
+                            membersOk = false
+                            rejected.manual_date++
+                        }
                     }
                     memberStarts[t.id] = cursor
                     memberEnds[t.id] = mEnd
@@ -705,6 +723,7 @@ class DeterministicScheduler {
                 }
                 // Bilateral buffer vs already occupied blocks (and remaining free capacity).
                 if (!canOccupy(remaining, occupied, start, end, bufferMinutes, rangeStart, rangeEnd)) {
+                    rejected.occupied_or_buffer++
                     continue
                 }
 
@@ -731,6 +750,7 @@ class DeterministicScheduler {
                     }
                 }
                 if (!weatherOk) {
+                    rejected.weather++
                     continue
                 }
                 weatherBonusPrimary = weatherBonusByMember[primary.id] ?: 0L
@@ -759,6 +779,7 @@ class DeterministicScheduler {
                 }
                 long score = foldMemberScores(memberScores)
                 if (score == PlanScorer.INFEASIBLE) {
+                    rejected.infeasible_score++
                     continue
                 }
 
@@ -798,8 +819,11 @@ class DeterministicScheduler {
                 }
                 if (!hardCommitmentsStillFit(others, remaining, occupied, start, end,
                     bufferMinutes, rangeStart, rangeEnd, now)) {
+                    rejected.hard_commitment_reservation++
                     continue
                 }
+                if (slotBest == null || candidate.score > slotBest.score ||
+                    (candidate.score == slotBest.score && candidate.start.isBefore(slotBest.start))) slotBest = candidate
                 long displacement = orderedMembers.sum { scorer.dateDisplacement(it, candidate.memberStarts[it.id]) } as long
                 long bestDisplacement = best == null ? Long.MAX_VALUE :
                     orderedMembers.sum { scorer.dateDisplacement(it, best.memberStarts[it.id]) } as long
@@ -810,6 +834,14 @@ class DeterministicScheduler {
                     best = candidate
                 }
             }
+            if (LOG.isDebugEnabled()) LOG.debug('smartplanner placement_slot_evaluated ' + JsonOutput.toJson([
+                runId: RunDiagnostics.current()?.runId,
+                taskIds: orderedMembers*.id, start: usableStart.atZone(config.timezone).toString(),
+                end: usableEnd.atZone(config.timezone).toString(), requiredMinutes: need,
+                candidateStarts: candidateStarts.size(), rejectionCounts: rejected,
+                bestScore: slotBest?.score, bestStart: slotBest?.start?.atZone(config.timezone)?.toString(),
+                bestEnd: slotBest?.end?.atZone(config.timezone)?.toString(),
+                selectedSoFar: best?.start?.atZone(config.timezone)?.toString()]))
         }
         // When all hard work cannot fit, retain the original priority/deadline ordering
         // rather than leaving this hard unit unscheduled to protect a later peer.

@@ -10,6 +10,8 @@ import com.slack.api.socket_mode.SocketModeClient.Backend
 import com.slack.api.bolt.socket_mode.SocketModeApp
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.adapters.SlackMessagePages
 import todoistcaldavsync.planner.adapters.SlackMessagingGateway
 import todoistcaldavsync.planner.domain.DeliveryReceipt
@@ -34,6 +36,7 @@ import java.util.function.Consumer
 
 /** Slack Socket Mode inbound events plus channel/thread Web API delivery. */
 final class SlackSocketModeMessagingSurface implements MessagingSurface {
+    private static final Logger LOG = LoggerFactory.getLogger(SlackSocketModeMessagingSurface)
     private static enum Admission { ACCEPTED, INVALID, BUSY }
     private final Map config
     private final Closure<String> envLookup
@@ -466,7 +469,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         if (event == null) return Admission.INVALID
         int maxChars = (config.maxEventTextChars ?: 4000) as int
         if ((event.text ?: '').length() > maxChars) {
-            System.err.println("SmartPlanner ignored oversized Slack event ${event.eventId ?: 'unknown'}")
+            LOG.warn("SmartPlanner ignored oversized Slack event ${event.eventId ?: 'unknown'}".toString())
             return Admission.INVALID
         }
         ExecutorService lane = !recovering && informationalCommand(event) ? informationalCallbacks : callbacks
@@ -483,7 +486,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                         todoistcaldavsync.planner.observability.RunDiagnostics.admitted(workId) { handler?.accept(event) }
                         return
                     } catch (Throwable t) {
-                        System.err.println("SmartPlanner Slack event attempt ${attempt} failed: ${t.class.simpleName}: ${t.message}")
+                        LOG.warn("SmartPlanner Slack event attempt ${attempt} failed: ${t.class.simpleName}".toString())
                         if (recovering || attempt == 3) return
                         try { Thread.sleep(100L * attempt) }
                         catch (InterruptedException interrupted) {

@@ -438,7 +438,11 @@ class ProjectionMembershipE2ESpec extends Specification {
         def surface = new InMemoryMessagingSurface()
         def daemon = new SmartPlannerDaemon(app, surface, { now.get() }, scheduler)
         def failureLog = new ByteArrayOutputStream()
-        PrintStream previousError = System.err
+        def logger = org.apache.log4j.Logger.getLogger(SmartPlannerDaemon)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.ERROR
+        def appender = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%m%n'), failureLog)
+        logger.addAppender(appender)
 
         when:
         daemon.start()
@@ -454,12 +458,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         when:
         now.set(now.get().plusSeconds(60))
         unavailableDestination = 'family'
-        try {
-            System.setErr(new PrintStream(failureLog, true, 'UTF-8'))
-            scheduler.polls[0].run()
-        } finally {
-            System.setErr(previousError)
-        }
+        scheduler.polls[0].run()
 
         then:
         daemon.statusSnapshot().sync.state == 'RETRYABLE_FAILURE'
@@ -498,6 +497,9 @@ class ProjectionMembershipE2ESpec extends Specification {
         !directory.resolve('plans').toFile().exists()
 
         cleanup:
+        logger.removeAppender(appender)
+        logger.level = previousLevel
+        appender.close()
         daemon?.close()
     }
 
@@ -814,14 +816,15 @@ class ProjectionMembershipE2ESpec extends Specification {
         tasks.d = tasks.a + [id: 'd', content: 'Unprotected control', due: null]
         String beforeTasks = JsonOutput.toJson(tasks), beforeEvents = JsonOutput.toJson(events)
         def logBytes = new ByteArrayOutputStream()
-        def logHandler = new java.util.logging.StreamHandler(logBytes, new java.util.logging.SimpleFormatter())
-        def logger = java.util.logging.Logger.getLogger(ProductionPlannerOrchestrator.name)
-        logger.addHandler(logHandler)
+        def logHandler = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%m%n'), logBytes)
+        def logger = org.apache.log4j.Logger.getLogger(ProductionPlannerOrchestrator.name)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.WARN
+        logger.addAppender(logHandler)
 
         when:
         Plan revised = app.previewConfirmedAi(conversation, 'U1')
         Plan loaded = app.planStore.load(revised.id)
-        logHandler.flush()
         def message = new todoistcaldavsync.planner.messaging.MessageRenderer(ZoneId.of('UTC'), 'C123')
             .renderProposal(loaded, start, 'daily', java.time.Duration.ofDays(1), null, 2)
 
@@ -845,7 +848,8 @@ class ProjectionMembershipE2ESpec extends Specification {
         JsonOutput.toJson(events) == beforeEvents
 
         cleanup:
-        logger?.removeHandler(logHandler)
+        logger?.removeAppender(logHandler)
+        logger.level = previousLevel
         logHandler?.close()
 
         where:

@@ -10,7 +10,7 @@ import com.google.api.client.auth.oauth2.Credential;
 
 import groovy.util.logging.*
 
-@Log4j
+@Slf4j
 class GoogleOAuthRequestInterceptor implements HttpRequestInterceptor {
 
     Credential credential = null
@@ -32,7 +32,7 @@ class GoogleOAuthRequestInterceptor implements HttpRequestInterceptor {
             }
         }
         def accessToken = credential.getAccessToken()
-        log.trace("Set header: Authorization: Bearer " + accessToken)
+        log.trace('Set OAuth Authorization header')
         request.setHeader("Authorization", "Bearer " + accessToken)
     }
 

@@ -94,6 +94,37 @@ class DeterministicSchedulerSpec extends Specification {
         [slot('09:00', '12:00'), slot('13:00', '17:00')]
     }
 
+    def 'DEBUG decisions explain a short gap and a constrained placement without task prose'() {
+        given:
+        def logger = org.apache.log4j.Logger.getLogger(DeterministicScheduler)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.DEBUG
+        def output = new StringWriter()
+        def appender = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%m%n'), output)
+        logger.addAppender(appender)
+        def bounded = task(id: 'bounded', content: 'Private task text', minutes: 45)
+        def constrained = new DeterministicScheduler(baseConfig(), new WeatherEvaluator(baseConfig()),
+            [bounded: [not_before: slot('14:00', '15:00').start.toString()]])
+
+        when:
+        Plan plan = constrained.propose([bounded], [slot('09:00', '09:20'), slot('13:00', '16:00')], dayStart, dayEnd, now)
+        def rows = output.toString().readLines().collect { line ->
+            new groovy.json.JsonSlurper().parseText(line.substring(line.indexOf('{')))
+        }
+
+        then:
+        plan.scheduledBlocks.size() == 1
+        plan.scheduledBlocks[0].start == slot('14:00', '15:00').start
+        rows.any { it.code == 'duration_does_not_fit' && it.usableMinutes == 20 && it.requiredMinutes == 45 }
+        rows.any { it.rejectionCounts?.temporary_time_constraint > 0 && it.bestScore != null && it.taskIds == ['bounded'] }
+        !output.toString().contains('Private task text')
+
+        cleanup:
+        logger.removeAppender(appender)
+        logger.level = previousLevel
+        appender.close()
+    }
+
     def 'temporary time bounds find interior placements without changing source dates'() {
         given:
         def cfg = baseConfig()
