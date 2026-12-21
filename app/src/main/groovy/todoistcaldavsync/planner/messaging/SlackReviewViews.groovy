@@ -146,6 +146,7 @@ final class SlackReviewViews {
                 blocks << [type: 'actions', elements: [[type: 'datepicker', action_id: 'review_date', initial_date: date,
                     placeholder: plain('Agenda date')], button(state.includeUnchanged ? 'Hide unchanged context' : 'Show unchanged context', 'unchanged')]]
                 blocks << section("*By day · ${escape(date)}*\nProposed-placement agenda only. Omitted time is not proof of free capacity. Whole-week grids are deferred.")
+                blocks << actions([button(state.detailedReasoning ? 'Hide detailed reasoning' : 'Show detailed reasoning', 'reasoning')])
                 entries = f.agenda.findAll { Map row ->
                     row.start && Instant.parse(row.start).atZone(ZoneId.of(f.zone)).toLocalDate().toString() <= date &&
                         Instant.parse(row.end).minusNanos(1).atZone(ZoneId.of(f.zone)).toLocalDate().toString() >= date &&
@@ -153,6 +154,7 @@ final class SlackReviewViews {
                 }.sort { a, b -> a.start <=> b.start }
             } else {
                 blocks << section('*Changes · Calendar baseline → candidate*')
+                blocks << actions([button(state.detailedReasoning ? 'Hide detailed reasoning' : 'Show detailed reasoning', 'reasoning')])
                 entries = f.changes
             }
             int pages = Math.max(1, (int) Math.ceil(entries.size() / (double) PAGE_SIZE))
@@ -164,7 +166,7 @@ final class SlackReviewViews {
             blocks << section("${entries.size()} entries · Page ${page + 1} of ${pages}")
             if (!visible) blocks << section('No entries for this section/date and filter.')
             visible.eachWithIndex { Map row, int index ->
-                blocks << [type: 'section', text: [type: 'mrkdwn', text: summary(row, f.zone.toString()).take(2800)],
+                blocks << [type: 'section', text: [type: 'mrkdwn', text: summary(row, f.zone.toString(), state.detailedReasoning == true).take(2800)],
                     accessory: button('Task detail', "task_${index}")]
             }
             List<Map> paging = []
@@ -242,13 +244,21 @@ final class SlackReviewViews {
             'Date bounds outside this range leave tasks unscheduled here; they do not extend the range.\n' +
             'Protected placements cannot be moved by temporary feedback. The revision keeps them in place and explains any feedback it could not satisfy.'
     }
-    static String summary(Map row, String zone) {
+    static String reasoning(Map row) {
+        List<String> lines = []
+        if (row.priority) lines << "Todoist priority ${5 - (row.priority as int)} (weight ${[1:40,2:120,3:250,4:400][row.priority as int] ?: 0})"
+        if (row.deadline) lines << "Deadline ${row.deadline}"
+        if (row.durationMinutes) lines << "Duration ${row.durationMinutes} minutes"
+        if (row.score != null) lines << "Placement score ${row.score}"
+        lines ? "\nDetailed reasoning:\n" + lines.collect { "- ${escape(it)}" }.join('\n') : ''
+    }
+    static String summary(Map row, String zone, boolean detailed = false) {
         "${row.number ? row.number.toString() + '. ' : ''}${link(row)}${row.unchanged ? ' · Unchanged context' : ''}\n" +
             "${escape(row.effect ?: row.type ?: row.mode ?: 'Proposed placement')}\n" +
             (row.previousStart ? "Now / previous: ${formatTime(row.previousStart, zone)} → ${formatTime(row.previousEnd, zone)}\n" : '') +
             (row.start ? "Proposed: ${formatTime(row.start, zone)} → ${formatTime(row.end, zone)}\n" : '') +
             (row.number ? "Project: ${escape((row.projectName ?: row.projectId ?: 'Unavailable').toString().take(160))} · Deadline: ${escape(row.deadlineDate)} · ${escape(row.mode)} · ${escape(row.priority)}\n" : '') +
-            "${escape(row.eligibility ?: '')}\n${escape(localDates(row.reason ?: 'Reason unavailable', zone).take(500))}"
+            "${escape(row.eligibility ?: '')}\n${escape(localDates(row.reason ?: 'Reason unavailable', zone).take(500))}${detailed ? reasoning(row) : ''}"
     }
     static String detail(Map row, String zone) {
         // Plain full title is separate so a long link is never cut across blocks.

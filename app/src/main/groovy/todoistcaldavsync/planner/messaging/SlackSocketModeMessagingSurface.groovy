@@ -288,6 +288,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             state.putAll([entry: state.visible[index], screen: 'detail', detailPage: 0])
         } else if (name in ['risks', 'feedback_conflicts']) state.putAll([section: name, page: 0, screen: 'plan'])
         else if (name == 'unchanged') { state.includeUnchanged = !state.includeUnchanged; state.page = 0 }
+        else if (name == 'reasoning') { state.detailedReasoning = !state.detailedReasoning; state.page = 0 }
         else if (name == 'back') state.screen = 'plan'
         else if (name == 'confirm_apply') state.screen = 'apply'
         else if (name == 'feedback') state.putAll([screen: 'feedback', detailPage: 0])
