@@ -202,7 +202,25 @@ final class RoutedScheduleReconciler {
         if (op.intent.routingFingerprint != config.routing.fingerprint || op.outcomes.values().any { it.state == 'conflict' }) {
             throw new IllegalStateException('forward operation conflict or routing drift requires review')
         }
-        op.intent.tasks.values().each { writer.preflight(PlanStore.taskFromMap(it as Map)) }
+        try {
+            op.intent.tasks.values().each { writer.preflight(PlanStore.taskFromMap(it as Map)) }
+        } catch (IllegalStateException failure) {
+            // Only an untouched update may yield to fresh reconciliation. Unknown/attempted writes
+            // retain the original intent so recovery cannot mistake an application write for a human edit.
+            Map resource = op.intent.resources.size() == 1 ? op.intent.resources.values().first() : null
+            if (failure.message != 'Task changed since verified baseline; reconciliation required' ||
+                resource?.action != 'update' || !(resource.before instanceof Map) ||
+                op.outcomes.values().any { it != [state: 'pending'] }) throw failure
+            CalendarEvent before = ProjectionMetadata.eventFromMap(resource.before as Map)
+            CalendarEvent observed = calendar.readResource(before.calendarName, before.id)
+            ProjectionMetadata.requireResourceUnchanged(before, observed)
+            ProjectionMetadata.requireResourceUnchanged(before, calendar.findEventByUid(before.uid))
+            Map currentTasks = op.intent.tasks.collectEntries { taskId, ignored ->
+                [(taskId): PlanStore.taskToMap(writer.readActive(taskId.toString()))]
+            }
+            store.supersedeUnattemptedForward(id, observed, currentTasks)
+            return [status: 'superseded', id: id]
+        }
         String resource = op.intent.resources.keySet().first()
         Map intent = op.intent.resources[resource]
         CalendarEvent target = ProjectionMetadata.eventFromMap(intent.event as Map)

@@ -20,6 +20,7 @@ import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.recurrence.*
 import todoistcaldavsync.planner.state.ApplicationStateStore
 import todoistcaldavsync.planner.state.ConversationStore
+import todoistcaldavsync.planner.state.PlanStore
 import todoistcaldavsync.planner.migration.MigrationState
 import todoistcaldavsync.planner.migration.LegacyCalendarMigration
 import todoistcaldavsync.planner.writeback.CalendarWritebackDecision
@@ -2361,6 +2362,75 @@ class ProjectionMembershipE2ESpec extends Specification {
         mutations.count { it.startsWith('create:') } == 3
         store.loadProjections().values().count { it.status == 'current' } == 1
         taskWrites.empty
+    }
+
+    def 'unattempted stale forward recovery retains audit evidence and reconciles fresh task edits'() {
+        given:
+        events.clear()
+        sync().project(normalize(tasks.a))
+        CalendarEvent before = liveEvents().first()
+        tasks.a.due.date = '2026-11-24T20:00:00Z'
+        tasks.a.updated_at = '2026-11-24T15:00:00Z'
+        Task expected = normalize(tasks.a)
+        CalendarEvent target = ProjectionMetadata.eventFromMap(ProjectionMetadata.eventMap(before) +
+            [start: expected.dueTime.toString(), end: expected.dueTime.plusSeconds(1800).toString()])
+        String resource = ProjectionReplacementService.key(target)
+        Map intent = [type: 'schedule-forward', taskIds: ['a'], routingFingerprint: config.routing.fingerprint,
+            tasks: [a: PlanStore.taskToMap(expected)], resources: [(resource):
+                [action: 'update', event: ProjectionMetadata.eventMap(target), before: ProjectionMetadata.eventMap(before)]]]
+        store.beginSyncOperation('stale-forward', intent)
+        switch (edit) {
+            case 'title': tasks.a.content = 'Renamed human task'; break
+            case 'description': tasks.a.description = 'Changed human note'; break
+            case 'due and labels':
+                tasks.a.due.date = '2026-11-24T21:00:00Z'
+                tasks.a.labels = ['work', 'manual']
+                break
+        }
+        tasks.a.updated_at = '2026-11-24T17:00:00Z'
+        if (boundary == 'unknown') store.checkpointSyncResource('stale-forward', resource, 'unknown', [attempted: true])
+        if (boundary == 'calendar changed') events.values().first().etag = '"newer-human-edit"'
+        if (boundary == 'missing baseline') java.nio.file.Files.delete(store.projectionsPath())
+
+        when:
+        Map recovered = null
+        Throwable failure = null
+        try { recovered = sync().resume('stale-forward') } catch (IllegalStateException e) { failure = e }
+
+        then:
+        (failure == null) == (boundary == 'safe')
+        mutations.size() == 1
+        taskWrites.empty
+
+        when:
+        Map result = boundary == 'safe' ? new RoutedSyncCycle(config, new ApplicationStateStore(directory),
+            calendar, calendar as CalendarChangeGateway, todoist).run(Instant.parse('2026-11-24T00:00:00Z'),
+                Instant.parse('2026-11-25T00:00:00Z')) : null
+        Map journal = new JsonSlurper().parse(store.syncOperationsPath().toFile()) as Map
+
+        then:
+        if (boundary == 'safe') {
+            assert recovered.status == 'superseded'
+            assert result.status == 'synchronized'
+            assert journal.supersededOperations['stale-forward'].operation.intent == intent
+            assert journal.supersededOperations['stale-forward'].tasks.a.updatedAt == '2026-11-24T17:00:00Z'
+            assert !store.loadSyncOperations().containsKey('stale-forward')
+            assert !ApplicationStateStore.hasPendingPlanningOperations(store.capturePlanningState())
+            assert liveEvents().find { it.id == before.id }.start == normalize(tasks.a).dueTime
+        } else {
+            assert journal.operations['stale-forward'].status == 'pending'
+            assert !journal.supersededOperations
+        }
+        taskWrites.empty
+
+        where:
+        edit             | boundary
+        'title'          | 'safe'
+        'description'    | 'safe'
+        'due and labels' | 'safe'
+        'due and labels' | 'unknown'
+        'due and labels' | 'calendar changed'
+        'due and labels' | 'missing baseline'
     }
 
     def 'provider E2E latest singleton edit wins time and duration and survives ambiguous writes'() {

@@ -274,6 +274,10 @@ class ApplicationStateStore {
         Map frozenIntent = jsonCopy(intent)
         withStoreLock {
             Map operations = loadSyncOperationsUnlocked()
+            if (Files.exists(syncOperationsPath()) &&
+                (new JsonSlurper().parse(syncOperationsPath().toFile()) as Map).supersededOperations?.containsKey(id)) {
+                throw new IllegalStateException('superseded sync operation cannot be replayed')
+            }
             if (operations.containsKey(id)) {
                 Map original = jsonCopy(operations[id].intent as Map)
                 original.remove('retiredBaselines')
@@ -365,6 +369,34 @@ class ApplicationStateStore {
         withStoreLock { readSnapshot('operations') { immutableJson(loadSyncOperationsUnlocked()) } }
     }
 
+    /** Retain an unattempted intent as audit evidence without replaying its stale target. */
+    void supersedeUnattemptedForward(String id, CalendarEvent observed, Map currentTasks) {
+        withStoreLock {
+            Map operations = loadSyncOperationsUnlocked()
+            Map operation = operations[id]
+            if (operation?.status != 'pending' || operation.intent.type != 'schedule-forward' ||
+                operation.intent.resources.size() != 1 ||
+                operation.outcomes.values().any { it != [state: 'pending'] }) {
+                throw new IllegalStateException('only an unattempted forward operation can be superseded')
+            }
+            Map resource = operation.intent.resources.values().first()
+            CalendarEvent before = resource.before instanceof Map ? ProjectionMetadata.eventFromMap(resource.before as Map) : null
+            Map record = before == null ? null : loadProjectionsUnlocked()[projectionKey(before)]
+            if (resource.action != 'update' || record?.status != 'current' || record.event != resource.before ||
+                currentTasks.keySet() != operation.intent.tasks.keySet()) {
+                throw new IllegalStateException('supersession requires the unchanged verified projection baseline')
+            }
+            ProjectionMetadata.requireResourceUnchanged(before, observed)
+            Map root = new JsonSlurper().parse(syncOperationsPath().toFile()) as Map
+            Map superseded = root.supersededOperations ?: [:]
+            superseded[id] = [operation: operation, reason: 'task changed before first write',
+                observed: ProjectionMetadata.eventMap(observed), tasks: jsonCopy(currentTasks)]
+            operations.remove(id)
+            atomicWriteJsonUnlocked(syncOperationsPath(), JsonOutput.toJson([
+                schemaVersion: 1, operations: operations, supersededOperations: superseded]))
+        }
+    }
+
     /**
      * Immediate writer admission. Returns empty when another process owns the lease.
      * Does not wait, and does not treat a held local store lock as writer ownership.
@@ -438,6 +470,17 @@ class ApplicationStateStore {
             if (!(root instanceof Map) || root.schemaVersion != 1 || !(root.operations instanceof Map)) {
                 throw new IllegalArgumentException('unsupported sync journal schema')
             }
+            if (root.containsKey('supersededOperations') && (!(root.supersededOperations instanceof Map) ||
+                root.supersededOperations.any { id, entry ->
+                    root.operations.containsKey(id) || !(entry instanceof Map) ||
+                        entry.operation?.id != id || entry.operation?.intent?.type != 'schedule-forward' ||
+                        entry.operation?.status != 'pending' || !(entry.observed instanceof Map) ||
+                        !(entry.tasks instanceof Map) || entry.reason != 'task changed before first write' ||
+                        !(entry.operation.outcomes instanceof Map) || !entry.operation.outcomes ||
+                        entry.operation.outcomes.values().any { it != [state: 'pending'] }
+                })) {
+                throw new IllegalArgumentException('invalid superseded sync journal')
+            }
             root.operations.each { id, operation ->
                 if (!(operation instanceof Map) || operation.id != id ||
                     !(operation.intent instanceof Map) || !(operation.intent.resources instanceof Map) ||
@@ -460,7 +503,10 @@ class ApplicationStateStore {
     }
 
     private void saveSyncOperationsUnlocked(Map operations) {
-        atomicWriteJsonUnlocked(syncOperationsPath(), JsonOutput.toJson([schemaVersion: 1, operations: operations]))
+        Map superseded = Files.exists(syncOperationsPath()) ?
+            ((new JsonSlurper().parse(syncOperationsPath().toFile()) as Map).supersededOperations ?: [:]) : [:]
+        atomicWriteJsonUnlocked(syncOperationsPath(), JsonOutput.toJson([
+            schemaVersion: 1, operations: operations, supersededOperations: superseded]))
     }
 
     private static Map jsonCopy(Map value) {
