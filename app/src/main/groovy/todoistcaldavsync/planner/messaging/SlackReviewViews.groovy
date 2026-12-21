@@ -253,7 +253,7 @@ final class SlackReviewViews {
             if (key != 'total' && value) lines << "${labels[key] ?: key} ${value > 0 ? '+' : ''}${value}"
         }
         if (row.score != null || row.scoreParts?.total != null) lines << "Total score ${row.scoreParts?.total ?: row.score}"
-        lines ? "\nDetailed reasoning:\n" + lines.collect { "- ${escape(it)}" }.join('\n') : ''
+        lines ? "\n>*Detailed reasoning*\n>" + lines.collect { "• ${escape(it)}" }.join('\n>') : ''
     }
     static String summary(Map row, String zone, boolean detailed = false) {
         "${row.number ? row.number.toString() + '. ' : ''}${link(row)}${row.unchanged ? ' · Unchanged context' : ''}\n" +

@@ -532,6 +532,7 @@ class DeterministicScheduler {
                         meta.weather = broke.toExplanationDetails()
                     }
                 }
+                if (best.scoreParts) meta.scoreParts = best.scoreParts
                 if (changeType == 'move' && prev?.start != null &&
                     !prev.start.isAfter(approvalHorizon) && !prev.start.isBefore(rangeStart)) {
                     // Preview-only indicator for later apply/approval step — no remote writes.
