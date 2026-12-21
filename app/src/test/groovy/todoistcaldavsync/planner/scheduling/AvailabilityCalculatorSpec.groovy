@@ -90,6 +90,32 @@ class AvailabilityCalculatorSpec extends Specification {
         appender.close()
     }
 
+    def 'all-day events consume a day by default and can be excluded without ignoring timed events'() {
+        given:
+        def allDay = CalendarEvent.builder().id('pto').title('Justin PTO').calendarName('Work')
+            .start(Instant.parse('2026-08-06T13:00:00Z')).end(Instant.parse('2026-08-06T21:00:00Z')).allDay(true).transparent(true).build()
+        def timed = raw('meeting', 'Work', 'Timed meeting', '2026-08-06T14:00:00Z', '2026-08-06T15:00:00Z')
+        def events = classifier.classifyAll([allDay, timed])
+        def excluded = PlannerConfig.builder()
+            .mode(config.mode).timezone(config.timezone).workingWindows(config.workingWindows)
+            .calendarDefaults(config.calendarDefaults).eventRules(config.eventRules)
+            .unknownCalendarFallback(config.unknownCalendarFallback)
+            .includeAllDayEvents(false)
+            .manualLabel(config.manualLabel).defaultDurationMinutes(config.defaultDurationMinutes)
+            .stability(config.stability).batching(config.batching).build()
+
+        when:
+        def included = new AvailabilityCalculator(config).calculate(start, end, events)
+        def ignored = new AvailabilityCalculator(excluded).calculate(start, end, events)
+
+        then:
+        events.find { it.id == 'pto' }.allDay
+        excluded.includeAllDayEvents == false
+        included.usableCapacityMinutes == 0
+        ignored.explanations*.code.contains('all_day_event_ignored')
+        ignored.usableCapacityMinutes == 360
+    }
+
     def "generates working window slots with no events"() {
         when:
         def result = calc.calculate(start, end, [])

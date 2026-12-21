@@ -218,6 +218,9 @@ planner:
 
     # Unknown calendars use this visible fallback (diagnostic, not silent free time)
     unknown_calendar_fallback: informational
+    # true (default) lets all-day events consume availability. false ignores every all-day event,
+    # including name-matched hard blockers, while timed events keep their classified roles.
+    include_all_day_events: true
 
   tasks:
     scheduling_eligible_labels: [schedule]

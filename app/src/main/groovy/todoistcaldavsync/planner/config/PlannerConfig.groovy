@@ -30,6 +30,7 @@ final class PlannerConfig {
     final List<CalendarDefault> calendarDefaults
     final List<EventRule> eventRules
     final EventRole unknownCalendarFallback
+    final boolean includeAllDayEvents
     final String manualLabel
     final List<String> schedulingEligibleLabels
     final int defaultDurationMinutes
@@ -56,6 +57,7 @@ final class PlannerConfig {
         this.calendarDefaults = Collections.unmodifiableList(new ArrayList<>(b.calendarDefaults))
         this.eventRules = Collections.unmodifiableList(new ArrayList<>(b.eventRules))
         this.unknownCalendarFallback = b.unknownCalendarFallback
+        this.includeAllDayEvents = b.includeAllDayEvents
         this.manualLabel = b.manualLabel
         this.schedulingEligibleLabels = Collections.unmodifiableList(new ArrayList<>(b.schedulingEligibleLabels))
         this.defaultDurationMinutes = b.defaultDurationMinutes
@@ -133,6 +135,15 @@ final class PlannerConfig {
         def workingWindows = parseWorkingWindows(availability.working_windows ?: availability.workingWindows, errors)
         def calendarDefaults = parseCalendarDefaults(availability.calendars, errors)
         def eventRules = parseEventRules(availability.event_rules ?: availability.eventRules, errors)
+
+        def allDayRaw = availability.containsKey('include_all_day_events') ? availability.include_all_day_events :
+            availability.containsKey('includeAllDayEvents') ? availability.includeAllDayEvents : true
+        boolean includeAllDayEvents = true
+        if (!(allDayRaw instanceof Boolean)) {
+            errors << 'planner.availability.include_all_day_events must be true or false'
+        } else {
+            includeAllDayEvents = allDayRaw
+        }
 
         def fallbackRaw = availability.unknown_calendar_fallback ?: availability.unknownCalendarFallback ?: 'informational'
         EventRole unknownFallback = null
@@ -217,6 +228,7 @@ final class PlannerConfig {
             .calendarDefaults(calendarDefaults)
             .eventRules(eventRules)
             .unknownCalendarFallback(unknownFallback)
+            .includeAllDayEvents(includeAllDayEvents)
             .manualLabel(manualLabel)
             .schedulingEligibleLabels(eligibleLabels)
             .defaultDurationMinutes(defaultDurationMinutes)
@@ -2314,6 +2326,7 @@ final class PlannerConfig {
         private List<CalendarDefault> calendarDefaults = []
         private List<EventRule> eventRules = []
         private EventRole unknownCalendarFallback = EventRole.INFORMATIONAL
+        private boolean includeAllDayEvents = true
         private String manualLabel = 'manual'
         private List<String> schedulingEligibleLabels = []
         private int defaultDurationMinutes = 30
@@ -2336,6 +2349,7 @@ final class PlannerConfig {
         Builder calendarDefaults(List<CalendarDefault> v) { this.calendarDefaults = v ?: []; this }
         Builder eventRules(List<EventRule> v) { this.eventRules = v ?: []; this }
         Builder unknownCalendarFallback(EventRole v) { this.unknownCalendarFallback = v; this }
+        Builder includeAllDayEvents(boolean v) { this.includeAllDayEvents = v; this }
         Builder manualLabel(String v) { this.manualLabel = v; this }
         Builder schedulingEligibleLabels(List<String> v) { this.schedulingEligibleLabels = v ?: []; this }
         Builder defaultDurationMinutes(int v) { this.defaultDurationMinutes = v; this }

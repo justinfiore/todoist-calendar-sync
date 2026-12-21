@@ -54,7 +54,18 @@ class AvailabilityCalculator {
         List<CalendarEvent> informational = []
         List<CalendarEvent> managed = []
 
-        events.each { ev ->
+        events.findAll { ev ->
+            if (ev.allDay && !config.includeAllDayEvents) {
+                explanations << PlanningExplanation.of(
+                    'all_day_event_ignored',
+                    "All-day event '${ev.title}' on ${ev.calendarName} is ignored by planner.availability.include_all_day_events",
+                    'event', ev.id,
+                    [role: ev.role?.configValue, matchedRuleName: ev.matchedRuleName, allDay: true, transparent: ev.transparent]
+                )
+                return false
+            }
+            true
+        }.each { ev ->
             switch (ev.role) {
                 case EventRole.HARD_BLOCKER:
                     hardIntervals << new Interval(ev.bufferedStart(), ev.bufferedEnd(), ev)
@@ -137,6 +148,7 @@ class AvailabilityCalculator {
                     eventId: event.id, calendarName: event.calendarName,
                     role: event.role?.configValue, unknownCalendar: event.unknownCalendar,
                     allDay: event.allDay, transparent: event.transparent, matchedRule: event.matchedRuleName,
+                    allDayIgnored: event.allDay && !config.includeAllDayEvents,
                     start: event.start.atZone(zone).toString(), end: event.end.atZone(zone).toString(),
                     bufferBeforeMinutes: event.bufferBeforeMinutes, bufferAfterMinutes: event.bufferAfterMinutes]))
             }

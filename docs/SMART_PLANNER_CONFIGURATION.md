@@ -560,6 +560,10 @@ Back up all four together. Do not share one directory between different planner 
 ## Planning inputs
 
 `timezone`, `availability.working_windows`, calendar defaults/rules, task labels/durations/contexts,
+`planner.availability.include_all_day_events` defaults to true. Set it to false to ignore every
+all-day event when calculating availability, including an all-day event promoted to `hard_blocker`
+by a name rule. Timed events are unchanged. A missing or non-boolean value is a configuration error
+when the key is present; omitting the key preserves the default.
 batching, and stability are consumed by the deterministic scheduler. Live Todoist tasks are
 normalized, `@manual` tasks are excluded, live CalDAV events retain configured calendar names, and
 the latest persisted plan is the default stability baseline. Set
