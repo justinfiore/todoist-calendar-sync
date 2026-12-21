@@ -489,7 +489,7 @@ class DeterministicScheduler {
                 Instant me = best.memberEnds[tid] ?: best.end
                 new MemberInterval(tid, ms, me)
             }
-            Map blockMeta = [score: best.score, memberTaskIds: orderedTaskIds] as Map
+            Map blockMeta = [score: best.score, scoreParts: best.scoreParts, memberTaskIds: orderedTaskIds] as Map
             if (best.weatherByTask) {
                 blockMeta.weatherByTask = best.weatherByTask.collectEntries { tid, we ->
                     [(tid): we.toExplanationDetails()]
@@ -810,9 +810,11 @@ class DeterministicScheduler {
                     orderedEnds[t.id] = memberEnds[t.id]
                 }
 
+                Map scoreParts = scorer.scoreParts(primary, primaryStart, primaryEnd, faux, reportingSlots, now, rangeEnd,
+                    previousProjectId, prevPrimary?.start, manual, batched, weatherBonusPrimary, capacityByTask[primary.id])
                 Placement candidate = new Placement(
                     start, end, score, reason, "block-${unit.primaryId()}-${start.toEpochMilli()}",
-                    orderedStarts, orderedEnds, orderedMembers*.id, weatherByTask
+                    orderedStarts, orderedEnds, orderedMembers*.id, weatherByTask, scoreParts
                 )
                 List<SchedulingUnit> others = hardWaiting?.findAll { waiting ->
                     !waiting.tasks.any { t -> unit.tasks.any { it.id == t.id } }
@@ -1655,11 +1657,13 @@ class DeterministicScheduler {
         final Map<String, Instant> memberEnds
         final List<String> orderedTaskIds
         final Map<String, WeatherEvaluation> weatherByTask
+        final Map<String, Long> scoreParts
 
         Placement(Instant start, Instant end, long score, String reason, String blockId,
                   Map<String, Instant> memberStarts, Map<String, Instant> memberEnds,
                   List<String> orderedTaskIds = null,
-                  Map<String, WeatherEvaluation> weatherByTask = null) {
+                  Map<String, WeatherEvaluation> weatherByTask = null,
+                  Map<String, Long> scoreParts = null) {
             this.start = start
             this.end = end
             this.score = score
@@ -1673,6 +1677,7 @@ class DeterministicScheduler {
             this.weatherByTask = weatherByTask != null
                 ? Collections.unmodifiableMap(new LinkedHashMap<>(weatherByTask))
                 : null
+            this.scoreParts = scoreParts != null ? Collections.unmodifiableMap(new LinkedHashMap<>(scoreParts)) : null
         }
     }
 

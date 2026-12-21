@@ -245,11 +245,14 @@ final class SlackReviewViews {
             'Protected placements cannot be moved by temporary feedback. The revision keeps them in place and explains any feedback it could not satisfy.'
     }
     static String reasoning(Map row) {
+        Map labels = [deadline: 'Deadline', priority: 'Priority', projectBatch: 'Project batch', context: 'Context',
+            weather: 'Weather', softConflict: 'Soft conflict', contextSwitch: 'Context switch', move: 'Move penalty',
+            fragmentation: 'Fragmentation']
         List<String> lines = []
-        if (row.priority) lines << "Todoist priority ${5 - (row.priority as int)} (weight ${[1:40,2:120,3:250,4:400][row.priority as int] ?: 0})"
-        if (row.deadline) lines << "Deadline ${row.deadline}"
-        if (row.durationMinutes) lines << "Duration ${row.durationMinutes} minutes"
-        if (row.score != null) lines << "Placement score ${row.score}"
+        (row.scoreParts instanceof Map ? row.scoreParts : [:]).each { key, value ->
+            if (key != 'total' && value) lines << "${labels[key] ?: key} ${value > 0 ? '+' : ''}${value}"
+        }
+        if (row.score != null || row.scoreParts?.total != null) lines << "Total score ${row.scoreParts?.total ?: row.score}"
         lines ? "\nDetailed reasoning:\n" + lines.collect { "- ${escape(it)}" }.join('\n') : ''
     }
     static String summary(Map row, String zone, boolean detailed = false) {

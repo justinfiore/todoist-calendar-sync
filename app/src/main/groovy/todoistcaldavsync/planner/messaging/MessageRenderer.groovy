@@ -288,7 +288,7 @@ class MessageRenderer {
             Map row = [id: c.id, taskId: c.taskId, title: tasks[c.taskId]?.content ?: singleTaskBlockTitle(plan, c.taskId) ?: 'Untitled task',
                 url: taskSpan(c.taskId, '')?.url, type: c.type, reason: c.reason ?: 'Reason unavailable',
                 priority: tasks[c.taskId]?.priority, deadline: tasks[c.taskId]?.deadline?.toString(),
-                durationMinutes: tasks[c.taskId]?.effectiveDuration?.toMinutes(), score: c.metadata?.score,
+                durationMinutes: tasks[c.taskId]?.effectiveDuration?.toMinutes(), score: c.metadata?.score, scoreParts: c.metadata?.scoreParts,
                 previousStart: c.previousStart?.toString(), previousEnd: c.previousEnd?.toString(),
                 start: c.newStart?.toString(), end: c.newEnd?.toString(),
                 eligibility: CHANGE_LABELS[changeCategory(plan, c)]]
@@ -302,7 +302,7 @@ class MessageRenderer {
                  start: interval?.start?.toString(), end: interval?.end?.toString(),
                  unchanged: unchanged.contains(b), reason: b.reason ?: 'Reason unavailable',
                  priority: tasks[id]?.priority, deadline: tasks[id]?.deadline?.toString(),
-                 durationMinutes: tasks[id]?.effectiveDuration?.toMinutes(), score: b.metadata?.score]
+                 durationMinutes: tasks[id]?.effectiveDuration?.toMinutes(), score: b.metadata?.score, scoreParts: b.metadata?.scoreParts]
             }
         }
         [revision: revision, rangeStart: start.toString(), rangeEnd: horizon == null ? null : start.plus(horizon).toString(),

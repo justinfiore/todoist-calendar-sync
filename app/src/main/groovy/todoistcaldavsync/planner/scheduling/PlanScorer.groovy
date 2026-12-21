@@ -208,28 +208,35 @@ class PlanScorer {
         if (isHard(task) && task.deadline != null && end.isAfter(task.deadline)) {
             return INFEASIBLE
         }
-        long score = 0L
+        Map<String, Long> parts = scoreParts(task, start, end, placeableSlot, reportingSlots, now, rangeEnd,
+            previousProjectId, previousStart, manualOverride, batchedWithSameProject, weatherScoreDelta,
+            usableMinutesBeforeDeadline)
+        parts == null ? INFEASIBLE : parts.total
+    }
+
+    Map<String, Long> scoreParts(Task task, Instant start, Instant end, TimeSlot placeableSlot,
+                                 List<TimeSlot> reportingSlots, Instant now, Instant rangeEnd,
+                                 String previousProjectId, Instant previousStart, boolean manualOverride,
+                                 boolean batchedWithSameProject, long weatherScoreDelta = 0L,
+                                 Long usableMinutesBeforeDeadline = null) {
+        if (start == null || end == null || !end.isAfter(start)) return null
+        if (isHard(task) && task.deadline != null && end.isAfter(task.deadline)) return null
         Long scarcity = scarcityFor(task, now, usableMinutesBeforeDeadline)
         long urg = deadlineUrgency(task, end, now, rangeEnd, scarcity)
-        if (urg == INFEASIBLE) {
-            return INFEASIBLE
-        }
-        score += urg
-        score += priorityWeight(task.priority)
-        score += projectBatchBonus(batchedWithSameProject)
-        score += contextScore(task, start, end)
-        if (weatherScoreDelta > 0L) {
-            score += weatherScoreDelta
-        }
-        score -= softConflictPenaltyForRange(reportingSlots, start, end)
-        score -= contextSwitchPenalty(previousProjectId, task)
-        score -= churnPenalty(task, start, previousStart, manualOverride, now)
+        if (urg == INFEASIBLE) return null
+        long priority = priorityWeight(task.priority)
+        long batch = projectBatchBonus(batchedWithSameProject)
+        long context = contextScore(task, start, end)
+        long weather = weatherScoreDelta > 0L ? weatherScoreDelta : 0L
+        long soft = softConflictPenaltyForRange(reportingSlots, start, end)
+        long switchPenalty = contextSwitchPenalty(previousProjectId, task)
+        long churn = churnPenalty(task, start, previousStart, manualOverride, now)
         long needMins = Duration.between(start, end).toMinutes()
-        // Fragmentation uses the native Deadline even when it is soft. Clipping only the hard
-        // cutoff made a soft task's leftover look like a full slot and hid the penalty.
         long slotMins = usableSlotMinutes(placeableSlot, start, end, task.deadline)
-        score -= fragmentedSlotPenalty(slotMins, needMins)
-        return score
+        long fragment = fragmentedSlotPenalty(slotMins, needMins)
+        long total = urg + priority + batch + context + weather - soft - switchPenalty - churn - fragment
+        [deadline: urg, priority: priority, projectBatch: batch, context: context, weather: weather,
+         softConflict: -soft, contextSwitch: -switchPenalty, move: -churn, fragmentation: -fragment, total: total]
     }
 
     boolean isHard(Task task) {
