@@ -110,7 +110,7 @@ final class SlackReviewViews {
             blocks << actions([button('Generate revision', 'generate', 'primary')])
             blocks << section('✅ Feedback Interpretation Completed')
         } else if (screen == 'detail') {
-            List<String> parts = chunks(detail(state.entry as Map, f.zone.toString()))
+            List<String> parts = chunks(detail(state.entry as Map, f.zone.toString(), state.detailedReasoning == true))
             int page = Math.max(0, Math.min((state.detailPage ?: 0) as int, parts.size() - 1))
             blocks << section(parts[page])
             blocks << section("Detail page ${page + 1} of ${parts.size()}")
@@ -166,8 +166,14 @@ final class SlackReviewViews {
             blocks << section("${entries.size()} entries · Page ${page + 1} of ${pages}")
             if (!visible) blocks << section('No entries for this section/date and filter.')
             visible.eachWithIndex { Map row, int index ->
-                blocks << [type: 'section', text: [type: 'mrkdwn', text: summary(row, f.zone.toString(), state.detailedReasoning == true).take(2800)],
-                    accessory: button('Task detail', "task_${index}")]
+                if (index) blocks << [type: 'divider']
+                String text = summary(row, f.zone.toString(), state.detailedReasoning == true)
+                boolean omitted = text.length() > 2800 || localDates(row.reason ?: 'Reason unavailable', f.zone.toString()).length() > 500 ||
+                    (row.title ?: row.content ?: 'Untitled task').toString().length() > 160 ||
+                    (row.number && (row.projectName ?: row.projectId ?: 'Unavailable').toString().length() > 160) || row.conflict
+                Map entry = [type: 'section', text: [type: 'mrkdwn', text: text.take(2800)]]
+                if (omitted) entry.accessory = button('Task details', "task_${index}")
+                blocks << entry
             }
             List<Map> paging = []
             if (page > 0) paging << button('Previous', 'previous')
@@ -256,16 +262,18 @@ final class SlackReviewViews {
         lines ? "\n>*Detailed reasoning*\n>" + lines.collect { "• ${escape(it)}" }.join('\n>') : ''
     }
     static String summary(Map row, String zone, boolean detailed = false) {
+        String reason = localDates(row.reason ?: 'Reason unavailable', zone)
+        if (reason.length() > 500) reason = reason.take(499) + '…'
         "${row.number ? row.number.toString() + '. ' : ''}${link(row)}${row.unchanged ? ' · Unchanged context' : ''}\n" +
             "${escape(row.effect ?: row.type ?: row.mode ?: 'Proposed placement')}\n" +
             (row.previousStart ? "Now / previous: ${formatTime(row.previousStart, zone)} → ${formatTime(row.previousEnd, zone)}\n" : '') +
             (row.start ? "Proposed: ${formatTime(row.start, zone)} → ${formatTime(row.end, zone)}\n" : '') +
             (row.number ? "Project: ${escape((row.projectName ?: row.projectId ?: 'Unavailable').toString().take(160))} · Deadline: ${escape(row.deadlineDate)} · ${escape(row.mode)} · ${escape(row.priority)}\n" : '') +
-            "${escape(row.eligibility ?: '')}\n${escape(localDates(row.reason ?: 'Reason unavailable', zone).take(500))}${detailed ? reasoning(row) : ''}"
+            "${escape(row.eligibility ?: '')}\n${escape(reason)}${detailed ? reasoning(row) : ''}"
     }
-    static String detail(Map row, String zone) {
+    static String detail(Map row, String zone, boolean detailed = false) {
         // Plain full title is separate so a long link is never cut across blocks.
-        "${link(row)}\n${escape(row.title ?: row.content)}\n${summary(row, zone)}\nComplete reason: ${escape(localDates(row.reason ?: 'Reason unavailable', zone))}" +
+        "${link(row)}\n${escape(row.title ?: row.content)}\n${summary(row, zone, detailed)}\nComplete reason: ${escape(localDates(row.reason ?: 'Reason unavailable', zone))}" +
             (row.number ? "\nComplete project: ${escape(row.projectName ?: row.projectId)}" : '') +
             (row.conflict ? "\nPolicy conflict: ${escape(localDates(row.conflict, zone))}" : '')
     }

@@ -172,6 +172,43 @@ class ProposalReviewSpec extends Specification {
         empty.blocks.toString().contains('0 unresolved Deadline risks')
     }
 
+    def 'task details appear only for omitted content and separators distinguish entries across review sections'() {
+        given:
+        Map message = candidate(1).toMap()
+        Map row = [taskId: 'example-1', title: 'Review estimate', content: 'Review estimate', reason: 'Fits before deadline',
+            start: '2026-12-21T14:00:00Z', end: '2026-12-21T14:30:00Z', scoreParts: [priority: 250, total: 250]] + extra
+        List rows = [row, row + [taskId: 'example-2']]
+        Map review = [message: message + [metadata: message.metadata + [reviewFacts: message.metadata.reviewFacts +
+            [changes: rows, agenda: rows, risks: rows, feedbackConflicts: rows]]], status: 'ACTIVE',
+            comparison: [available: true, entries: rows]]
+
+        expect:
+        ['changes', 'agenda', 'comparison', 'risks', 'feedback_conflicts'].every { String selected ->
+            Map view = SlackReviewViews.view(review, [section: selected, date: '2026-12-21', detailedReasoning: true], 'test')
+            List entries = view.blocks.findAll { it.type == 'section' && it.text.text.contains('Review estimate') }
+            assert entries.size() == 2
+            assert entries.every { (it.accessory?.action_id != null) == expected }
+            int first = view.blocks.indexOf(entries[0])
+            assert view.blocks[first + 1].type == 'divider'
+            assert view.blocks[first + 2] == entries[1]
+            true
+        }
+        (0..<SlackReviewViews.chunks(SlackReviewViews.detail(row, zone.id, true)).size()).collect { int page ->
+            SlackReviewViews.view(review, [screen: 'detail', entry: row, detailPage: page, detailedReasoning: true], 'test').blocks.toString()
+        }.join('').contains('Priority +250')
+        SlackReviewViews.chunks(SlackReviewViews.detail(row, zone.id, true)).join('').contains(row.reason)
+
+        where:
+        extra                                                     | expected
+        [:]                                                       | false
+        [reason: 'x' * 500]                                        | false
+        [reason: 'x' * 501]                                        | true
+        [title: 'Review estimate' + 'x' * 160, content: 'Review estimate' + 'x' * 160] | true
+        [number: 1, projectName: 'x' * 161]                         | true
+        [conflict: 'Additional policy conflict']                   | true
+        [eligibility: 'x' * 2800]                                  | true
+    }
+
     def 'feedback exceptions stay visible across review sections and page into local-time task details without new authority'() {
         given: 'authored presentation rows, not scheduler output'
         Message message = candidate(2)
