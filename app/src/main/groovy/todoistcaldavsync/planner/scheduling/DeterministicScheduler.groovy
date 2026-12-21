@@ -489,7 +489,8 @@ class DeterministicScheduler {
                 Instant me = best.memberEnds[tid] ?: best.end
                 new MemberInterval(tid, ms, me)
             }
-            Map blockMeta = [score: best.score, scoreParts: best.scoreParts, memberTaskIds: orderedTaskIds] as Map
+            Map blockMeta = [score: best.score, scoreParts: best.scoreParts,
+                scorePartsByTask: best.scorePartsByTask, memberTaskIds: orderedTaskIds] as Map
             if (best.weatherByTask) {
                 blockMeta.weatherByTask = best.weatherByTask.collectEntries { tid, we ->
                     [(tid): we.toExplanationDetails()]
@@ -532,7 +533,12 @@ class DeterministicScheduler {
                         meta.weather = broke.toExplanationDetails()
                     }
                 }
-                if (best.scoreParts) meta.scoreParts = best.scoreParts
+                if (best.scorePartsByTask[tid]) {
+                    meta.scoreParts = best.scorePartsByTask[tid]
+                    meta.scoreTaskId = tid
+                    meta.score = best.scorePartsByTask[tid].total
+                    if (orderedTaskIds.size() > 1) meta.batchScore = best.score
+                }
                 if (changeType == 'move' && prev?.start != null &&
                     !prev.start.isAfter(approvalHorizon) && !prev.start.isBefore(rangeStart)) {
                     // Preview-only indicator for later apply/approval step — no remote writes.
@@ -813,9 +819,15 @@ class DeterministicScheduler {
 
                 Map scoreParts = scorer.scoreParts(primary, primaryStart, primaryEnd, faux, reportingSlots, now, rangeEnd,
                     previousProjectId, prevPrimary?.start, manual, batched, weatherBonusPrimary, capacityByTask[primary.id])
+                Map scorePartsByTask = [(primary.id): scoreParts]
+                orderedMembers.findAll { it.id != primary.id }.each { t ->
+                    scorePartsByTask[t.id] = scorer.scoreParts(t, memberStarts[t.id], memberEnds[t.id], faux, reportingSlots, now, rangeEnd,
+                        unit.projectId(), previousByTask[t.id]?.start, manualIds.contains(t.id), true,
+                        weatherBonusByMember[t.id] ?: 0L, capacityByTask[t.id])
+                }
                 Placement candidate = new Placement(
                     start, end, score, reason, "block-${unit.primaryId()}-${start.toEpochMilli()}",
-                    orderedStarts, orderedEnds, orderedMembers*.id, weatherByTask, scoreParts
+                    orderedStarts, orderedEnds, orderedMembers*.id, weatherByTask, scoreParts, scorePartsByTask
                 )
                 List<SchedulingUnit> others = hardWaiting?.findAll { waiting ->
                     !waiting.tasks.any { t -> unit.tasks.any { it.id == t.id } }
@@ -1659,12 +1671,14 @@ class DeterministicScheduler {
         final List<String> orderedTaskIds
         final Map<String, WeatherEvaluation> weatherByTask
         final Map<String, Long> scoreParts
+        final Map<String, Map<String, Long>> scorePartsByTask
 
         Placement(Instant start, Instant end, long score, String reason, String blockId,
                   Map<String, Instant> memberStarts, Map<String, Instant> memberEnds,
                   List<String> orderedTaskIds = null,
                   Map<String, WeatherEvaluation> weatherByTask = null,
-                  Map<String, Long> scoreParts = null) {
+                  Map<String, Long> scoreParts = null,
+                  Map<String, Map<String, Long>> scorePartsByTask = [:]) {
             this.start = start
             this.end = end
             this.score = score
@@ -1679,6 +1693,7 @@ class DeterministicScheduler {
                 ? Collections.unmodifiableMap(new LinkedHashMap<>(weatherByTask))
                 : null
             this.scoreParts = scoreParts != null ? Collections.unmodifiableMap(new LinkedHashMap<>(scoreParts)) : null
+            this.scorePartsByTask = Collections.unmodifiableMap(new LinkedHashMap<>(scorePartsByTask))
         }
     }
 

@@ -289,6 +289,7 @@ class MessageRenderer {
                 url: taskSpan(c.taskId, '')?.url, type: c.type, reason: c.reason ?: 'Reason unavailable',
                 priority: tasks[c.taskId]?.priority, deadline: tasks[c.taskId]?.deadline?.toString(),
                 durationMinutes: tasks[c.taskId]?.effectiveDuration?.toMinutes(), score: c.metadata?.score, scoreParts: c.metadata?.scoreParts,
+                scoreTaskId: c.metadata?.scoreTaskId, batchScore: c.metadata?.batchScore,
                 previousStart: c.previousStart?.toString(), previousEnd: c.previousEnd?.toString(),
                 start: c.newStart?.toString(), end: c.newEnd?.toString(),
                 eligibility: CHANGE_LABELS[changeCategory(plan, c)]]
@@ -298,11 +299,13 @@ class MessageRenderer {
         List agenda = plan.scheduledBlocks.collectMany { ScheduledBlock b ->
             b.taskIds.collect { String id ->
                 def interval = b.intervalFor(id)
+                Map parts = b.metadata?.scorePartsByTask?.get(id) as Map
                 [taskId: id, title: tasks[id]?.content ?: b.title ?: 'Untitled task', url: taskSpan(id, '')?.url,
                  start: interval?.start?.toString(), end: interval?.end?.toString(),
                  unchanged: unchanged.contains(b), reason: b.reason ?: 'Reason unavailable',
                  priority: tasks[id]?.priority, deadline: tasks[id]?.deadline?.toString(),
-                 durationMinutes: tasks[id]?.effectiveDuration?.toMinutes(), score: b.metadata?.score, scoreParts: b.metadata?.scoreParts]
+                 durationMinutes: tasks[id]?.effectiveDuration?.toMinutes(), score: parts?.total, scoreParts: parts,
+                 scoreTaskId: parts ? id : null, batchScore: b.taskIds.size() > 1 ? b.metadata?.score : null]
             }
         }
         [revision: revision, rangeStart: start.toString(), rangeEnd: horizon == null ? null : start.plus(horizon).toString(),

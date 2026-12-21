@@ -250,15 +250,22 @@ final class SlackReviewViews {
             'Date bounds outside this range leave tasks unscheduled here; they do not extend the range.\n' +
             'Protected placements cannot be moved by temporary feedback. The revision keeps them in place and explains any feedback it could not satisfy.'
     }
-    static String reasoning(Map row) {
-        Map labels = [deadline: 'Deadline', priority: 'Priority', projectBatch: 'Project batch', context: 'Context',
+    static String reasoning(Map row, String zone) {
+        String deadline = row.deadline ? Instant.parse(row.deadline.toString()).atZone(ZoneId.of(zone)).format(DateTimeFormatter.ofPattern('MM/dd')) :
+            (row.deadlineDate ? LocalDate.parse(row.deadlineDate.toString()).format(DateTimeFormatter.ofPattern('MM/dd')) : null)
+        String priority = row.priority instanceof Number ? "P${5 - row.priority.intValue()}" : (row.priority ?: 'unavailable')
+        Map labels = [deadline: deadline ? "Deadline ${deadline}" : 'No deadline', priority: "Priority ${priority}", projectBatch: 'Project batch', context: 'Context',
             weather: 'Weather', softConflict: 'Soft conflict', contextSwitch: 'Context switch', move: 'Move penalty',
             fragmentation: 'Fragmentation']
         List<String> lines = []
-        (row.scoreParts instanceof Map ? row.scoreParts : [:]).each { key, value ->
+        boolean taskScore = row.taskId && row.scoreTaskId == row.taskId && row.scoreParts instanceof Map
+        (taskScore ? row.scoreParts : [:]).each { key, value ->
             if (key != 'total' && value) lines << "${labels[key] ?: key} ${value > 0 ? '+' : ''}${value}"
         }
-        if (row.score != null || row.scoreParts?.total != null) lines << "Total score ${row.scoreParts?.total ?: row.score}"
+        if (taskScore && row.scoreParts.total != null) lines << "Total score ${row.scoreParts.total} (this task)"
+        else if (row.scoreParts || row.score != null || row.batchScore != null)
+            lines << 'Task-level breakdown unavailable for this saved candidate. Generate a new revision to see task-level scores.'
+        if (row.batchScore != null) lines << "Batch selection score ${row.batchScore} (weighted)"
         lines ? "\n>*Detailed reasoning*\n>" + lines.collect { "• ${escape(it)}" }.join('\n>') : ''
     }
     static String summary(Map row, String zone, boolean detailed = false) {
@@ -269,7 +276,7 @@ final class SlackReviewViews {
             (row.previousStart ? "Now / previous: ${formatTime(row.previousStart, zone)} → ${formatTime(row.previousEnd, zone)}\n" : '') +
             (row.start ? "Proposed: ${formatTime(row.start, zone)} → ${formatTime(row.end, zone)}\n" : '') +
             (row.number ? "Project: ${escape((row.projectName ?: row.projectId ?: 'Unavailable').toString().take(160))} · Deadline: ${escape(row.deadlineDate)} · ${escape(row.mode)} · ${escape(row.priority)}\n" : '') +
-            "${escape(row.eligibility ?: '')}\n${escape(reason)}${detailed ? reasoning(row) : ''}"
+            "${escape(row.eligibility ?: '')}\n${escape(reason)}${detailed ? reasoning(row, zone) : ''}"
     }
     static String detail(Map row, String zone, boolean detailed = false) {
         // Plain full title is separate so a long link is never cut across blocks.

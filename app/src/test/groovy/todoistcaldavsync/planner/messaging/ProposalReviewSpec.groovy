@@ -176,8 +176,9 @@ class ProposalReviewSpec extends Specification {
         given:
         Map message = candidate(1).toMap()
         Map row = [taskId: 'example-1', title: 'Review estimate', content: 'Review estimate', reason: 'Fits before deadline',
-            start: '2026-12-21T14:00:00Z', end: '2026-12-21T14:30:00Z', scoreParts: [priority: 250, total: 250]] + extra
-        List rows = [row, row + [taskId: 'example-2']]
+            start: '2026-12-21T14:00:00Z', end: '2026-12-21T14:30:00Z', priority: 3,
+            scoreTaskId: 'example-1', scoreParts: [priority: 250, total: 250]] + extra
+        List rows = [row, row + [taskId: 'example-2', scoreTaskId: 'example-2']]
         Map review = [message: message + [metadata: message.metadata + [reviewFacts: message.metadata.reviewFacts +
             [changes: rows, agenda: rows, risks: rows, feedbackConflicts: rows]]], status: 'ACTIVE',
             comparison: [available: true, entries: rows]]
@@ -195,7 +196,7 @@ class ProposalReviewSpec extends Specification {
         }
         (0..<SlackReviewViews.chunks(SlackReviewViews.detail(row, zone.id, true)).size()).collect { int page ->
             SlackReviewViews.view(review, [screen: 'detail', entry: row, detailPage: page, detailedReasoning: true], 'test').blocks.toString()
-        }.join('').contains('Priority +250')
+        }.join('').contains('Priority P2 +250')
         SlackReviewViews.chunks(SlackReviewViews.detail(row, zone.id, true)).join('').contains(row.reason)
 
         where:
@@ -207,6 +208,33 @@ class ProposalReviewSpec extends Specification {
         [number: 1, projectName: 'x' * 161]                         | true
         [conflict: 'Additional policy conflict']                   | true
         [eligibility: 'x' * 2800]                                  | true
+    }
+
+    def 'detailed score labels use local deadline Todoist priority and task totals without inventing legacy attribution'() {
+        given:
+        Map message = candidate(1).toMap()
+        Map row = [taskId: 'example-1', title: 'Estimate', scoreTaskId: 'example-1', priority: 4,
+            deadline: '2027-01-01T02:00:00Z', scoreParts: [deadline: 1313, priority: 400, move: -30, total: 1683], batchScore: 1857]
+        Map review = [message: message + [metadata: message.metadata + [reviewFacts: message.metadata.reviewFacts + [changes: [row]]]], status: 'ACTIVE']
+
+        when:
+        String text = SlackReviewViews.view(review, [section: 'changes', detailedReasoning: true], 'test').blocks.toString()
+        String legacy = SlackReviewViews.view(review, [screen: 'detail', entry: row + [scoreTaskId: null], detailedReasoning: true], 'test').blocks.toString()
+        String zero = SlackReviewViews.view(review, [screen: 'detail', entry: row + [priority: 1, deadline: null, score: 1857,
+            scoreParts: [deadline: 10, priority: 40, move: -50, total: 0]], detailedReasoning: true], 'test').blocks.toString()
+
+        then:
+        text.contains('Deadline 12/31 +1313')
+        text.contains('Priority P1 +400')
+        text.contains('Total score 1683 (this task)')
+        text.contains('Batch selection score 1857 (weighted)')
+        !SlackReviewViews.view(review, [section: 'changes'], 'test').blocks.toString().contains('Detailed reasoning')
+        legacy.contains('Task-level breakdown unavailable')
+        !legacy.contains('Deadline 12/31 +1313')
+        !legacy.contains('Priority P1 +400')
+        zero.contains('No deadline +10')
+        zero.contains('Priority P4 +40')
+        zero.contains('Total score 0 (this task)')
     }
 
     def 'feedback exceptions stay visible across review sections and page into local-time task details without new authority'() {

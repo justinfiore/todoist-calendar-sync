@@ -218,6 +218,14 @@ deferred. Task detail and Keep reviewing preserve the selected section, page and
 are personal, expire after 30 minutes, and are bounded to 256 browsing sessions; the shared conversation
 does not inherit them. Close, X and Leave unapproved dismiss review without a decision or cancellation.
 
+Show detailed reasoning adds each task's score components, with the Deadline date in the plan's
+timezone and the Todoist P1–P4 priority beside their points. No-deadline filler points are labeled
+explicitly. The total is for that task; a separate weighted batch selection score identifies the
+combined candidate score (the primary task counts in full, other members contribute one quarter).
+These explanations do not change scheduling weights or decisions. Older saved candidates without
+task-bound score data show an unavailable explanation instead of attributing the primary member's
+points to every task. Generate a new revision or plan to obtain the task-level breakdown.
+
 Request a revision accepts only temporary supported deterministic or validated AI planning overrides.
 Preview interpretation shows the actual scope and confirmation expiry; Generate revision confirms that
 candidate's interpretation. While interpretation runs, the popup shows an hourglass status and a loading

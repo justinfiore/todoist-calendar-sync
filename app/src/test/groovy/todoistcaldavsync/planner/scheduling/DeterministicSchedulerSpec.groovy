@@ -189,6 +189,45 @@ class DeterministicSchedulerSpec extends Specification {
         members.find { it.taskId == 'b' }.end == Instant.parse('2026-08-06T14:30:00Z')
     }
 
+    def 'persisted batched review attributes each score to its own task in changes and by day'() {
+        given:
+        def cfg = baseConfig()
+        def tasks = [task(id: 'filler', projectId: 'same', priority: 1),
+            task(id: 'urgent', projectId: 'same', priority: 4, deadline: slot('09:00', '09:30').end)]
+        def directory = Files.createTempDirectory('member-scores-')
+        def store = new PlanStore(directory)
+
+        when:
+        Plan plan = new DeterministicScheduler(cfg).propose(tasks, fullDaySlots(), dayStart, dayEnd, now)
+        store.save(plan)
+        Plan loaded = store.load(plan.id)
+        Map facts = new todoistcaldavsync.planner.messaging.MessageRenderer(zone, 'C123')
+            .renderProposal(loaded, dayStart, 'daily', Duration.ofDays(1)).metadata.reviewFacts
+
+        then:
+        plan.scheduledBlocks.size() == 1
+        plan.scheduledBlocks[0].taskIds == ['urgent', 'filler']
+        plan.scheduledBlocks[0].intervalFor('urgent').start == slot('09:00', '09:30').start
+        plan.scheduledBlocks[0].intervalFor('filler').start == slot('09:30', '10:00').start
+        [facts.changes, facts.agenda].every { rows ->
+            def urgent = rows.find { it.taskId == 'urgent' }
+            def filler = rows.find { it.taskId == 'filler' }
+            assert urgent.scoreParts.priority == 400
+            assert filler.scoreParts.priority == 40
+            assert urgent.scoreParts.deadline > 1000
+            assert filler.scoreParts.deadline == 10
+            assert urgent.scoreTaskId == 'urgent' && filler.scoreTaskId == 'filler'
+            assert rows.every { row -> row.score == row.scoreParts.findAll { k, v -> k != 'total' }.values().sum() }
+            assert urgent.batchScore == urgent.score + (long) (filler.score / 4)
+            assert filler.batchScore == urgent.batchScore
+            true
+        }
+        loaded.scheduledBlocks[0].metadata.score == facts.agenda[0].batchScore
+
+        cleanup:
+        directory?.toFile()?.deleteDir()
+    }
+
     def 'date bounds outside reviewed range and too-short daily windows leave work unscheduled'() {
         given:
         def cfg = baseConfig()
