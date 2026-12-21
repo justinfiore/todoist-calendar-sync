@@ -276,13 +276,15 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
         given:
         def cfg = openAiConfig()
         def records = []
-        def logger = java.util.logging.Logger.getLogger(LlmFailureLog.name)
-        def handler = new java.util.logging.Handler() {
-            void publish(java.util.logging.LogRecord record) { records << record.message }
-            void flush() {}
+        def logger = org.apache.log4j.Logger.getLogger(LlmFailureLog.name)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.WARN
+        def handler = new org.apache.log4j.AppenderSkeleton() {
+            protected void append(org.apache.log4j.spi.LoggingEvent record) { records << record.renderedMessage }
+            boolean requiresLayout() { false }
             void close() {}
         }
-        logger.addHandler(handler)
+        logger.addAppender(handler)
         def gateway = new OpenAiCompatibleLlmGateway(cfg.ai,
             { r -> new LlmTransportResponse(200, [:], envelope('{"unexpected":"diagnostic answer"}')) } as LlmHttpTransport,
             { 'private-transport-credential' })
@@ -298,7 +300,8 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
         !records[0].contains('private-transport-credential')
 
         cleanup:
-        logger?.removeHandler(handler)
+        logger?.removeAppender(handler)
+        logger.level = previousLevel
     }
 
     def "adapter maps timeout and never leaks exception credentials"() {

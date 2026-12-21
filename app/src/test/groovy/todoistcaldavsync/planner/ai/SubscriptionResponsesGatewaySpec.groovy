@@ -77,13 +77,15 @@ class SubscriptionResponsesGatewaySpec extends Specification {
     def 'failed responses log bounded redacted provider evidence including terminal incomplete reason but successful responses do not'() {
         given:
         def records = []
-        def logger = java.util.logging.Logger.getLogger(LlmFailureLog.name)
-        def handler = new java.util.logging.Handler() {
-            void publish(java.util.logging.LogRecord record) { records << record.message }
-            void flush() {}
+        def logger = org.apache.log4j.Logger.getLogger(LlmFailureLog.name)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.WARN
+        def handler = new org.apache.log4j.AppenderSkeleton() {
+            protected void append(org.apache.log4j.spi.LoggingEvent record) { records << record.renderedMessage }
+            boolean requiresLayout() { false }
             void close() {}
         }
-        logger.addHandler(handler)
+        logger.addAppender(handler)
         String partial = JsonOutput.toJson([rationale: 'Diagnostic fixture', password: 'opaque-sensitive-value',
             email: 'private@example.com'])
         byte[] incomplete = ('data: ' + JsonOutput.toJson([type: 'response.output_text.delta', delta: partial]) + '\n\n' +
@@ -124,7 +126,8 @@ class SubscriptionResponsesGatewaySpec extends Specification {
         records.size() == 1
 
         cleanup:
-        logger?.removeHandler(handler)
+        logger?.removeAppender(handler)
+        logger.level = previousLevel
     }
 
     def "xAI honors the output token budget and uses low reasoning only on verified compatible models"() {
