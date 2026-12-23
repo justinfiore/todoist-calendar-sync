@@ -226,6 +226,11 @@ appointment is invented from a date-only Due or a legacy default time.
 
 Group splits retain maximal consecutive unchanged runs and leave gaps untouched. Completed
 departures get individual historical intervals, not a historical copy of the former full group.
+Newly observed completions prefix the retained event title with the plain text `✓ ` character,
+including the old occurrence of a recurring task. Active successors and unfinished group members
+remain unmarked. Existing historical events are not backfilled, and replaying a verified completion
+does not duplicate the prefix. Google Calendar controls the checkmark's text color with the title;
+the sync does not use a colored emoji or change Todoist task content.
 Eligible native successors project at fresh Todoist Due; undated/ineligible successors are reported.
 No split/departure changes residual Todoist Dues, native durations, Deadline or completion. Group
 resizes allocate positive whole minutes proportionally: [30,60] → 60 gives [20,40], [10,10] → 21

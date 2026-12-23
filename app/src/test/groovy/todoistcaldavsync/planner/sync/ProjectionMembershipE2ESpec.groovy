@@ -600,6 +600,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.size() == 3
         CalendarEvent historical = actual.find { ProjectionMetadata.read(it).value.historical }
         ProjectionMetadata.read(historical).value.members*.taskId == ['b']
+        historical.title == '✓ Joint: Focus'
         historical.start == originals[1].dueTime
         historical.end == originals[1].dueTime.plusSeconds(3600)
         actual.findAll { !ProjectionMetadata.read(it).value.historical }*.start.toSet() == [originals[0].dueTime, originals[2].dueTime] as Set
@@ -1669,10 +1670,19 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.count { ProjectionMetadata.read(it).value.historical } == (completed ? 1 : 0)
         actual.findAll { ProjectionMetadata.read(it).value.historical }.every {
             it.start == Instant.parse('2026-11-24T09:30:00Z') && it.end == Instant.parse('2026-11-24T10:30:00Z') &&
-                it.title == 'Joint: Focus'
+                it.title == '✓ Joint: Focus'
         }
+        actual.findAll { !ProjectionMetadata.read(it).value.historical }.every { !it.title.startsWith('✓ ') }
         mutations.count { it.startsWith('create:') } == actual.size()
         mutations.count { it.startsWith('delete:') } == 1
+
+        when: 'replaying the verified operation does not create another event or duplicate the prefix'
+        int writes = mutations.size()
+        service().resume(store.loadSyncOperations().keySet().first())
+
+        then:
+        mutations.size() == writes
+        liveEvents()*.title == actual*.title
 
         where:
         kind << ['completed', 'completed_absent', 'deleted', 'due_removed', 'ineligible']
@@ -1705,6 +1715,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.size() == (successorMode in ['dated', 'date_only'] ? 3 : 2)
         CalendarEvent history = actual.find { ProjectionMetadata.read(it).value.historical }
         ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:0']
+        history.title == '✓ Joint: Focus'
         history.start == Instant.parse('2026-11-24T09:00:00Z') && history.end == Instant.parse('2026-11-24T09:30:00Z')
         CalendarEvent successor = actual.find { ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:1'] }
         successorMode == 'dated' ? successor.start == Instant.parse('2026-11-25T23:17:00Z') &&
@@ -1714,6 +1725,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         result.intent.departureEvidence.reports.a == 'advanced_' + (successorMode in ['dated', 'date_only'] ? 'projected' : successorMode)
         CalendarEvent residual = actual.find { ProjectionMetadata.read(it).value.members*.taskId == ['b', 'c'] }
         residual.start == Instant.parse('2026-11-24T09:30:00Z') && residual.end == Instant.parse('2026-11-24T10:45:00Z')
+        actual.findAll { !ProjectionMetadata.read(it).value.historical }.every { !it.title.startsWith('✓ ') }
 
         where:
         successorMode << ['dated', 'date_only', 'undated', 'ineligible']
@@ -2671,6 +2683,29 @@ class ProjectionMembershipE2ESpec extends Specification {
         tasks.a.due.date == '2026-11-24T20:00:00Z'
     }
 
+    def 'non-recurring singleton completion marks only its retained event and leaves Todoist unchanged'() {
+        given:
+        events.clear()
+        sync().project(normalize(tasks.a))
+        CalendarEvent active = liveEvents().first()
+        tasks.a.checked = 1
+        String untouched = JsonOutput.toJson(tasks)
+
+        when:
+        Map result = sync().reconcile(active, [], false)
+        CalendarEvent history = liveEvents().first()
+
+        then:
+        result.status == 'verified'
+        liveEvents().size() == 1
+        history.title == '✓ ' + active.title
+        history.start == active.start && history.end == active.end
+        ProjectionMetadata.read(history).value.historical
+        ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:0']
+        JsonOutput.toJson(tasks) == untouched
+        taskWrites.empty
+    }
+
     def 'calendar conversion and historical edits cannot change an active task'() {
         given:
         if (historical) {
@@ -2683,6 +2718,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         }
         CalendarEvent target = liveEvents().find { ProjectionMetadata.read(it).value.historical == historical }
         Map raw = events.values().find { it.id == target.id }
+        if (historical) raw.summary = 'Completed before checkmarks were introduced'
         raw.start = [dateTime: '2026-11-25T11:00:00Z']
         raw.end = [dateTime: '2026-11-25T11:30:00Z']
         raw.updated = '2026-11-24T16:00:00Z'; raw.etag = '"manual"'
@@ -2696,6 +2732,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         result.status == (historical ? 'historical' : 'conflict')
         JsonOutput.toJson(tasks) == untouched
         mutations.size() == writes
+        if (historical) assert liveEvents().find { it.id == target.id }.title == 'Completed before checkmarks were introduced'
         taskWrites.isEmpty()
 
         where:

@@ -88,7 +88,8 @@ final class ProjectionMembershipChange {
             changed = true
             flush.call()
             if (complete || advanced) {
-                targets << projections.fromMembers([member], source.calendarName, source.title, note, true, 1, source.allDay)
+                String completedTitle = source.title?.startsWith('✓ ') ? source.title : '✓ ' + (source.title ?: '')
+                targets << projections.fromMembers([member], source.calendarName, completedTitle, note, true, 1, source.allDay)
             }
             if (individual != null) targets << individual
             reports[id] = deleted ? 'deleted' : complete ? 'completed' : advanced ?
