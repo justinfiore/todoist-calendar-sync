@@ -1,5 +1,8 @@
 package todoistcaldavsync.planner.scheduling
 
+import groovy.json.JsonOutput
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.MemberInterval
 import todoistcaldavsync.planner.domain.Plan
@@ -13,6 +16,7 @@ import todoistcaldavsync.planner.domain.WeatherEvaluation
 import todoistcaldavsync.planner.domain.WeatherForecast
 import todoistcaldavsync.planner.scheduling.ProjectBatcher.SchedulingUnit
 import todoistcaldavsync.planner.recurrence.DuePreferenceCodec
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -47,11 +51,13 @@ import java.util.TreeSet
  * proposed changes/exceptions rather than silently kept.
  */
 class DeterministicScheduler {
+    private static final Logger LOG = LoggerFactory.getLogger(DeterministicScheduler)
     private final PlannerConfig config
     private final PlanScorer scorer
     private final DeadlinePolicy deadlinePolicy
     private final ProjectBatcher batcher
     private final WeatherEvaluator weatherEvaluator
+    private final TaskTimeConstraints timeConstraints
 
     /**
      * Pure proposal constructor: config only. No write gateways, PlanApplier,
@@ -65,7 +71,7 @@ class DeterministicScheduler {
      * Pure proposal constructor with injected evaluator (tests / composition root).
      * Accepts only a pure {@link WeatherEvaluator}; write gateways are not part of the API.
      */
-    DeterministicScheduler(PlannerConfig config, WeatherEvaluator weatherEvaluator) {
+    DeterministicScheduler(PlannerConfig config, WeatherEvaluator weatherEvaluator, Map<String, Map> constraints = [:]) {
         if (config == null) {
             throw new IllegalArgumentException('PlannerConfig is required')
         }
@@ -77,6 +83,7 @@ class DeterministicScheduler {
         this.deadlinePolicy = DeadlinePolicy.from(config)
         this.batcher = new ProjectBatcher(config)
         this.weatherEvaluator = weatherEvaluator
+        this.timeConstraints = new TaskTimeConstraints(constraints, config.timezone)
     }
 
     /**
@@ -220,6 +227,8 @@ class DeterministicScheduler {
             prevBlock.taskIds.each { tid ->
                 scheduledTaskIds.add(tid)
                 def p = previousByTask[tid]
+                def conflict = timeConstraints.retainedConflict(taskById[tid], p.start, p.end, block.reason)
+                if (conflict) explanations << conflict
                 changes << PlanChange.builder()
                     .id("chg-keep-${tid}")
                     .type('keep')
@@ -228,7 +237,7 @@ class DeterministicScheduler {
                     .previousEnd(p.end)
                     .newStart(p.start)
                     .newEnd(p.end)
-                    .reason(block.reason)
+                    .reason(conflict?.message ?: block.reason)
                     .metadata([focusBlockId: block.id])
                     .build()
             }
@@ -277,6 +286,11 @@ class DeterministicScheduler {
                     } else {
                         stability = 'freeze'
                         reason = 'Preserved frozen near-term placement'
+                    }
+                    def conflict = timeConstraints.retainedConflict(task, prev.start, prev.end, reason)
+                    if (conflict) {
+                        explanations << conflict
+                        reason = conflict.message
                     }
                     Map meta = [source: 'previous', stability: stability]
                     if (priorWeather != null && priorWeather.result != WeatherEvaluation.RESULT_NOT_APPLICABLE) {
@@ -452,6 +466,10 @@ class DeterministicScheduler {
                     } else {
                         reason = unscheduledReason(task, remaining, rangeStart, rangeEnd)
                         code = reasonCode(task, remaining, rangeStart, rangeEnd)
+                        if (timeConstraints.byTask[task.id]) {
+                            reason += '; no placement satisfies the confirmed temporary time constraints in this reviewed range'
+                            details.temporaryTimeConstraints = timeConstraints.byTask[task.id]
+                        }
                     }
                     unscheduled << new UnscheduledTask(task, reason, code, unscheduledMeta)
                     explanations << PlanningExplanation.of(
@@ -471,7 +489,8 @@ class DeterministicScheduler {
                 Instant me = best.memberEnds[tid] ?: best.end
                 new MemberInterval(tid, ms, me)
             }
-            Map blockMeta = [score: best.score, memberTaskIds: orderedTaskIds] as Map
+            Map blockMeta = [score: best.score, scoreParts: best.scoreParts,
+                scorePartsByTask: best.scorePartsByTask, memberTaskIds: orderedTaskIds] as Map
             if (best.weatherByTask) {
                 blockMeta.weatherByTask = best.weatherByTask.collectEntries { tid, we ->
                     [(tid): we.toExplanationDetails()]
@@ -513,6 +532,12 @@ class DeterministicScheduler {
                     if (!meta.weather) {
                         meta.weather = broke.toExplanationDetails()
                     }
+                }
+                if (best.scorePartsByTask[tid]) {
+                    meta.scoreParts = best.scorePartsByTask[tid]
+                    meta.scoreTaskId = tid
+                    meta.score = best.scorePartsByTask[tid].total
+                    if (orderedTaskIds.size() > 1) meta.batchScore = best.score
                 }
                 if (changeType == 'move' && prev?.start != null &&
                     !prev.start.isAfter(approvalHorizon) && !prev.start.isBefore(rangeStart)) {
@@ -644,17 +669,22 @@ class DeterministicScheduler {
             MutableSlot slot = remaining[i]
             Instant usableStart = slot.start.isBefore(rangeStart) ? rangeStart : slot.start
             Instant usableEnd = slot.end.isAfter(outerBound) ? outerBound : slot.end
-            if (!usableEnd.isAfter(usableStart)) {
-                continue
-            }
             long avail = Duration.between(usableStart, usableEnd).toMinutes()
-            if (avail < need) {
+            if (!usableEnd.isAfter(usableStart) || avail < need) {
+                if (LOG.isDebugEnabled()) LOG.debug('smartplanner placement_slot_rejected ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    taskIds: orderedMembers*.id, start: slot.start.atZone(config.timezone).toString(),
+                    end: slot.end.atZone(config.timezone).toString(), requiredMinutes: need,
+                    usableMinutes: Math.max(0L, avail), outerBound: outerBound.toString(),
+                    code: usableEnd.isAfter(usableStart) ? 'duration_does_not_fit' : 'outside_deadline_or_range']))
                 continue
             }
 
             List<Instant> candidateStarts = candidateStartsForSlot(
                 unit, orderedMembers, usableStart, usableEnd, need, previousByTask, forecast
             )
+            Map<String, Integer> rejected = [:].withDefault { 0 }
+            Placement slotBest = null
             // Usable fragment for scoring: clip to outer bound so fragmentation ignores capacity past it
             TimeSlot faux = TimeSlot.builder().start(usableStart).end(usableEnd).build()
             boolean batched = unit.focusBlock && orderedMembers.size() > 1
@@ -668,15 +698,24 @@ class DeterministicScheduler {
                     Instant mEnd = cursor + t.effectiveDuration
                     if (constraintDeadline(t) != null && mEnd.isAfter(constraintDeadline(t))) {
                         membersOk = false
+                        rejected.deadline++
                     }
                     if (mEnd.isAfter(usableEnd)) {
                         membersOk = false
+                        rejected.slot_end++
+                    }
+                    if (!timeConstraints.allows(t.id, cursor, mEnd)) {
+                        membersOk = false
+                        rejected.temporary_time_constraint++
                     }
                     if (t.manual && t.allDayDue) {
                         def date = DuePreferenceCodec.preferredDate(t, config.timezone)
                         Instant dateStart = date.atStartOfDay(config.timezone).toInstant()
                         Instant dateEnd = date.plusDays(1).atStartOfDay(config.timezone).toInstant()
-                        if (cursor.isBefore(dateStart) || mEnd.isAfter(dateEnd)) membersOk = false
+                        if (cursor.isBefore(dateStart) || mEnd.isAfter(dateEnd)) {
+                            membersOk = false
+                            rejected.manual_date++
+                        }
                     }
                     memberStarts[t.id] = cursor
                     memberEnds[t.id] = mEnd
@@ -691,6 +730,7 @@ class DeterministicScheduler {
                 }
                 // Bilateral buffer vs already occupied blocks (and remaining free capacity).
                 if (!canOccupy(remaining, occupied, start, end, bufferMinutes, rangeStart, rangeEnd)) {
+                    rejected.occupied_or_buffer++
                     continue
                 }
 
@@ -717,6 +757,7 @@ class DeterministicScheduler {
                     }
                 }
                 if (!weatherOk) {
+                    rejected.weather++
                     continue
                 }
                 weatherBonusPrimary = weatherBonusByMember[primary.id] ?: 0L
@@ -745,6 +786,7 @@ class DeterministicScheduler {
                 }
                 long score = foldMemberScores(memberScores)
                 if (score == PlanScorer.INFEASIBLE) {
+                    rejected.infeasible_score++
                     continue
                 }
 
@@ -775,17 +817,28 @@ class DeterministicScheduler {
                     orderedEnds[t.id] = memberEnds[t.id]
                 }
 
+                Map scoreParts = scorer.scoreParts(primary, primaryStart, primaryEnd, faux, reportingSlots, now, rangeEnd,
+                    previousProjectId, prevPrimary?.start, manual, batched, weatherBonusPrimary, capacityByTask[primary.id])
+                Map scorePartsByTask = [(primary.id): scoreParts]
+                orderedMembers.findAll { it.id != primary.id }.each { t ->
+                    scorePartsByTask[t.id] = scorer.scoreParts(t, memberStarts[t.id], memberEnds[t.id], faux, reportingSlots, now, rangeEnd,
+                        unit.projectId(), previousByTask[t.id]?.start, manualIds.contains(t.id), true,
+                        weatherBonusByMember[t.id] ?: 0L, capacityByTask[t.id])
+                }
                 Placement candidate = new Placement(
                     start, end, score, reason, "block-${unit.primaryId()}-${start.toEpochMilli()}",
-                    orderedStarts, orderedEnds, orderedMembers*.id, weatherByTask
+                    orderedStarts, orderedEnds, orderedMembers*.id, weatherByTask, scoreParts, scorePartsByTask
                 )
                 List<SchedulingUnit> others = hardWaiting?.findAll { waiting ->
                     !waiting.tasks.any { t -> unit.tasks.any { it.id == t.id } }
                 }
                 if (!hardCommitmentsStillFit(others, remaining, occupied, start, end,
                     bufferMinutes, rangeStart, rangeEnd, now)) {
+                    rejected.hard_commitment_reservation++
                     continue
                 }
+                if (slotBest == null || candidate.score > slotBest.score ||
+                    (candidate.score == slotBest.score && candidate.start.isBefore(slotBest.start))) slotBest = candidate
                 long displacement = orderedMembers.sum { scorer.dateDisplacement(it, candidate.memberStarts[it.id]) } as long
                 long bestDisplacement = best == null ? Long.MAX_VALUE :
                     orderedMembers.sum { scorer.dateDisplacement(it, best.memberStarts[it.id]) } as long
@@ -796,6 +849,14 @@ class DeterministicScheduler {
                     best = candidate
                 }
             }
+            if (LOG.isDebugEnabled()) LOG.debug('smartplanner placement_slot_evaluated ' + JsonOutput.toJson([
+                runId: RunDiagnostics.current()?.runId,
+                taskIds: orderedMembers*.id, start: usableStart.atZone(config.timezone).toString(),
+                end: usableEnd.atZone(config.timezone).toString(), requiredMinutes: need,
+                candidateStarts: candidateStarts.size(), rejectionCounts: rejected,
+                bestScore: slotBest?.score, bestStart: slotBest?.start?.atZone(config.timezone)?.toString(),
+                bestEnd: slotBest?.end?.atZone(config.timezone)?.toString(),
+                selectedSoFar: best?.start?.atZone(config.timezone)?.toString()]))
         }
         // When all hard work cannot fit, retain the original priority/deadline ordering
         // rather than leaving this hard unit unscheduled to protect a later peer.
@@ -1139,6 +1200,9 @@ class DeterministicScheduler {
         List<Task> members = orderedMembers ?: unit.tasks
         long prefixMinutesForDate = 0L
         members.each { task ->
+            timeConstraints.starts(task.id, usableStart, usableEnd, task.effectiveDuration).each { Instant boundary ->
+                starts.add(boundary.minus(Duration.ofMinutes(prefixMinutesForDate)))
+            }
             if (DuePreferenceCodec.preferredDate(task, zone) != null) {
                 def day = usableStart.atZone(zone).toLocalDate()
                 def lastDay = usableEnd.atZone(zone).toLocalDate()
@@ -1517,6 +1581,11 @@ class DeterministicScheduler {
         def sb = new StringBuilder()
         sb << rangeStart << '|' << rangeEnd << '|' << now << '|'
         sb << deadlinePolicy.identity() << '|'
+        if (timeConstraints.byTask) {
+            timeConstraints.byTask.keySet().toSorted().each { id ->
+                sb << id << ':' << new TreeMap(timeConstraints.byTask[id]) << '|'
+            }
+        }
         tasks.toSorted { a, b -> a.id <=> b.id }.each { t ->
             DeadlinePolicy.Classification c = deadlinePolicy.classify(t)
             sb << t.id << ':' << t.priority << ':' << t.effectiveDuration.toMinutes() << ':' << t.deadline
@@ -1601,11 +1670,15 @@ class DeterministicScheduler {
         final Map<String, Instant> memberEnds
         final List<String> orderedTaskIds
         final Map<String, WeatherEvaluation> weatherByTask
+        final Map<String, Long> scoreParts
+        final Map<String, Map<String, Long>> scorePartsByTask
 
         Placement(Instant start, Instant end, long score, String reason, String blockId,
                   Map<String, Instant> memberStarts, Map<String, Instant> memberEnds,
                   List<String> orderedTaskIds = null,
-                  Map<String, WeatherEvaluation> weatherByTask = null) {
+                  Map<String, WeatherEvaluation> weatherByTask = null,
+                  Map<String, Long> scoreParts = null,
+                  Map<String, Map<String, Long>> scorePartsByTask = [:]) {
             this.start = start
             this.end = end
             this.score = score
@@ -1619,6 +1692,8 @@ class DeterministicScheduler {
             this.weatherByTask = weatherByTask != null
                 ? Collections.unmodifiableMap(new LinkedHashMap<>(weatherByTask))
                 : null
+            this.scoreParts = scoreParts != null ? Collections.unmodifiableMap(new LinkedHashMap<>(scoreParts)) : null
+            this.scorePartsByTask = Collections.unmodifiableMap(new LinkedHashMap<>(scorePartsByTask))
         }
     }
 

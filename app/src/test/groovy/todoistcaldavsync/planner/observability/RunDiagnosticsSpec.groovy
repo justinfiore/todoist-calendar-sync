@@ -10,13 +10,52 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Consumer
-import java.util.logging.Level
-import java.util.logging.Logger
+import org.apache.log4j.Level
+import org.apache.log4j.Logger
 
 class RunDiagnosticsSpec extends Specification {
     ScheduledExecutorService timer
 
     def cleanup() { timer?.shutdownNow() }
+
+    def 'DEBUG appender receives cycle request and lock diagnostics without a JUL handler'() {
+        given:
+        def logger = Logger.getLogger(RunDiagnostics.name)
+        def previousLevel = logger.level
+        logger.level = Level.DEBUG
+        def output = new StringWriter()
+        def appender = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%p %m%n'), output)
+        logger.addAppender(appender)
+        def jul = java.util.logging.Logger.getLogger(RunDiagnostics.name)
+        def previousJulLevel = jul.level
+        jul.level = java.util.logging.Level.OFF
+        def diagnostics = new RunDiagnostics(timer: false)
+
+        when:
+        def scope = diagnostics.open(kind: 'proposal', trigger: 'manual')
+        scope.observeDispatch(provider: 'todoist', operation: 'tasks_list').complete('success', 200, null, 3L)
+        diagnostics.recordLock(event: 'lock_rejected', operation: 'ai_confirmation', outcome: 'rejected')
+        scope.end('success')
+
+        then:
+        new spock.util.concurrent.PollingConditions(timeout: 3).eventually {
+            def rows = output.toString().readLines().findAll { it.contains('{') }.collect { line ->
+                [level: line.substring(0, line.indexOf(' ')),
+                 data: new groovy.json.JsonSlurper().parseText(line.substring(line.indexOf('{')))]
+            }
+            assert rows.any { it.level == 'DEBUG' && it.data.event == 'request_start' && it.data.operation == 'tasks_list' }
+            assert rows.any { it.level == 'DEBUG' && it.data.event == 'request_end' && it.data.status == 200 }
+            assert rows.any { it.data.event == 'lock_rejected' && it.data.operation == 'ai_confirmation' }
+            assert rows.any { it.data.event == 'attempt_summary' }
+        }
+
+        cleanup:
+        diagnostics?.shutdown()
+        logger.removeAppender(appender)
+        logger.level = previousLevel
+        jul.level = previousJulLevel
+        appender.close()
+    }
 
     def 'process heartbeat observes actual journal ownership after the startup scope ends'() {
         given:

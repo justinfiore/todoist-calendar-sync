@@ -1,5 +1,7 @@
 package todoistcaldavsync.planner.ai
 
+import groovy.json.JsonOutput
+
 import java.time.Duration
 import java.time.Instant
 
@@ -10,6 +12,16 @@ interface LlmGateway {
 
 /** Immutable, minimum-data request. No planner domain objects or gateways cross this boundary. */
 final class LlmRequest {
+    static final String TEMPORARY_OVERRIDE_INSTRUCTIONS =
+        'Temporary suggestions require exact task IDs and the full reviewed planning range as rangeStart/rangeEnd. ' +
+        'Use context.planningTimezone for civil dates and hours, and constraints.validationTime as now. ' +
+        'not_before is an inclusive ISO instant earliest start; not_after is an exclusive ISO instant latest end. ' +
+        'daily_window is a same-day HH:mm-HH:mm hard window in that timezone; interpret daytime as 08:00-18:00 unless specified otherwise. ' +
+        'Resolve a relative deferral from the task ps (proposed start) when present, otherwise validationTime, using calendar arithmetic in the planner timezone. ' +
+        'Resolve named months and vague date ranges to concrete proposed bounds in the next applicable year; human confirmation must show those choices. ' +
+        'Show the chosen bounds in rationale. Bounds may lie beyond the reviewed range: that leaves the task unscheduled in this candidate, never extends the range or edits source dates. ' +
+        'expiresAt must cover rangeEnd, be after validationTime and at most maxOverrideExpiresAt. Do not replace date/time requests with cosmetic context labels. ' +
+        'Return no suggestions if the request cannot be represented; never invent a task identity or source-field edit.'
     final String correlationId
     final String suggestionType
     final int schemaVersion
@@ -73,6 +85,20 @@ final class LlmRequest {
                 it in ['APPROVE','APPLY_SAFE','REJECT','REQUEST_CHANGES'] as Set
             }) throw new IllegalArgumentException('conversational feedback requires valid allowedFeedbackActions')
         }
+    }
+
+    /** Compact valid JSON, with each task/event row on its own line in the model's user message. */
+    static String serializeInput(Map input) {
+        Map context = new LinkedHashMap(input.context as Map)
+        ['tasks', 'events'].each { String key ->
+            if (context[key] instanceof Collection) {
+                List<String> rows = context[key].collect { JsonOutput.toJson(it) }
+                context[key] = JsonOutput.unescaped(rows ? '[\n' + rows.join(',\n') + '\n]' : '[]')
+            }
+        }
+        Map content = new LinkedHashMap(input)
+        content.context = context
+        JsonOutput.toJson(content)
     }
 
     private static String required(def value, String name) {
@@ -147,6 +173,7 @@ final class LlmError {
             'duplicate_suggestion', 'duplicate_target', 'schema_violation',
             'invalid_label', 'invalid_summary', 'invalid_identifier',
             'empty_stream', 'malformed_sse_event', 'invalid_text_delta',
+            'response_stream_too_large', 'structured_response_too_large',
             'provider_attempted_tool_use', 'provider_stream_error', 'response_failed',
             'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable',
             'response_incomplete', 'stream_interrupted_before_completion', 'completed_response_has_no_text'
@@ -219,6 +246,8 @@ final class LlmAuditReceipt {
     final int requestBytes
     final Integer responseBytes
     final Integer structuredTextBytes
+    final Integer maxResponseBytes
+    final Integer maxStreamBytes
     final boolean responseTruncated
     final Integer statusCode
     final String reasonCode
@@ -244,6 +273,8 @@ final class LlmAuditReceipt {
         requestBytes = (v.requestBytes ?: 0) as int
         responseBytes = v.responseBytes as Integer
         structuredTextBytes = v.structuredTextBytes as Integer
+        maxResponseBytes = v.maxResponseBytes as Integer
+        maxStreamBytes = v.maxStreamBytes as Integer
         responseTruncated = v.responseTruncated == true
         statusCode = v.statusCode as Integer
         reasonCode = LlmError.safeReasonCode(v.reasonCode)
@@ -266,6 +297,7 @@ final class LlmAuditReceipt {
          startedAt: startedAt?.toString(), completedAt: completedAt?.toString(),
          requestBytes: requestBytes, responseBytes: responseBytes,
          structuredTextBytes: structuredTextBytes, responseTruncated: responseTruncated,
+         maxResponseBytes: maxResponseBytes, maxStreamBytes: maxStreamBytes,
          statusCode: statusCode, reasonCode: reasonCode,
          redactionCount: redactionCount, omittedCount: omittedCount,
          promptTokens: promptTokens, completionTokens: completionTokens,

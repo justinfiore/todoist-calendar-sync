@@ -30,6 +30,7 @@ final class PlannerConfig {
     final List<CalendarDefault> calendarDefaults
     final List<EventRule> eventRules
     final EventRole unknownCalendarFallback
+    final boolean includeAllDayEvents
     final String manualLabel
     final List<String> schedulingEligibleLabels
     final int defaultDurationMinutes
@@ -56,6 +57,7 @@ final class PlannerConfig {
         this.calendarDefaults = Collections.unmodifiableList(new ArrayList<>(b.calendarDefaults))
         this.eventRules = Collections.unmodifiableList(new ArrayList<>(b.eventRules))
         this.unknownCalendarFallback = b.unknownCalendarFallback
+        this.includeAllDayEvents = b.includeAllDayEvents
         this.manualLabel = b.manualLabel
         this.schedulingEligibleLabels = Collections.unmodifiableList(new ArrayList<>(b.schedulingEligibleLabels))
         this.defaultDurationMinutes = b.defaultDurationMinutes
@@ -133,6 +135,15 @@ final class PlannerConfig {
         def workingWindows = parseWorkingWindows(availability.working_windows ?: availability.workingWindows, errors)
         def calendarDefaults = parseCalendarDefaults(availability.calendars, errors)
         def eventRules = parseEventRules(availability.event_rules ?: availability.eventRules, errors)
+
+        def allDayRaw = availability.containsKey('include_all_day_events') ? availability.include_all_day_events :
+            availability.containsKey('includeAllDayEvents') ? availability.includeAllDayEvents : true
+        boolean includeAllDayEvents = true
+        if (!(allDayRaw instanceof Boolean)) {
+            errors << 'planner.availability.include_all_day_events must be true or false'
+        } else {
+            includeAllDayEvents = allDayRaw
+        }
 
         def fallbackRaw = availability.unknown_calendar_fallback ?: availability.unknownCalendarFallback ?: 'informational'
         EventRole unknownFallback = null
@@ -217,6 +228,7 @@ final class PlannerConfig {
             .calendarDefaults(calendarDefaults)
             .eventRules(eventRules)
             .unknownCalendarFallback(unknownFallback)
+            .includeAllDayEvents(includeAllDayEvents)
             .manualLabel(manualLabel)
             .schedulingEligibleLabels(eligibleLabels)
             .defaultDurationMinutes(defaultDurationMinutes)
@@ -485,10 +497,12 @@ final class PlannerConfig {
             Duration.ofSeconds(30), 'planner.ai.request_timeout', errors)
         int maxRequestBytes = parsePositiveInt(normalized.maxrequestbytes, 65536,
             'planner.ai.max_request_bytes', errors)
-        // xAI Responses includes SSE framing and encrypted reasoning, not just structured text.
+        // Structured text and subscription SSE framing/reasoning have separate bounded budgets.
         int maxResponseBytes = parsePositiveInt(normalized.maxresponsebytes, provider == 'grok_build_subscription' ? 262144 : 65536,
             'planner.ai.max_response_bytes', errors)
-        int maxItems = parsePositiveInt(normalized.maxitems, 100,
+        int maxStreamBytes = parsePositiveInt(normalized.maxstreambytes, 4194304,
+            'planner.ai.max_stream_bytes', errors)
+        int maxItems = parsePositiveInt(normalized.maxitems, 250,
             'planner.ai.max_items', errors)
         int maxStringChars = parsePositiveInt(normalized.maxstringchars, 500,
             'planner.ai.max_string_chars', errors)
@@ -531,7 +545,7 @@ final class PlannerConfig {
         }
         AiConfig cfg = new AiConfig(enabled, provider, endpoint, model, secretEnv,
             connectTimeout, requestTimeout, maxRequestBytes, maxResponseBytes, maxItems,
-            maxStringChars, maxTokens, allowed, allowedHosts, redact, requireConfirmation, subscription)
+            maxStringChars, maxTokens, allowed, allowedHosts, redact, requireConfirmation, subscription, maxStreamBytes)
         errors.addAll(collectAiErrors(cfg))
         return cfg
     }
@@ -540,7 +554,7 @@ final class PlannerConfig {
         Map<String,String> known = [
             enabled:'enabled', provider:'provider', endpoint:'endpoint', model:'model', secretenv:'secret_env',
             connecttimeout:'connect_timeout', requesttimeout:'request_timeout', timeout:'request_timeout',
-            maxrequestbytes:'max_request_bytes', maxresponsebytes:'max_response_bytes', maxitems:'max_items',
+            maxrequestbytes:'max_request_bytes', maxresponsebytes:'max_response_bytes', maxstreambytes:'max_stream_bytes', maxitems:'max_items',
             maxstringchars:'max_string_chars', maxtokens:'max_tokens', allowedsuggestiontypes:'allowed_suggestion_types',
             allowedhosts:'allowed_hosts', requireconfirmation:'require_confirmation', redactionenabled:'redaction_enabled',
             safety:'safety', subscription:'subscription'
@@ -730,6 +744,7 @@ final class PlannerConfig {
             a.requestTimeout > Duration.ofMinutes(2)) errors << 'planner.ai.request_timeout must be > 0 and <= PT2M'
         if (a.maxRequestBytes < 1024 || a.maxRequestBytes > 1_048_576) errors << 'planner.ai.max_request_bytes must be 1024..1048576'
         if (a.maxResponseBytes < 1024 || a.maxResponseBytes > 1_048_576) errors << 'planner.ai.max_response_bytes must be 1024..1048576'
+        if (a.maxStreamBytes < 1024 || a.maxStreamBytes > 16_777_216) errors << 'planner.ai.max_stream_bytes must be 1024..16777216'
         if (a.maxItems < 1 || a.maxItems > 500) errors << 'planner.ai.max_items must be 1..500'
         if (a.maxStringChars < 32 || a.maxStringChars > 4000) errors << 'planner.ai.max_string_chars must be 32..4000'
         if (a.maxTokens < 64 || a.maxTokens > 4096) errors << 'planner.ai.max_tokens must be 64..4096'
@@ -1916,6 +1931,7 @@ final class PlannerConfig {
         final Duration requestTimeout
         final int maxRequestBytes
         final int maxResponseBytes
+        final int maxStreamBytes
         final int maxItems
         final int maxStringChars
         final int maxTokens
@@ -1930,7 +1946,7 @@ final class PlannerConfig {
                  int maxResponseBytes, int maxItems, int maxStringChars, int maxTokens,
                  Set<String> allowedSuggestionTypes, Set<String> allowedHosts,
                  boolean redactionEnabled, boolean requireConfirmation,
-                 SubscriptionConfig subscription = SubscriptionConfig.disabled()) {
+                 SubscriptionConfig subscription = SubscriptionConfig.disabled(), int maxStreamBytes = 4194304) {
             this.enabled = enabled
             this.provider = provider ?: 'none'
             this.endpoint = endpoint ?: 'https://api.openai.com/v1/chat/completions'
@@ -1940,6 +1956,7 @@ final class PlannerConfig {
             this.requestTimeout = requestTimeout
             this.maxRequestBytes = maxRequestBytes
             this.maxResponseBytes = maxResponseBytes
+            this.maxStreamBytes = maxStreamBytes
             this.maxItems = maxItems
             this.maxStringChars = maxStringChars
             this.maxTokens = maxTokens
@@ -2309,6 +2326,7 @@ final class PlannerConfig {
         private List<CalendarDefault> calendarDefaults = []
         private List<EventRule> eventRules = []
         private EventRole unknownCalendarFallback = EventRole.INFORMATIONAL
+        private boolean includeAllDayEvents = true
         private String manualLabel = 'manual'
         private List<String> schedulingEligibleLabels = []
         private int defaultDurationMinutes = 30
@@ -2331,6 +2349,7 @@ final class PlannerConfig {
         Builder calendarDefaults(List<CalendarDefault> v) { this.calendarDefaults = v ?: []; this }
         Builder eventRules(List<EventRule> v) { this.eventRules = v ?: []; this }
         Builder unknownCalendarFallback(EventRole v) { this.unknownCalendarFallback = v; this }
+        Builder includeAllDayEvents(boolean v) { this.includeAllDayEvents = v; this }
         Builder manualLabel(String v) { this.manualLabel = v; this }
         Builder schedulingEligibleLabels(List<String> v) { this.schedulingEligibleLabels = v ?: []; this }
         Builder defaultDurationMinutes(int v) { this.defaultDurationMinutes = v; this }

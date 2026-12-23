@@ -3,6 +3,8 @@ package todoistcaldavsync.planner
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import groovy.yaml.YamlSlurper
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.adapters.*
 import todoistcaldavsync.planner.ai.AiAssistanceService
 import todoistcaldavsync.planner.ai.LlmGateway
@@ -33,6 +35,7 @@ import todoistcaldavsync.planner.recurrence.TodoistItemsPoller
 import todoistcaldavsync.planner.scheduling.AvailabilityCalculator
 import todoistcaldavsync.planner.scheduling.DeterministicScheduler
 import todoistcaldavsync.planner.scheduling.PlanDiffFormatter
+import todoistcaldavsync.planner.scheduling.TaskTimeConstraints
 import todoistcaldavsync.planner.state.*
 import todoistcaldavsync.planner.sync.RoutedPlanningInputs
 import todoistcaldavsync.planner.sync.RoutedSyncCycle
@@ -48,6 +51,7 @@ import java.util.function.Supplier
  * Deterministic planning remains separate from all mutation authority.
  */
 final class ProductionPlannerOrchestrator implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(ProductionPlannerOrchestrator)
     final PlannerConfig plannerConfig
     final ProductionIntegrationConfig integrationConfig
     final PlanStore planStore
@@ -166,7 +170,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         TodoistLifecycleGateway lifecycle = gateway as TodoistLifecycleGateway
         def manager = new RecurrenceLifecycleManager(plannerConfig,
             new LifecycleMarkerWriter(lifecycle, plannerConfig),
-            { String message -> System.err.println("SmartPlanner recurrence: ${message}") },
+            { String message -> LOG.warn("SmartPlanner recurrence: ${message}".toString()) },
             new todoistcaldavsync.planner.recurrence.NativeEditAdoption(plannerConfig, applicationState, lifecycle))
         def state = new ItemsSyncStateStore(integrationConfig.applicationsDir.resolve('recurrence'))
         new TodoistItemsPoller(lifecycle, state, { Map item ->
@@ -282,8 +286,35 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
 
     private Plan propose(List<Task> tasks, List<CalendarEvent> events, Instant rangeStart, Instant rangeEnd,
                          String previousPlanId, Map overrides, Instant now, List<PlanningExplanation> explanations,
-                         String confirmedPlanId, List<Task> inventory, Map captured = null, Closure validateCapture = null) {
+                         String confirmedPlanId, List<Task> inventory, Map captured = null, Closure validateCapture = null,
+                         Map<String, Map> timeConstraints = [:]) {
         if (captured == null) new MigrationState(applicationState.directory).requireAuthority('planning')
+        if (LOG.isDebugEnabled()) {
+            LOG.debug('smartplanner planning_inputs ' + JsonOutput.toJson([
+                runId: RunDiagnostics.current()?.runId, rangeStart: rangeStart.toString(), rangeEnd: rangeEnd.toString(),
+                now: now.toString(), timezone: plannerConfig.timezone.id, previousPlanId: previousPlanId,
+                inventoryCount: inventory.size(), candidateCount: tasks.size(), eventCount: events.size(),
+                bufferMinutes: plannerConfig.stability.minimumBufferBetweenBlocksMinutes,
+                freezeWithin: plannerConfig.stability.freezeWithin.toString(),
+                keepManualMoves: plannerConfig.stability.keepManualMoves]))
+            inventory.each { Task task ->
+                Task candidate = tasks.find { it.id == task.id }
+                LOG.debug('smartplanner planning_task ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    taskId: task.id, eligible: plannerConfig.planningEligible(task), candidate: candidate != null,
+                    priority: task.priority, projectId: task.projectId, manual: task.manual, allDayDue: task.allDayDue,
+                    dueTime: task.dueTime?.toString(), deadline: task.deadline?.toString(),
+                    sourceDueDate: task.todoistDue?.date,
+                    manualEligible: !task.manual || task.allDayDue,
+                    routeEligible: plannerConfig.routing == null || plannerConfig.projectionDestination(task) != null,
+                    labelEligible: !plannerConfig.schedulingEligibleLabels || task.labels.any { label ->
+                        plannerConfig.schedulingEligibleLabels.any { it.equalsIgnoreCase(label) }
+                    },
+                    durationMinutes: (candidate ?: task).effectiveDuration.toMinutes(),
+                    durationSource: (candidate ?: task).durationSource,
+                    timeConstraints: timeConstraints[task.id] ?: [:]]))
+            }
+        }
         List<CalendarEvent> classified = new EventClassifier(plannerConfig).classifyAll(events)
         Plan previous = plannerConfig.routing == null ? loadPrevious(previousPlanId ?: integrationConfig.previousPlanId) : null
         Set<String> frozen = overrides.freeze_task_ids instanceof Collection
@@ -299,6 +330,25 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
                 throw inconsistent
             }
             Set<String> retained = routed.retained.collectMany { it.taskIds } as Set
+            def bounds = new TaskTimeConstraints(timeConstraints, plannerConfig.timezone)
+            routed.retained.each { ScheduledBlock block ->
+                String protection = block.taskIds.any { frozen.contains(it) } ? 'explicit task freeze' :
+                    block.manualOverride && plannerConfig.stability.keepManualMoves ? 'preserved manual move' :
+                    !plannerConfig.stability.freezeWithin.isZero() && !block.start.isBefore(now) &&
+                        !block.start.isAfter(now.plus(plannerConfig.stability.freezeWithin)) ?
+                            "automatic freeze window (${plannerConfig.stability.freezeWithin})" : 'protected group membership'
+                if (LOG.isDebugEnabled()) LOG.debug('smartplanner planning_retained ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    taskIds: block.taskIds, start: block.start.atZone(plannerConfig.timezone).toString(),
+                    end: block.end.atZone(plannerConfig.timezone).toString(), frozen: block.frozen,
+                    manualOverride: block.manualOverride, focusBlock: block.focusBlock,
+                    protection: protection, source: routed.source]))
+                block.taskIds.each { String id ->
+                    def member = block.intervalFor(id)
+                    def conflict = bounds.retainedConflict(inventory.find { it.id == id }, member.start, member.end, protection)
+                    if (conflict) explanations = explanations + conflict
+                }
+            }
             tasks = tasks.findAll { !retained.contains(it.id) }
             classified = routed.events as List<CalendarEvent>
             previous = routed.previous as Plan
@@ -318,7 +368,7 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             }
         }
         Plan plan = inPhase(scope, 'plan_build') {
-            new DeterministicScheduler(plannerConfig).propose(
+            new DeterministicScheduler(plannerConfig, new todoistcaldavsync.planner.scheduling.WeatherEvaluator(plannerConfig), timeConstraints).propose(
                 tasks, availability.slots, rangeStart, rangeEnd, now, previous, frozen, forecast)
         }
         if (routed != null || explanations) {
@@ -347,6 +397,35 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             if (routed != null) plan = builder.humanDiff(PlanDiffFormatter.toMarkdown(plan, plannerConfig.timezone)).build()
         }
         inPhase(RunDiagnostics.current(), 'plan_persist') { planStore.save(plan) }
+        LOG.info('smartplanner planning_result ' + JsonOutput.toJson([
+            runId: RunDiagnostics.current()?.runId, planId: plan.id, previousPlanId: previousPlanId,
+            rangeStart: rangeStart.toString(), rangeEnd: rangeEnd.toString(), timezone: plannerConfig.timezone.id,
+            scheduledTasks: plan.scheduledBlocks.sum(0) { it.taskIds.size() }, unscheduledTasks: plan.unscheduled.size(),
+            changes: plan.changes.countBy { it.type }]))
+        if (LOG.isDebugEnabled()) {
+            plan.changes.each { change ->
+                LOG.debug('smartplanner planning_change ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    planId: plan.id, taskId: change.taskId, type: change.type,
+                    previousStart: change.previousStart?.atZone(plannerConfig.timezone)?.toString(),
+                    previousEnd: change.previousEnd?.atZone(plannerConfig.timezone)?.toString(),
+                    newStart: change.newStart?.atZone(plannerConfig.timezone)?.toString(),
+                    newEnd: change.newEnd?.atZone(plannerConfig.timezone)?.toString()]))
+            }
+            plan.unscheduled.each { item ->
+                LOG.debug('smartplanner planning_unscheduled ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    planId: plan.id, taskId: item.task.id, code: item.code,
+                    requiredMinutes: item.task.effectiveDuration.toMinutes(),
+                    timeConstraints: timeConstraints[item.task.id] ?: [:]]))
+            }
+        }
+        plan.explanations.findAll { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }.each { conflict ->
+            // Task IDs identify affected work without logging task titles, feedback prose or model input/output.
+            LOG.warn('smartplanner temporary_feedback_not_satisfied ' + JsonOutput.toJson([
+                planId: plan.id, previousPlanId: previousPlanId, taskId: conflict.subjectId,
+                code: conflict.code] + conflict.details))
+        }
         return plan
     }
 
@@ -367,6 +446,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             if (o.rangeStart != start || o.rangeEnd != end || o.expiresAt.isBefore(end))
                 throw new IllegalArgumentException('override must cover the exact reviewed planning range')
         }
+        new todoistcaldavsync.planner.scheduling.TaskTimeConstraints(
+            ConfirmedOverrideApplier.timeConstraints(bundle), plannerConfig.timezone)
         Instant expiry = ([now.plusSeconds(900)] + bundle.suggestions*.expiresAt).min()
         aiDecisionStore().sealPending([schemaVersion: 1, action: 'replan', sourceEventId: sourceEvent,
             channelId: conversation.channelId, threadTs: conversation.threadTs, planId: plan.id,
@@ -395,13 +476,15 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
         Instant start = Instant.parse(pending.rangeStart.toString()), end = Instant.parse(pending.rangeEnd.toString())
         if (!end.isAfter(now) || start != plan.slots*.start.min() || end != plan.slots*.end.max())
             throw new IllegalArgumentException('reviewed planning range is no longer valid')
-        List<Task> inventory = normalizedInventory()
-        List<Task> source = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, conversation.overrides)
-        if (PlanningInputHash.taskSetHash(source) != PlanningInputHash.taskSetHash(plan.tasks))
-            throw new IllegalArgumentException('source tasks changed; request fresh review')
-        List<CalendarEvent> events = calendarRead.fetchEvents(start, end)
-        def restored = new LlmSchemaValidator().restore(pending.canonicalJson?.toString(),
-            pending.correlationId?.toString(), plan, events, now)
+        if (PlanHash.compute(plan) != pending.planHash)
+            throw new IllegalArgumentException('reviewed candidate snapshot changed; request fresh review')
+        def validator = new LlmSchemaValidator()
+        // The signed pending intent binds the reviewed interpretation, not a veto on future source edits.
+        def reviewedRequest = new LlmRequest(correlationId: pending.correlationId.toString(),
+            suggestionType: 'temporary_planning_overrides', planId: plan.id, planVersion: plan.version,
+            planHash: pending.planHash.toString(), planningInputHash: pending.planningInputHash.toString(),
+            allowedTaskIds: plan.tasks*.id, planningRangeStart: start, planningRangeEnd: end, requestedAt: now)
+        def restored = validator.validate(reviewedRequest, pending.canonicalJson?.toString(), now)
         if (!restored.accepted || restored.bundle.contentHash != pending.contentHash ||
             restored.bundle.planningInputHash != pending.planningInputHash ||
             restored.bundle.suggestions*.suggestionId != pending.suggestionIds)
@@ -419,23 +502,38 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             validateCapture?.call()
             return retained
         }
+        List<Task> inventory = inPhase(RunDiagnostics.current(), 'todoist_input_read') { normalizedInventory() }
+        List<Task> source = applyTemporaryOverrides(inventory.findAll { plannerConfig.planningEligible(it) }, conversation.overrides)
+        List<CalendarEvent> events = inPhase(RunDiagnostics.current(), 'calendar_input_read') { calendarRead.fetchEvents(start, end) }
+        Set<String> currentIds = source*.id as Set
+        List<String> missing = bundle.suggestions.collectMany { it.taskIds }.unique().findAll { !currentIds.contains(it) }
+        if (missing) throw new IllegalArgumentException('Feedback targets are no longer eligible or present: ' +
+            missing.join(', ') + '. Request a new interpretation; no task was substituted.')
+        Plan inputPlan = Plan.builder().id(plan.id).version(plan.version).createdAt(plan.createdAt)
+            .mode(plan.mode).tasks(source).slots(plan.slots).build()
+        def rebound = validator.rebindTemporaryOverrides(bundle, inputPlan, events, now)
+        if (!rebound.accepted) throw new IllegalArgumentException('confirmed constraints cannot be used with the latest inputs; request fresh review')
+        bundle = rebound.bundle
         def confirmation = new AiSuggestionConfirmationService(store,
             AiSuggestionConfirmationService.allowlist(integrationConfig.feedback.allowedActors))
         List<String> decisionIds = bundle.suggestions.collect { suggestion ->
-            String correlation = 'confirm-' + AiValues.sha256(pending.sourceEventId + '|' + suggestion.suggestionId).substring(0, 32)
-            def result = confirmation.decide(bundle, suggestion.suggestionId, plan, events, actor, correlation, 'CONFIRM', now)
+            String correlation = 'confirm-' + AiValues.sha256(pending.sourceEventId + '|' + suggestion.suggestionId + '|' + bundle.planningInputHash).substring(0, 32)
+            def result = confirmation.decide(bundle, suggestion.suggestionId, inputPlan, events, actor, correlation, 'CONFIRM', now)
             if (result.confirmed) return result.record.decisionId
             if (result.outcome == 'IDEMPOTENT_REPLAY') return result.record.priorDecisionId
             throw new IllegalArgumentException('exact AI decision was refused')
         }
-        List<Task> transformed = new ConfirmedOverrideApplier().apply(source, store, decisionIds, bundle, plan, events, start, end, now)
+        List<Task> transformed = new ConfirmedOverrideApplier().apply(source, store, decisionIds, bundle, inputPlan, events, start, end, now)
         List<PlanningExplanation> explanations = bundle.suggestions.collect { TemporaryPlanningOverride o ->
             PlanningExplanation.of('AI_CONFIRMED_TEMPORARY_OVERRIDE',
                 "Confirmed temporary ${o.overrideType}: ${o.value}", 'task', o.taskIds.join(','),
                 [suggestionId: o.suggestionId, rangeStart: start.toString(), rangeEnd: end.toString()])
         }
+        // Preserve source identity, not prior temporary authority. Every new transformation starts from fresh source copies.
+        explanations << PlanningExplanation.of('AI_SOURCE_TASK_SNAPSHOT', PlanningInputHash.taskSetHash(source), 'plan', null)
         propose(transformed, events, start, end, plan.id, conversation.overrides, now, explanations,
-            pending.successorPlanId.toString(), inventory, captured, validateCapture)
+            pending.successorPlanId.toString(), inventory, captured, validateCapture,
+            ConfirmedOverrideApplier.timeConstraints(bundle))
     }
 
     Map confirmAiIntent(ConversationRecord conversation, String actor) {
@@ -570,7 +668,8 @@ final class ProductionPlannerOrchestrator implements AutoCloseable {
             new OpenAiCompatibleLlmGateway(plannerConfig.ai)
             } as Supplier,
             clock).orElseThrow()
-        service.suggest(type, correlationId, plan, events, feedbackText, allowedRiskNumbers, extraContext)
+        service.suggest(type, correlationId, plan, events, feedbackText, allowedRiskNumbers, extraContext,
+            plannerConfig.timezone.id)
     }
 
     String renderPlan(Plan plan) { PlanStore.toJson(plan) }

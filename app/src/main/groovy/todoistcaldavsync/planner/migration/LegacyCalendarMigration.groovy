@@ -13,11 +13,12 @@ import java.nio.file.*
 import java.time.Duration
 import java.time.Instant
 import java.util.function.Supplier
-import java.util.logging.Logger
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 
 /** Reviewed deletion-first handoff. This service has no Todoist mutation port or scheduler. */
 final class LegacyCalendarMigration {
-    private static final Logger LOG = Logger.getLogger(LegacyCalendarMigration.name)
+    private static final Logger LOG = LoggerFactory.getLogger(LegacyCalendarMigration)
     private final PlannerConfig config
     private final ProductionIntegrationConfig integration
     private final ApplicationStateStore store

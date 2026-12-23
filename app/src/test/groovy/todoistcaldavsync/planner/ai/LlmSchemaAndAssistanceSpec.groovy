@@ -7,6 +7,7 @@ import todoistcaldavsync.planner.domain.CalendarEvent
 import todoistcaldavsync.planner.domain.Plan
 import todoistcaldavsync.planner.domain.PlanHash
 import todoistcaldavsync.planner.domain.Proposal
+import todoistcaldavsync.planner.domain.ScheduledBlock
 import todoistcaldavsync.planner.domain.Task
 
 import java.time.Duration
@@ -111,6 +112,29 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         }
     }
 
+    def 'temporal override schema enforces concrete date and ordered same-day window values'() {
+        given:
+        def req = request('temporary_planning_overrides')
+        Map row = [suggestionId: 'time-1', planId: req.planId, planVersion: req.planVersion,
+            planHash: req.planHash, planningInputHash: req.planningInputHash, taskIds: ['task-1'],
+            overrideType: type, value: value, rangeStart: now.toString(), rangeEnd: now.plusSeconds(7200).toString(),
+            expiresAt: now.plusSeconds(7200).toString(), confidence: 0.9, rationale: 'Temporary time constraint']
+
+        expect:
+        new LlmSchemaValidator().validate(req, JsonOutput.toJson(root('temporary_planning_overrides', [row])), now).accepted == accepted
+
+        where:
+        type           | value                    | accepted
+        'not_before'   | '2027-01-01T00:00:00Z'   | true
+        'not_after'    | '2027-02-11T00:00:00Z'   | true
+        'daily_window' | '08:00-18:00'            | true
+        'not_before'   | 'next week'              | false
+        'not_after'    | '2027-02-30T00:00:00Z'   | false
+        'daily_window' | '18:00-08:00'            | false
+        'daily_window' | '08:00-08:00'            | false
+        'daily_window' | '24:00-25:00'            | false
+    }
+
     def "semantic diagnostics distinguish invalid targets without disclosing their values"() {
         given:
         def good=[suggestionId:'s1',taskId:'task-1',kind:'duration',proposedValue:30,
@@ -143,9 +167,11 @@ class LlmSchemaAndAssistanceSpec extends Specification {
             ai:[enabled:true,provider:'fixture',model:'fixture-v1',max_items:4,max_string_chars:64]])
         String sensitive='Email alice@example.com +1 (212) 555-0199 https://hooks.slack.com/services/AAA token=sk-abcdefghijklmnop <@U12345678>'
         Plan p=Plan.builder().id('p').version(1).createdAt(now).mode('preview')
-            .tasks([task('task-2',sensitive),task('task-1',sensitive),task('task-3',sensitive)]).build()
+            .tasks([task('task-2',sensitive),task('task-1',sensitive),task('task-3',sensitive)])
+            .scheduledBlocks([ScheduledBlock.builder().id('legacy-single').title(sensitive).taskIds(['task-1'])
+                .start(now.plusSeconds(1800)).end(now.plusSeconds(3600)).build()]).build()
         def ev=CalendarEvent.builder().id('event-1').title(sensitive).description('attendee secret@example.com')
-            .calendarName('Work').start(now).end(now.plusSeconds(60)).build()
+            .calendarName('Work').start(now.minusSeconds(120)).end(now.plusSeconds(600)).build()
 
         when:
         def result=new LlmContextBuilder(cfg.ai).build(p,[ev],sensitive,now)
@@ -156,6 +182,15 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         result.omittedCount == 0
         result.taskIds == ['task-1','task-2','task-3'] as Set
         result.eventIds == ['event-1'] as Set
+        result.context.tasks.every { !it.containsKey('category') }
+        result.context.events[0] == [id:'event-1', ti:AiRedactor.redactText(sensitive,64).text,
+            ca:'Work', ss:-120, es:600, ad:false]
+        result.context.tasks.find { it.id == 'task-1' } == [id:'task-1', ti:AiRedactor.redactText(sensitive,64).text,
+            dm:30, ps:now.plusSeconds(1800).toString(), ds:7200, pr:2]
+        !result.context.tasks.find { it.id == 'task-2' }.containsKey('ps')
+        result.context.fieldDefinitions.tasks == [id:'task ID', ti:'title', dm:'effective duration minutes',
+            ps:'earliest proposed start ISO instant', ds:'native Deadline seconds from referenceTime', pr:'Todoist priority 1-4; 4 highest']
+        result.context.fieldDefinitions.events.keySet() == ['id','ti','ca','ss','es','cr','ad'] as Set
         !serialized.contains('alice@example.com')
         !serialized.contains('555-0199')
         !serialized.contains('hooks.slack.com')
@@ -164,6 +199,28 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         !serialized.contains('description')
         !serialized.contains('attendee')
         !serialized.contains('labels')
+    }
+
+    def "default context includes 250 short task rows without project categories and reports the remaining items"() {
+        given:
+        def cfg=PlannerConfig.fromMap(planner:[availability:[working_windows:[weekday:['09:00-12:00']]],
+            ai:[enabled:true,provider:'fixture',model:'fixture-v1']])
+        List<Task> tasks=(1..251).collect { i -> task(String.format('task-%03d',i),'Task') }
+        Plan p=Plan.builder().id('p').createdAt(now).tasks(tasks.reverse()).build()
+
+        when:
+        def result=new LlmContextBuilder(cfg.ai).build(p,[event()],null,now)
+
+        then:
+        cfg.ai.maxItems == 250
+        result.context.tasks.size() == 250
+        result.context.tasks.first().id == 'task-001'
+        result.context.tasks.last().id == 'task-250'
+        result.context.tasks.every { !it.containsKey('category') }
+        result.eventIds.empty
+        result.omittedCount == 2
+        result.context.omittedCounts == [items:2,truncatedStrings:0]
+        result.contextBytes < cfg.ai.maxRequestBytes / 2
     }
 
     def "context item omission and truncation counts are deterministic and non-vacuous"() {
@@ -282,8 +339,10 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         audit.responseBytes==bytes
         audit.structuredTextBytes==textBytes
         audit.responseTruncated==truncated
+        audit.maxResponseBytes==65536 && audit.maxStreamBytes==null
         legacy.responseBytes==0
         legacy.reasonCode==null && legacy.statusCode==null && legacy.structuredTextBytes==null
+        legacy.maxResponseBytes==null && legacy.maxStreamBytes==null
         !legacy.responseTruncated
         new LlmError(kind,'safe',null,null,false,[reasonCode:'private-secret-canary']).reasonCode==kind.name().toLowerCase(Locale.ROOT)
 
@@ -291,6 +350,8 @@ class LlmSchemaAndAssistanceSpec extends Specification {
         kind                            | reason               | status | bytes | textBytes | truncated
         LlmErrorClass.SCHEMA_REJECTED    | 'unknown_task'       | 200    | 1024  | 400       | false
         LlmErrorClass.RESPONSE_TOO_LARGE | 'response_too_large' | 200    | 65537 | null      | true
+        LlmErrorClass.RESPONSE_TOO_LARGE | 'response_stream_too_large' | 200 | 4194305 | null | true
+        LlmErrorClass.RESPONSE_TOO_LARGE | 'structured_response_too_large' | 200 | 80000 | 65537 | false
         LlmErrorClass.TRANSPORT          | 'transport'          | null   | null  | null      | false
     }
 }

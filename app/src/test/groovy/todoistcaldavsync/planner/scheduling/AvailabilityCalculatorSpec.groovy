@@ -59,6 +59,63 @@ class AvailabilityCalculatorSpec extends Specification {
             .build()
     }
 
+    def 'DEBUG explains consumed windows and remaining local-time capacity without event prose'() {
+        given:
+        def logger = org.apache.log4j.Logger.getLogger(AvailabilityCalculator)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.DEBUG
+        def output = new StringWriter()
+        def appender = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%m%n'), output)
+        logger.addAppender(appender)
+        def events = classifier.classifyAll([
+            raw('h1', 'Work', 'Buffered private meeting', '2026-08-06T14:00:00Z', '2026-08-06T15:00:00Z')
+        ])
+
+        when:
+        def result = calc.calculate(start, end, events)
+        def rows = output.toString().readLines().collect { line ->
+            new groovy.json.JsonSlurper().parseText(line.substring(line.indexOf('{')))
+        }
+
+        then:
+        result.usableCapacityMinutes == 300
+        rows.any { it.eventId == 'h1' && it.role == 'hard_blocker' && it.bufferBeforeMinutes == 30 && it.bufferAfterMinutes == 30 }
+        rows.any { it.start == '2026-08-06T09:00-04:00[America/New_York]' && it.minutes == 30 }
+        rows.any { it.usableMinutes == 300 && it.freeSlots == 3 }
+        !output.toString().contains('Buffered private meeting')
+
+        cleanup:
+        logger.removeAppender(appender)
+        logger.level = previousLevel
+        appender.close()
+    }
+
+    def 'all-day events consume a day by default and can be excluded without ignoring timed events'() {
+        given:
+        def allDay = CalendarEvent.builder().id('pto').title('Justin PTO').calendarName('Work')
+            .start(Instant.parse('2026-08-06T13:00:00Z')).end(Instant.parse('2026-08-06T21:00:00Z')).allDay(true).transparent(true).build()
+        def timed = raw('meeting', 'Work', 'Timed meeting', '2026-08-06T14:00:00Z', '2026-08-06T15:00:00Z')
+        def events = classifier.classifyAll([allDay, timed])
+        def excluded = PlannerConfig.builder()
+            .mode(config.mode).timezone(config.timezone).workingWindows(config.workingWindows)
+            .calendarDefaults(config.calendarDefaults).eventRules(config.eventRules)
+            .unknownCalendarFallback(config.unknownCalendarFallback)
+            .includeAllDayEvents(false)
+            .manualLabel(config.manualLabel).defaultDurationMinutes(config.defaultDurationMinutes)
+            .stability(config.stability).batching(config.batching).build()
+
+        when:
+        def included = new AvailabilityCalculator(config).calculate(start, end, events)
+        def ignored = new AvailabilityCalculator(excluded).calculate(start, end, events)
+
+        then:
+        events.find { it.id == 'pto' }.allDay
+        excluded.includeAllDayEvents == false
+        included.usableCapacityMinutes == 0
+        ignored.explanations*.code.contains('all_day_event_ignored')
+        ignored.usableCapacityMinutes == 360
+    }
+
     def "generates working window slots with no events"() {
         when:
         def result = calc.calculate(start, end, [])

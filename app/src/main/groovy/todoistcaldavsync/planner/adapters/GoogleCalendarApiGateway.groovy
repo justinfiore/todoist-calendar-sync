@@ -34,7 +34,8 @@ import java.time.ZoneId
 import java.util.concurrent.ThreadLocalRandom
 import java.util.function.Function
 import java.util.function.Supplier
-import java.util.logging.Logger
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 
 /**
  * Google Calendar v3 adapter behind the planner's provider-neutral calendar ports.
@@ -42,7 +43,7 @@ import java.util.logging.Logger
  * guarded again here even when composition also uses ManagedCalendarWriteGateway.
  */
 final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, CalendarChangeGateway, MigrationCalendarGateway {
-    private static final Logger LOG = Logger.getLogger(GoogleCalendarApiGateway.name)
+    private static final Logger LOG = LoggerFactory.getLogger(GoogleCalendarApiGateway)
     static final String DEFAULT_BASE_URL = 'https://www.googleapis.com/calendar/v3'
     static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(10)
     static final int DEFAULT_MAX_PAGES = 20
@@ -746,7 +747,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             }
             long delay = Math.min(30_000L, (1_000L << (attempt - 1)) + ThreadLocalRandom.current().nextLong(1_000L))
             String readKind = path.endsWith('/events') ? 'event list' : 'event read'
-            LOG.warning("Google Calendar ${readKind} ${problem}; retry ${attempt + 1}/${readAttempts} in ${delay} ms".toString())
+            LOG.warn("Google Calendar ${readKind} ${problem}; retry ${attempt + 1}/${readAttempts} in ${delay} ms".toString())
             long started = System.nanoTime()
             try {
                 Thread.sleep(delay)
@@ -845,7 +846,7 @@ final class GoogleCalendarApiGateway implements ProjectionCalendarGateway, Calen
             }
         }
         if (cooldownMillis != null) {
-            LOG.warning("Google Calendar rate limit HTTP ${status}${reason ? ' (' + reason + ')' : ''}; shared cooldown ${cooldownMillis} ms".toString())
+            LOG.warn("Google Calendar rate limit HTTP ${status}${reason ? ' (' + reason + ')' : ''}; shared cooldown ${cooldownMillis} ms".toString())
         }
     }
 

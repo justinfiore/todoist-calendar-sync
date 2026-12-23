@@ -297,6 +297,27 @@ class SlackMessagingGatewaySpec extends Specification {
         posts.last().text.endsWith("- approve ${message.proposalId} ${message.planHash.substring(0, 12)}\n" +
             "- reject ${message.proposalId} ${message.planHash.substring(0, 12)} &lt;reason&gt;\n" +
             "- apply-safe ${message.proposalId} ${message.planHash.substring(0, 12)}")
+
+        and: 'the same stress candidate has a usable brief and every private entry remains reachable'
+        def facts = message.metadata.reviewFacts
+        facts.changeCount == 30
+        facts.safeCount == 30
+        facts.unchangedCount == 10
+        facts.risks*.number == (1..60).toList()
+        facts.agenda.size() == 40
+        def brief = todoistcaldavsync.planner.messaging.SlackReviewViews.brief(message, 'opaque-reference')
+        def briefPayload = new groovy.json.JsonSlurper().parseText(chatGateway([]).buildPayload(brief, 'C123'))
+        briefPayload.text.length() < 1500
+        briefPayload.text.contains('60 unresolved Deadline risks')
+        !briefPayload.text.contains('Renew permit 1')
+        briefPayload.blocks.find { it.type == 'actions' }.elements*.action_id == ['review_open', 'review_full_text']
+        (0..<15).collectMany { int page ->
+            Map state = [section: 'risks', page: page]
+            def view = todoistcaldavsync.planner.messaging.SlackReviewViews.view([message: message.toMap(), status: 'ACTIVE'], state, 'private-token')
+            assert view.blocks.size() < 100
+            assert view.blocks.findAll { it.type == 'section' }.every { it.text.text.length() <= 3000 }
+            state.visible*.number
+        } == (1..60).toList()
     }
 
     def "webhook send succeeds with injectable transport and escapes mrkdwn"() {

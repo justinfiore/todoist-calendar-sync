@@ -18,7 +18,8 @@ planner:
     request_timeout: PT30S
     max_request_bytes: 65536
     max_response_bytes: 65536
-    max_items: 100
+    max_stream_bytes: 4194304
+    max_items: 250
     max_string_chars: 500
     max_tokens: 1200
     allowed_suggestion_types: [task_suggestions]
@@ -26,10 +27,41 @@ planner:
     require_confirmation: true
 ```
 
+Task context omits project names; event context retains its calendar name. A single
+`context.fieldDefinitions` key precedes the rows and defines their abbreviated fields:
+tasks use `id` (task ID), `ti` (title), `dm` (effective duration minutes), `ps` (earliest proposed
+start as an ISO instant), `ds` (native Deadline seconds from `referenceTime`), and `pr` (Todoist
+priority, 1–4 with 4 highest). Events use `id`, `ti`, `ca` (calendar name), `ss`/`es` (start/end
+seconds from `referenceTime`), `cr` (current role), and `ad` (all-day boolean).
+Both provider adapters send valid JSON with one compact task/event object per line in the model's
+user message. The enclosing HTTP JSON stays minified; it escapes those newlines inside the string.
+Output schemas, task IDs, confirmation payloads and authority checks retain their existing names.
+The default `max_items` is 250 total task/event rows, with tasks selected first in ID order and events
+using the remaining budget. Explicit configured values still apply. The existing byte budget can
+reduce the selected rows below 250, so this is a ceiling rather than a guaranteed task count.
+
+Subscription providers (`grok_build_subscription` and `codex_subscription`) use two response budgets.
+`max_stream_bytes` bounds the whole SSE body, including framing and reasoning metadata; its default
+is 4,194,304 bytes (4 MiB), with allowed values 1,024–16,777,216. `max_response_bytes` bounds the
+cumulative extracted feedback JSON in UTF-8 bytes before schema validation; existing explicit values
+still apply, with defaults of 262,144 bytes for Grok and 65,536 for Codex. API-key providers retain
+their existing `max_response_bytes` HTTP-envelope limit and do not use `max_stream_bytes`.
+No path disables schema, completion, tool-call, identity or confirmation checks.
+
+Stream overflow reports `response_stream_too_large`; structured JSON overflow reports
+`structured_response_too_large`. Slack feedback errors identify the limit and its configured byte
+budget. Audits retain both configured budgets, HTTP status, measured body/text byte counts and
+transport truncation, without recording model content. A truncated stream's byte count is a lower
+bound, and its structured-text count is unknown. A text-limit refusal records the cumulative text
+bytes at the first overflowing delta, not a claim about the final answer size. Neither failure
+automatically retries inference or prepares an actionable confirmation.
+
 Only allowlisted HTTPS hosts/default port are accepted; redirects and tool/function calls are
 rejected. The request fixes temperature zero, caps tokens/body sizes, supplies a strict JSON schema,
 and binds plan hash plus planning-input hash. Responses must have one assistant message and validate
 against the selected versioned schema. Errors/audit receipts omit raw prompts, responses, and secrets.
+Private error-only application logs capture bounded, redacted provider responses as described in
+[AI Assistance](AI_ASSISTANCE.md#contracts-and-flow), including terminal incomplete details when available.
 Rate-limit metadata is returned without automatic retry because a suggestion request is not safely
 replayed by assumption.
 
@@ -55,6 +87,12 @@ structured output's UTF-8 byte count only when known, not the wire size. See the
 [QA replay outcome guidance](SMARTPLANNER_QA_REPLAY.md#c-xai-status-optional-device-login-and-four-strict-schemas)
 for evidence handling. Diagnostics do not change validation, providers, limits, retries or authority.
 
+Provider-declared `response_incomplete` is reported to Slack as an unfinished interpretation, not as
+bad schema or semantic validation. The feedback pane preserves the entered request and exposes an
+in-pane **Preview interpretation** retry alongside the native submit control. A retry is an explicit
+new attempt bound to the same candidate; loading hides retry controls, and failed output never grants
+confirmation or application authority. No automatic inference retry occurs.
+
 Allowed types are task suggestions, event-classification suggestions, temporary planning overrides,
 and conversational feedback interpretation, subject to configuration. In daemon proposal threads,
 unmatched feedback may produce a bounded suggestion that is persisted against the exact current plan
@@ -68,12 +106,18 @@ write surfaces.
 
 ## Confirmed temporary planning overrides
 
-The daemon carries the schema-supported `duration_minutes` and `context_label` suggestions separately
+The daemon carries schema-supported `duration_minutes`, `context_label`, `not_before`, `not_after` and
+`daily_window` suggestions separately
 from deterministic regex priority/exclusion/freeze maps. A nonempty validated set displays its actual
 targets, values and **fixed reviewed range** (the original plan's available-slot envelope). Every
 suggestion must cover that complete range; a narrower suggestion is refused, not stretched. Empty
 or rejected output is not an actionable pending confirmation. Confirmation does not roll the horizon
 forward with the clock.
+The slash replan command with feedback and the native panel use this same interpretation/confirmation
+path. Temporal values constrain scheduling without editing source dates; daily windows use the planner
+timezone. Both inference gateways receive that timezone, proposed task starts and the same range/expiry
+instructions. Concrete dates beyond the reviewed range are allowed as placement bounds, not as authority
+to enlarge the range. See [the Slack feedback contract](SLACK_INTEGRATION.md#shared-temporary-date-and-time-feedback).
 
 Before saving pending state, the validator revalidates its canonical structured output. The private,
 versioned envelope binds that canonical identity, selected suggestions, plan/version/hash, task/event

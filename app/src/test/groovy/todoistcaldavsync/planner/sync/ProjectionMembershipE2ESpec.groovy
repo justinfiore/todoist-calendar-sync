@@ -15,12 +15,14 @@ import todoistcaldavsync.planner.messaging.MessagingEvent
 import todoistcaldavsync.planner.messaging.MessagingSurface
 import todoistcaldavsync.TodoistCalDavSync
 import todoistcaldavsync.planner.adapters.*
+import todoistcaldavsync.planner.ai.*
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.*
 import todoistcaldavsync.planner.recurrence.*
 import todoistcaldavsync.planner.state.ApplicationStateStore
 import todoistcaldavsync.planner.state.ConversationStore
 import todoistcaldavsync.planner.state.PlanStore
+import todoistcaldavsync.planner.state.ConversationRecord
 import todoistcaldavsync.planner.migration.MigrationState
 import todoistcaldavsync.planner.migration.LegacyCalendarMigration
 import todoistcaldavsync.planner.writeback.CalendarWritebackDecision
@@ -436,7 +438,11 @@ class ProjectionMembershipE2ESpec extends Specification {
         def surface = new InMemoryMessagingSurface()
         def daemon = new SmartPlannerDaemon(app, surface, { now.get() }, scheduler)
         def failureLog = new ByteArrayOutputStream()
-        PrintStream previousError = System.err
+        def logger = org.apache.log4j.Logger.getLogger(SmartPlannerDaemon)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.ERROR
+        def appender = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%m%n'), failureLog)
+        logger.addAppender(appender)
 
         when:
         daemon.start()
@@ -452,12 +458,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         when:
         now.set(now.get().plusSeconds(60))
         unavailableDestination = 'family'
-        try {
-            System.setErr(new PrintStream(failureLog, true, 'UTF-8'))
-            scheduler.polls[0].run()
-        } finally {
-            System.setErr(previousError)
-        }
+        scheduler.polls[0].run()
 
         then:
         daemon.statusSnapshot().sync.state == 'RETRYABLE_FAILURE'
@@ -496,6 +497,9 @@ class ProjectionMembershipE2ESpec extends Specification {
         !directory.resolve('plans').toFile().exists()
 
         cleanup:
+        logger.removeAppender(appender)
+        logger.level = previousLevel
+        appender.close()
         daemon?.close()
     }
 
@@ -596,6 +600,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.size() == 3
         CalendarEvent historical = actual.find { ProjectionMetadata.read(it).value.historical }
         ProjectionMetadata.read(historical).value.members*.taskId == ['b']
+        historical.title == '✓ Joint: Focus'
         historical.start == originals[1].dueTime
         historical.end == originals[1].dueTime.plusSeconds(3600)
         actual.findAll { !ProjectionMetadata.read(it).value.historical }*.start.toSet() == [originals[0].dueTime, originals[2].dueTime] as Set
@@ -773,6 +778,85 @@ class ProjectionMembershipE2ESpec extends Specification {
         mutations.size() == writes
         taskWrites.isEmpty()
         JsonOutput.toJson(tasks) != unchanged
+    }
+
+    def 'confirmed #overrideType feedback retains protected routed members and logs the exception while planning continues'() {
+        given:
+        Map root = runtimeRoot()
+        root.planner.stability = [freeze_within: 'P1D']
+        root.planner.availability.working_windows.weekday = ['00:00-23:59']
+        root.planner.ai = [enabled: true, provider: 'fixture', model: 'fixture-model']
+        root.planner.integration.feedback = [allowed_actors: ['U1']]
+        long offset = 0
+        tasks.values().each { task ->
+            task.due.date = Instant.parse(placementStart).plusSeconds(offset * 60).toString()
+            offset += task.duration.amount
+        }
+        initializeSource()
+        Instant start = Instant.parse('2026-11-24T00:00:00Z'), end = start.plusSeconds(86400)
+        def app = new ProductionPlannerOrchestrator(PlannerConfig.fromMap(root),
+            ProductionIntegrationConfig.fromMap(root, directory), todoist, todoist, calendar, calendar, { start })
+        Plan first = app.preview(start, end)
+        def inputs = calendar.fetchEvents(first.slots*.start.min(), first.slots*.end.max())
+        def req = new LlmRequest(correlationId: 'routed-time', suggestionType: 'temporary_planning_overrides',
+            planId: first.id, planVersion: first.version, planHash: PlanHash.compute(first),
+            planningInputHash: PlanningInputHash.compute(first, inputs), allowedTaskIds: first.tasks*.id,
+            planningRangeStart: first.slots*.start.min(), planningRangeEnd: first.slots*.end.max(), requestedAt: start)
+        Map row = [suggestionId: 'delay-b', planId: first.id, planVersion: first.version, planHash: req.planHash,
+            planningInputHash: req.planningInputHash, taskIds: ['b'], overrideType: overrideType, value: bound,
+            rangeStart: req.planningRangeStart.toString(), rangeEnd: req.planningRangeEnd.toString(),
+            expiresAt: end.toString(), confidence: 0.9, rationale: 'Proposed one day deferral']
+        def validated = new LlmSchemaValidator().validate(req, JsonOutput.toJson([schemaVersion: 1,
+            suggestionType: req.suggestionType, correlationId: req.correlationId, suggestions: [row]]), start)
+        assert validated.accepted
+        def conversation = new ConversationRecord(channelId: 'C123', threadTs: 'first.1', runName: 'daily',
+            planId: first.id, planVersion: first.version, planHash: req.planHash, proposalId: Proposal.fromPlan(first).id,
+            iteration: 1, createdAt: start, updatedAt: start, status: 'ACTIVE')
+        conversation = conversation.withPendingConfirmation(app.prepareAiPending(validated.bundle, conversation, 'preview-time'), start)
+        conversation = conversation.withPendingConfirmation(app.confirmAiIntent(conversation, 'U1'), start)
+        tasks.d = tasks.a + [id: 'd', content: 'Unprotected control', due: null]
+        String beforeTasks = JsonOutput.toJson(tasks), beforeEvents = JsonOutput.toJson(events)
+        def logBytes = new ByteArrayOutputStream()
+        def logHandler = new org.apache.log4j.WriterAppender(new org.apache.log4j.PatternLayout('%m%n'), logBytes)
+        def logger = org.apache.log4j.Logger.getLogger(ProductionPlannerOrchestrator.name)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.WARN
+        logger.addAppender(logHandler)
+
+        when:
+        Plan revised = app.previewConfirmedAi(conversation, 'U1')
+        Plan loaded = app.planStore.load(revised.id)
+        def message = new todoistcaldavsync.planner.messaging.MessageRenderer(ZoneId.of('UTC'), 'C123')
+            .renderProposal(loaded, start, 'daily', java.time.Duration.ofDays(1), null, 2)
+
+        then:
+        app.planStore.listPlanIds().size() == 2
+        originals.every { original -> loaded.scheduledBlocks.find { original.id in it.taskIds }.intervalFor(original.id).start == original.dueTime }
+        loaded.scheduledBlocks.any { 'd' in it.taskIds }
+        loaded.explanations.findAll { it.code == 'TEMPORARY_FEEDBACK_PROTECTED_PLACEMENT' }*.subjectId == ['b']
+        loaded.explanations.find { it.code == 'TEMPORARY_FEEDBACK_PROTECTED_PLACEMENT' }.details.constraints == [(overrideType): bound]
+        message.body.contains('Temporary feedback not satisfied')
+        message.metadata.reviewFacts.feedbackConflicts*.taskId == ['b']
+        logBytes.toString('UTF-8').contains('temporary_feedback_not_satisfied')
+        logBytes.toString('UTF-8').contains('"taskId":"b"')
+        logBytes.toString('UTF-8').contains('"protection":"automatic freeze window (PT24H)"')
+        logBytes.toString('UTF-8').contains('"planId":"' + loaded.id + '"')
+        !logBytes.toString('UTF-8').contains('Human note')
+        !logBytes.toString('UTF-8').contains('Task b')
+        mutations.isEmpty()
+        taskWrites.isEmpty()
+        JsonOutput.toJson(tasks) == beforeTasks
+        JsonOutput.toJson(events) == beforeEvents
+
+        cleanup:
+        logger?.removeAppender(logHandler)
+        logger.level = previousLevel
+        logHandler?.close()
+
+        where:
+        overrideType   | bound                  | placementStart
+        'not_before'   | '2026-11-25T09:00:00Z' | '2026-11-24T09:00:00Z'
+        'daily_window' | '08:00-18:00'          | '2026-11-24T21:00:00Z'
     }
 
     def 'planning E2E replaces only eligible projections and keeps appointments plus manual tasks occupied'() {
@@ -1586,10 +1670,19 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.count { ProjectionMetadata.read(it).value.historical } == (completed ? 1 : 0)
         actual.findAll { ProjectionMetadata.read(it).value.historical }.every {
             it.start == Instant.parse('2026-11-24T09:30:00Z') && it.end == Instant.parse('2026-11-24T10:30:00Z') &&
-                it.title == 'Joint: Focus'
+                it.title == '✓ Joint: Focus'
         }
+        actual.findAll { !ProjectionMetadata.read(it).value.historical }.every { !it.title.startsWith('✓ ') }
         mutations.count { it.startsWith('create:') } == actual.size()
         mutations.count { it.startsWith('delete:') } == 1
+
+        when: 'replaying the verified operation does not create another event or duplicate the prefix'
+        int writes = mutations.size()
+        service().resume(store.loadSyncOperations().keySet().first())
+
+        then:
+        mutations.size() == writes
+        liveEvents()*.title == actual*.title
 
         where:
         kind << ['completed', 'completed_absent', 'deleted', 'due_removed', 'ineligible']
@@ -1622,6 +1715,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         actual.size() == (successorMode in ['dated', 'date_only'] ? 3 : 2)
         CalendarEvent history = actual.find { ProjectionMetadata.read(it).value.historical }
         ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:0']
+        history.title == '✓ Joint: Focus'
         history.start == Instant.parse('2026-11-24T09:00:00Z') && history.end == Instant.parse('2026-11-24T09:30:00Z')
         CalendarEvent successor = actual.find { ProjectionMetadata.read(it).value.members*.occurrenceKey == ['a:1'] }
         successorMode == 'dated' ? successor.start == Instant.parse('2026-11-25T23:17:00Z') &&
@@ -1631,6 +1725,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         result.intent.departureEvidence.reports.a == 'advanced_' + (successorMode in ['dated', 'date_only'] ? 'projected' : successorMode)
         CalendarEvent residual = actual.find { ProjectionMetadata.read(it).value.members*.taskId == ['b', 'c'] }
         residual.start == Instant.parse('2026-11-24T09:30:00Z') && residual.end == Instant.parse('2026-11-24T10:45:00Z')
+        actual.findAll { !ProjectionMetadata.read(it).value.historical }.every { !it.title.startsWith('✓ ') }
 
         where:
         successorMode << ['dated', 'date_only', 'undated', 'ineligible']
@@ -2588,6 +2683,29 @@ class ProjectionMembershipE2ESpec extends Specification {
         tasks.a.due.date == '2026-11-24T20:00:00Z'
     }
 
+    def 'non-recurring singleton completion marks only its retained event and leaves Todoist unchanged'() {
+        given:
+        events.clear()
+        sync().project(normalize(tasks.a))
+        CalendarEvent active = liveEvents().first()
+        tasks.a.checked = 1
+        String untouched = JsonOutput.toJson(tasks)
+
+        when:
+        Map result = sync().reconcile(active, [], false)
+        CalendarEvent history = liveEvents().first()
+
+        then:
+        result.status == 'verified'
+        liveEvents().size() == 1
+        history.title == '✓ ' + active.title
+        history.start == active.start && history.end == active.end
+        ProjectionMetadata.read(history).value.historical
+        ProjectionMetadata.read(history).value.members*.occurrenceKey == ['a:0']
+        JsonOutput.toJson(tasks) == untouched
+        taskWrites.empty
+    }
+
     def 'calendar conversion and historical edits cannot change an active task'() {
         given:
         if (historical) {
@@ -2600,6 +2718,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         }
         CalendarEvent target = liveEvents().find { ProjectionMetadata.read(it).value.historical == historical }
         Map raw = events.values().find { it.id == target.id }
+        if (historical) raw.summary = 'Completed before checkmarks were introduced'
         raw.start = [dateTime: '2026-11-25T11:00:00Z']
         raw.end = [dateTime: '2026-11-25T11:30:00Z']
         raw.updated = '2026-11-24T16:00:00Z'; raw.etag = '"manual"'
@@ -2613,6 +2732,7 @@ class ProjectionMembershipE2ESpec extends Specification {
         result.status == (historical ? 'historical' : 'conflict')
         JsonOutput.toJson(tasks) == untouched
         mutations.size() == writes
+        if (historical) assert liveEvents().find { it.id == target.id }.title == 'Completed before checkmarks were introduced'
         taskWrites.isEmpty()
 
         where:

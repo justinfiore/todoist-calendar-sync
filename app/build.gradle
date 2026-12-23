@@ -25,6 +25,7 @@ dependencies {
 
     implementation 'ch.qos.reload4j:reload4j:1.2.26'
     implementation 'org.slf4j:slf4j-reload4j:2.0.12'
+    implementation 'org.slf4j:jul-to-slf4j:2.0.12'
     implementation 'commons-io:commons-io:2.21.0'
     implementation 'org.apache.commons:commons-lang3:3.20.0'
     implementation 'commons-codec:commons-codec:1.21.0'

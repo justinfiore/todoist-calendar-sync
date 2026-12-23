@@ -10,6 +10,7 @@ import todoistcaldavsync.planner.domain.Task
 import todoistcaldavsync.planner.domain.UnscheduledTask
 import todoistcaldavsync.planner.recurrence.LifecycleSupport
 import todoistcaldavsync.planner.scheduling.DeadlinePolicy
+import todoistcaldavsync.planner.scheduling.TaskTimeConstraints
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -273,9 +274,49 @@ class MessageRenderer {
                 scheduleId   : delivery?.scheduleId ?: ScheduleOccurrence.MANUAL_SCHEDULE_ID,
                 occurrenceKey: delivery?.occurrenceKey ?: ScheduleOccurrence.MANUAL_OCCURRENCE,
                 deadlineRisks: risks?.rows?.collect { it.toMap(zone) + [policyIdentity: risks.policyIdentity] } ?: [],
-                deadlinePolicyIdentity: risks?.policyIdentity
+                deadlinePolicyIdentity: risks?.policyIdentity,
+                reviewFacts: reviewFacts(plan, proposed, unchanged, risks, now, horizon, revisionIteration ?: 1)
             ])
             .build()
+    }
+
+    /** Read projection only. Keep complete titles/reasons here, independently of compact text labels. */
+    private Map reviewFacts(Plan plan, List<PlanChange> proposed, List<ScheduledBlock> unchanged,
+                            DeadlineRiskInventory risks, Instant start, Duration horizon, int revision) {
+        Map tasks = plan.tasks.collectEntries { [(it.id): it] }
+        List changes = proposed.collect { PlanChange c ->
+            Map row = [id: c.id, taskId: c.taskId, title: tasks[c.taskId]?.content ?: singleTaskBlockTitle(plan, c.taskId) ?: 'Untitled task',
+                url: taskSpan(c.taskId, '')?.url, type: c.type, reason: c.reason ?: 'Reason unavailable',
+                priority: tasks[c.taskId]?.priority, deadline: tasks[c.taskId]?.deadline?.toString(),
+                durationMinutes: tasks[c.taskId]?.effectiveDuration?.toMinutes(), score: c.metadata?.score, scoreParts: c.metadata?.scoreParts,
+                scoreTaskId: c.metadata?.scoreTaskId, batchScore: c.metadata?.batchScore,
+                previousStart: c.previousStart?.toString(), previousEnd: c.previousEnd?.toString(),
+                start: c.newStart?.toString(), end: c.newEnd?.toString(),
+                eligibility: CHANGE_LABELS[changeCategory(plan, c)]]
+            row.safe = !(row.eligibility in [CHANGE_LABELS[CHANGE_PROTECTED], CHANGE_LABELS[CHANGE_APPROVAL]])
+            row
+        }
+        List agenda = plan.scheduledBlocks.collectMany { ScheduledBlock b ->
+            b.taskIds.collect { String id ->
+                def interval = b.intervalFor(id)
+                Map parts = b.metadata?.scorePartsByTask?.get(id) as Map
+                [taskId: id, title: tasks[id]?.content ?: b.title ?: 'Untitled task', url: taskSpan(id, '')?.url,
+                 start: interval?.start?.toString(), end: interval?.end?.toString(),
+                 unchanged: unchanged.contains(b), reason: b.reason ?: 'Reason unavailable',
+                 priority: tasks[id]?.priority, deadline: tasks[id]?.deadline?.toString(),
+                 durationMinutes: tasks[id]?.effectiveDuration?.toMinutes(), score: parts?.total, scoreParts: parts,
+                 scoreTaskId: parts ? id : null, batchScore: b.taskIds.size() > 1 ? b.metadata?.score : null]
+            }
+        }
+        [revision: revision, rangeStart: start.toString(), rangeEnd: horizon == null ? null : start.plus(horizon).toString(),
+         zone: zone.id, changeCount: changes.size(), safeCount: changes.count { it.safe },
+         unchangedCount: unchanged.size(), changes: changes, agenda: agenda,
+         feedbackConflicts: plan.explanations.findAll { it.code == TaskTimeConstraints.PROTECTED_CONFLICT }.collect { ex ->
+             [taskId: ex.subjectId, title: tasks[ex.subjectId]?.content ?: ex.subjectId,
+              url: taskSpan(ex.subjectId, '')?.url, type: 'Kept protected placement; feedback not satisfied',
+              start: ex.details.start, end: ex.details.end, reason: ex.message]
+         },
+         risks: risks?.rows?.collect { it.toMap(zone) } ?: []]
     }
 
     /** First line of a proposal. A run or window that was not supplied is named as missing. */
@@ -535,14 +576,14 @@ class MessageRenderer {
 
     /** Safe versus approval-required distinction shared by summaries and proposals. */
     private static String changeCategory(Plan plan, PlanChange c) {
-        // Infer frozen/manual from matching blocks
-        if (c.taskId) {
-            def block = plan.scheduledBlocks.find { it.taskIds?.contains(c.taskId) }
-            if (block?.frozen || block?.manualOverride) {
-                return CHANGE_PROTECTED
-            }
+        List<ScheduledBlock> blocks = plan.scheduledBlocks.findAll {
+            (c.taskId && it.taskIds.contains(c.taskId)) || c.metadata?.focusBlockId == it.id
         }
-        if (c.metadata?.approvalRequired == true || c.metadata?.approvalRequired == 'true') {
+        if (blocks.any { it.frozen || it.manualOverride }) return CHANGE_PROTECTED
+        if (blocks.any { it.metadata?.approvalRequired?.toString() == 'true' } ||
+            plan.changes.any { other -> other.metadata?.approvalRequired?.toString() == 'true' &&
+                (other.id == c.id || (c.taskId && other.taskId == c.taskId) ||
+                    blocks.any { it.taskIds.contains(other.taskId) || other.metadata?.focusBlockId == it.id }) }) {
             return CHANGE_APPROVAL
         }
         if (c.metadata?.weather != null || (c.reason ?: '').toLowerCase(Locale.ROOT).contains('weather')) {
@@ -589,7 +630,8 @@ class MessageRenderer {
         plan.explanations?.each { ex ->
             if (ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('weather') ||
                 ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('capacity') ||
-                ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('risk')) {
+                ex.code?.toString()?.toLowerCase(Locale.ROOT)?.contains('risk') ||
+                ex.code == TaskTimeConstraints.PROTECTED_CONFLICT) {
                 notes << "- [${ex.code}] ${ex.message}".toString()
             }
         }

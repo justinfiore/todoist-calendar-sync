@@ -164,7 +164,8 @@ next week. Each new proposal supersedes only its own run's previous proposal, ev
 The default slash command is `/smartplanner`:
 
 - `/smartplanner plan [run-name]` initiates one configured horizon immediately; omitting the name initiates all configured runs.
-- `/smartplanner replan run-name [feedback]` creates a linked iteration in that run's active proposal thread.
+- `/smartplanner replan run-name` creates a linked iteration in that run's active proposal thread, or confirms its pending interpretation when one exists.
+- `/smartplanner replan run-name feedback` previews temporary feedback through the same interpretation service as the native panel. It posts the interpretation or refusal in the proposal thread; it does not immediately generate a revision.
 - `/smartplanner status` reports daemon run state, including calendar due/recovery details below.
 - `/smartplanner help` prints command and thread-feedback help.
 
@@ -179,16 +180,172 @@ root messages, bot messages, unauthorized actors, duplicate Slack events, and st
 cannot apply changes.
 
 A proposal message begins with the planning run and the window it was built for, as dates in the
-messaging timezone. It then shows, in this order: the Deadline-risk table, the proposed changes with
-each task's current and proposed time, unscheduled tasks, the placements the proposal sets, and the
+messaging timezone. Complete-text delivery then shows, in this order: the Deadline-risk table, the proposed changes with
+each task's current and proposed time, the placements the proposal sets, and the
 approval commands. Every task is named by its title as a link to the Todoist task. Placements already
-on the calendar that the proposal does not change are given as a count, not listed.
+on the calendar that the proposal does not change are given as a count, not listed. Ordinary unscheduled
+backlog is omitted. Qualifying unscheduled tasks remain in Deadline-risk detail.
 
 A proposal that exceeds one Slack message (3,000 characters of text) continues as replies in the
 message's own thread, in order, and the first message says so. Nothing is cut: a section that does not
 fit in the room left moves whole to the next reply, and a table or list longer than one message
 continues with its heading and column header repeated and only whole rows in each reply. A retry
 after a failed reply resumes with that reply and does not post the channel message again.
+
+### Private popup review
+
+New Socket Mode proposals post a concise shared brief instead of pushing every detail page. It names
+the exact candidate, run, reviewed range/timezone, revision, status, proposed-change count, apply-safe
+eligible change-record count, unresolved-risk count and unchanged-placement count. Eligibility is a
+snapshot classification, not a promise that provider preflight will allow writes. Review revision opens
+a native Slack modal. Full text in thread, or `details <proposal-id> <hash-prefix>` in the originating
+thread, reads the retained candidate, including superseded candidates, without restoring write authority.
+Use at least the displayed 12 hash characters. Repeating a completed request references its existing
+detail message; an interrupted delivery resumes the same page ledger. Webhook/noninteractive and
+legacy messages keep complete-text delivery.
+
+Changes compares the captured calendar baseline with the candidate. Verified successors open instead
+on Since last revision, which compares immediate retained predecessor and successor snapshots by task
+identity and interval, including additions, removals, risk changes and unchanged controls. Missing
+snapshots/ranges mean unavailable comparison, never zero effects. Range changes are disclosed; effects
+outside common scope are labeled separately. The comparison fixture in the design package is authored
+review data and does not predict scheduler output.
+
+Deadline risks retain each candidate's original numbers, links, project, Deadline, hard/soft policy,
+priority and reason. By day uses a native date picker across the reviewed range, including empty dates;
+unchanged context is opt-in. Omitted time is not verified free capacity. Whole-week grids/images remain
+deferred. Task detail and Keep reviewing preserve the selected section, page and date. Private filters
+are personal, expire after 30 minutes, and are bounded to 256 browsing sessions; the shared conversation
+does not inherit them. Close, X and Leave unapproved dismiss review without a decision or cancellation.
+
+Show detailed reasoning adds each task's score components, with the Deadline date in the plan's
+timezone and the Todoist P1–P4 priority beside their points. No-deadline filler points are labeled
+explicitly. The total is for that task; a separate weighted batch selection score identifies the
+combined candidate score (the primary task counts in full, other members contribute one quarter).
+These explanations do not change scheduling weights or decisions. Older saved candidates without
+task-bound score data show an unavailable explanation instead of attributing the primary member's
+points to every task. Generate a new revision or plan to obtain the task-level breakdown.
+
+Request a revision accepts only temporary supported deterministic or validated AI planning overrides.
+Preview interpretation shows the actual scope and confirmation expiry; Generate revision confirms that
+candidate's interpretation. While interpretation runs, the popup shows an hourglass status and a loading
+placeholder under **Feedback interpretation response**. A successful response replaces both loading
+messages, appears under that heading between dividers, and ends with **✅ Feedback Interpretation Completed**.
+Refusals return to the feedback form with their error notice and no success checkmark. Loading and result
+updates share the review lane and current view hash so a fast result cannot be overwritten by loading.
+Generate revision stays on a **Revision generation status** screen: queued, generating, ready for review,
+refused, or pending recovery. Actual daemon receipts update the open panel; successful publication offers
+**Review new revision**, which explicitly opens the successor rather than silently retargeting the old
+candidate. A refusal shows the same reason as the thread, never a success mark. Closing or navigating
+away can end private updates; the shared thread remains the durable progress/result record.
+Explicitly repeat previous temporary durations you want retained. The form
+never enters numbered Deadline/priority source-edit handling and never approves application. AI-disabled,
+unsupported, changed and expired requests fail closed. Shared receipts report accepted/running work,
+publication or failure, and actual comparison effects, including no effect. Closing does not stop accepted
+work, and later revisions are not limited to the example's three candidates.
+
+Every new revision reads the latest eligible Todoist inventory and calendar events before scheduling.
+Edits, new tasks, removed tasks and changed availability do not invalidate the old candidate's feedback.
+AI confirmation preserves the reviewed task IDs, values, range and expiry, then revalidates those exact
+constraints against the refreshed inputs without another model call. A missing/completed/ineligible
+feedback target produces an explicit refusal and releases the interpretation for replacement; a similarly
+named task is never substituted. Confirmed temporary values override fresh source values only in the preview.
+Planning currently uses full task/project reads and bounded calendar reads, not incremental planning caches;
+background incremental sync cursors are separate and unchanged.
+
+AI successor plans retain a hash-covered source-task fingerprint for audit. Snapshots preserve review,
+comparison and exact-candidate application safety; the old fingerprint no longer blocks generation.
+Each new confirmation applies only its newly confirmed temporary suggestions to fresh source copies;
+a context-only successor restores current source durations. Recovery of an already saved successor
+reuses that exact snapshot even if source data subsequently changed; it does not generate a second candidate.
+Existing deterministic settings included in an AI confirmation are listed explicitly in its interpretation.
+Long interpretations and task reasons have their own bounded pages. An expired confirmation releases
+its pending interpretation without authorizing a revision; request a fresh interpretation to continue.
+
+### Shared temporary date and time feedback
+
+Slash-command feedback and the native panel share deterministic interpretation, AI schema validation,
+exact-candidate confirmation and safe refusal reporting. AI-classified revision requests in ordinary
+proposal-thread replies also use that service. Slash commands identify a configured **run name**, not
+a candidate plan ID. Feedback after the run name is no longer merely stored as ineffective `criteria`.
+After reading the slash-command interpretation, confirm with a configured replan phrase in the proposal
+thread, or repeat `/smartplanner replan run-name` without feedback. In the panel, use Generate revision.
+Both confirmations generate a candidate only; applying it still requires separate approval.
+
+In addition to temporary durations and context labels, the schema supports task-specific `not_before`
+(earliest start instant), `not_after` (finish-by boundary instant), and `daily_window` (same-day
+`HH:mm-HH:mm` in the planner timezone). Examples include “defer training one week,” “alarm testing
+during daytime,” and “birthday shopping in January or early February.” Relative deferrals use the
+task's proposed start when available, otherwise the interpretation time, with calendar arithmetic in
+the planner timezone. The AI is instructed to interpret unspecified daytime as 08:00–18:00 and resolve
+named months/vague ranges into concrete dates in the next applicable year. Those are **proposed choices
+for review**, not guaranteed model interpretations; inspect the actual bounds, timezone and rationale
+before confirming. Supply explicit dates/hours if the interpretation differs from your intent.
+
+The scheduler enforces the complete task/member interval against all confirmed bounds, alongside
+availability, hard Deadlines, batching and existing stability policy. Conflicting date bounds and
+overnight/reversed daily windows are refused. A constraint incompatible with a protected current
+placement refuses generation rather than silently moving it. A bound outside the reviewed range, or
+insufficient capacity inside the allowed window, leaves the task unscheduled in this candidate. It does
+not extend the range, change Todoist due dates/Deadlines/labels, or create a persistent preference for
+future runs. Explicitly include constraints again when requesting a later candidate.
+
+Interpretation errors distinguish empty valid output, schema/semantic rejection, provider rejection,
+authentication, usage limits, timeouts and oversized context. Shared refusals and panel notices include
+a correlation reference. Durable interpretation receipts retain bounded audit/error metadata, not raw
+model output, prompts or credentials; inference is not automatically retried. Starting a replacement
+interpretation clears an older unconfirmed one so a refusal cannot accidentally confirm the old request.
+The date/time follow-up extends the original review proposal's duration/context-only scope; the original
+native desktop/phone validation matrix and deferred whole-week view remain separate.
+
+Risk inspection separately explains the existing source-edit flow: an explicit numbered thread reply can
+change native Todoist Deadline or priority immediately after validation. Start revised-candidate source
+edits with `proposal <proposal-id>` on its own line. Old numbers cannot remap to the latest candidate.
+Temporary feedback cannot change those source fields. This rendering-only compatibility rule also
+appears in the unarchived `deadline-policy-and-risk-feedback` delta so later synchronization cannot
+restore mandatory pushed tables: interactive entries are on demand; complete text retains native tables.
+Risk qualification and source-write authority are unchanged. That older change still has unrelated
+pre-existing routing-scenario/archive conflicts, which must be resolved before archiving it.
+
+Review application opens Apply revision N? with full-candidate scope, eligibility and unresolved risks.
+Only Confirm application enters the existing approval/application gates. Keep reviewing returns without
+approval. Apply-safe, reject and acknowledge remain separate text operations in complete detail.
+Application reports verified success, partial, blocked or unknown outcomes; success still discloses
+unresolved risks. Reopening a result never authorizes another application.
+
+Publication records retain the immutable complete message, reviewed range and immediate predecessor;
+activation binds the confirmed channel/thread atomically with conversation state. Prepared or uncertain
+publications are not readable/active. A successor receipt is independent of the cosmetic root update;
+failed `chat.update` leaves the confirmed successor reachable and old actions bound to the old candidate.
+Writer checks revalidate exact identity before any effect. Durable inbound intents contain normalized
+bindings, not raw feedback prompts. Interpretation retains only validated canonical suggestions.
+Revision publication recovery reuses the saved successor and delivery key; application recovery finds
+the exact decision/receipt. An interrupted application without a verified receipt becomes UNKNOWN and
+is not blindly replayed. Browsing-session loss does not erase those intents. Preserve plan, conversation,
+decision, application and delivery state on rollback to complete-text delivery.
+
+Scheduled receipt recovery clears its publication record before the worker finishes. It wakes deferred
+replans after releasing the run guard, before scheduling a coalesced manual publication. This keeps a
+fast recovery callback from consuming a queued replan as a terminal busy refusal. If another publisher
+wins the guard, the command stays durably pending for that run; recovery skips it while the guard is
+held and wakes it on release without waiting for a retry timer. Provider failures keep their existing
+backoff. Retry delays and the retained publication identity stay unchanged.
+
+Socket Mode already enables interactivity. `views.open`/`views.update` use the installed bot token and
+interaction trigger; `chat.update` and private fallback notices use existing `chat:write`. No new scope,
+public endpoint, installation or `files:write` permission is introduced. Startup `auth.test` binds the
+workspace identity. Block actions and view submissions acknowledge on a separate bounded local lane;
+planning/application never hold up opening a view. Triggers expire after three seconds; delayed or
+failed opens offer the exact-candidate text path. SDK/injected-transport checks are not proof of native
+desktop/phone rendering. Live Slack posts, provider-write checks, reinstall and deployment each require
+separate authorization.
+
+The feedback form stays open during asynchronous interpretation using Slack's field-error response
+slot for the temporary “Interpreting” notice; the subsequent hash-checked view update replaces it with
+confirmation. A stale/closed view cannot prevent the shared interpretation or accepted-work receipt.
+Opening has a two-second local admission budget and one-second API timeout. Modal methods require no
+additional OAuth scope ([open](https://docs.slack.dev/reference/methods/views.open/),
+[update](https://docs.slack.dev/reference/methods/views.update/)); workspace app policy still applies.
 
 Manual `plan` and thread `replan` do not consume or move calendar occurrences. Fresh same-run
 publication queues behind an in-progress scheduled publication's automatic retries. Scheduling alone

@@ -102,19 +102,26 @@ final class LlmContextBuilder {
         List<Map> taskRows = []
         List<Task> sortedTasks = (plan.tasks ?: []).findAll { it != null }.toSorted { a, b -> a.id <=> b.id }
         List<Task> safeTasks = sortedTasks.findAll { safeIdentifier(it.id) }
+        Map proposedStarts = [:]
+        plan.scheduledBlocks.each { block ->
+            block.taskIds.each { id ->
+                Instant start = block.intervalFor(id).start
+                Instant prior = proposedStarts[id]
+                if (prior == null || start.isBefore(prior)) proposedStarts[id] = start
+            }
+        }
         omitted += sortedTasks.size() - safeTasks.size()
         safeTasks.take(config.maxItems).each { Task task ->
             def title = redact(task.content)
-            def category = redact(task.projectName ?: '')
-            redactions += title.redactionCount + category.redactionCount
-            truncations += (title.truncated ? 1 : 0) + (category.truncated ? 1 : 0)
+            redactions += title.redactionCount
+            truncations += title.truncated ? 1 : 0
             taskRows << compact([
                 id: task.id,
-                title: title.text,
-                category: category.text,
-                durationMinutes: task.effectiveDuration?.toMinutes(),
-                deadlineSecondsFromReference: task.deadline == null ? null : Duration.between(reference, task.deadline).seconds,
-                priority: task.priority
+                ti: title.text,
+                dm: task.effectiveDuration?.toMinutes(),
+                ps: proposedStarts[task.id]?.toString(),
+                ds: task.deadline == null ? null : Duration.between(reference, task.deadline).seconds,
+                pr: task.priority
             ])
         }
         omitted += Math.max(0, safeTasks.size() - taskRows.size())
@@ -130,15 +137,20 @@ final class LlmContextBuilder {
             redactions += title.redactionCount + category.redactionCount
             truncations += (title.truncated ? 1 : 0) + (category.truncated ? 1 : 0)
             eventRows << compact([
-                id: event.id, title: title.text, category: category.text,
-                startSecondsFromReference: Duration.between(reference, event.start).seconds,
-                endSecondsFromReference: Duration.between(reference, event.end).seconds,
-                currentRole: event.role?.configValue, allDay: event.allDay
+                id: event.id, ti: title.text, ca: category.text,
+                ss: Duration.between(reference, event.start).seconds,
+                es: Duration.between(reference, event.end).seconds,
+                cr: event.role?.configValue, ad: event.allDay
             ])
         }
         omitted += Math.max(0, safeEvents.size() - eventRows.size())
 
-        Map context = [referenceTime: reference.toString(), tasks: taskRows, events: eventRows]
+        Map context = [referenceTime: reference.toString(), fieldDefinitions: [
+            tasks: [id: 'task ID', ti: 'title', dm: 'effective duration minutes', ps: 'earliest proposed start ISO instant',
+                ds: 'native Deadline seconds from referenceTime', pr: 'Todoist priority 1-4; 4 highest'],
+            events: [id: 'event ID', ti: 'title', ca: 'calendar name', ss: 'start seconds from referenceTime',
+                es: 'end seconds from referenceTime', cr: 'current role', ad: 'all-day boolean']
+        ], tasks: taskRows, events: eventRows]
         if (feedbackText != null) {
             def feedback = redact(feedbackText)
             redactions += feedback.redactionCount

@@ -426,15 +426,15 @@ class WeatherSchedulerSpec extends Specification {
         jsonText.contains('replacesWeatherInvalidTaskId')
     }
 
-    def "proposal-only purity: scheduler API accepts only evaluator/forecast, no write gateways"() {
+    def "proposal-only purity: scheduler API accepts evaluator forecast and placement bounds, no write gateways"() {
         given:
         def config = configWithWeather(true)
         def evaluator = new WeatherEvaluator(config)
 
-        expect: 'constructors accept only PlannerConfig and optional WeatherEvaluator'
+        expect: 'constructors accept only PlannerConfig, optional WeatherEvaluator and placement-bound data'
         DeterministicScheduler.constructors.every { Constructor c ->
             c.parameterTypes.every { Class p ->
-                p == PlannerConfig || p == WeatherEvaluator
+                p == PlannerConfig || p == WeatherEvaluator || p == Map
             }
         }
 

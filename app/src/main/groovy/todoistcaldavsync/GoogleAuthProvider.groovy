@@ -1,6 +1,6 @@
 package todoistcaldavsync
 
-import org.apache.log4j.*
+import org.apache.log4j.PropertyConfigurator
 import org.apache.commons.lang3.*
 import groovy.util.logging.*
 import com.google.api.client.auth.oauth2.Credential;
@@ -34,7 +34,7 @@ import java.io.InputStreamReader;
 import java.util.Arrays;
 import java.util.List;
 
-@Log4j
+@Slf4j
 class GoogleAuthProvider {
 
     public static void showHelp(cli) {
@@ -64,6 +64,9 @@ class GoogleAuthProvider {
 
         def logConfig = new ConfigSlurper().parse(new File(options.l).toURL())
         PropertyConfigurator.configure(logConfig.toProperties())
+        org.slf4j.bridge.SLF4JBridgeHandler.removeHandlersForRootLogger()
+        java.util.logging.Logger.getLogger('').level = java.util.logging.Level.ALL
+        org.slf4j.bridge.SLF4JBridgeHandler.install()
 
         log.info("----------------------------------------------------------------")
 

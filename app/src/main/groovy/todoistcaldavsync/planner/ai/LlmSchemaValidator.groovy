@@ -126,6 +126,22 @@ class LlmSchemaValidator {
         bundle.originalJson
     }
 
+    /** Revalidate unchanged task-ID constraints against refreshed inputs after durable human confirmation. */
+    ValidationResult rebindTemporaryOverrides(AiSuggestionBundle reviewed,
+            todoistcaldavsync.planner.domain.Plan inputPlan,
+            Collection<todoistcaldavsync.planner.domain.CalendarEvent> events, Instant now) {
+        if (!isAuthentic(reviewed) || reviewed.suggestionType != 'temporary_planning_overrides')
+            return ValidationResult.reject(LlmErrorClass.SCHEMA_REJECTED, 'validated temporary overrides required')
+        Map root = StrictJson.parseObject(exportCanonical(reviewed))
+        root.suggestions.each { Map row ->
+            row.planId = inputPlan.id
+            row.planVersion = inputPlan.version
+            row.planHash = todoistcaldavsync.planner.domain.PlanHash.compute(inputPlan)
+            row.planningInputHash = PlanningInputHash.compute(inputPlan, events)
+        }
+        restore(JsonOutput.toJson(root), reviewed.correlationId, inputPlan, events, now)
+    }
+
     ValidationResult restore(String json, String correlation, todoistcaldavsync.planner.domain.Plan plan,
                              Collection<todoistcaldavsync.planner.domain.CalendarEvent> events, Instant now) {
         if (json == null || json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 262144 || !plan?.slots)
@@ -188,6 +204,10 @@ class LlmSchemaValidator {
         taskIds.each { if (!r.allowedTaskIds.contains(it)) fail('task outside context') }
         String type = m.overrideType as String
         Object value = type == 'duration_minutes' ? integer(m.value) : actionable(m.value, 64)
+        if (type in ['not_before', 'not_after', 'daily_window']) {
+            try { todoistcaldavsync.planner.scheduling.TaskTimeConstraints.validateValue(type, value.toString()) }
+            catch (Exception ignored) { fail('invalid temporal constraint') }
+        }
         Instant start = iso(m.rangeStart); Instant end = iso(m.rangeEnd); Instant expires = iso(m.expiresAt)
         if (!end.isAfter(start) || Duration.between(start,end) > Duration.ofDays(31)) fail('invalid range')
         if (r.planningRangeStart == null || r.planningRangeEnd == null ||

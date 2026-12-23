@@ -79,6 +79,26 @@ class MessageRendererSpec extends Specification {
             .build()
     }
 
+    def 'review eligibility includes every matching protected block and shared block approval flag'() {
+        given:
+        def at = now.plusSeconds(3600)
+        def blocks = [
+            ScheduledBlock.builder().id('ordinary').taskIds(['a']).title('Part one').start(at).end(at.plusSeconds(600)).build(),
+            ScheduledBlock.builder().id('protected').taskIds(['a']).title('Part two').start(at.plusSeconds(600)).end(at.plusSeconds(1200)).frozen(true).build(),
+            ScheduledBlock.builder().id('shared').taskIds(['b']).title('Needs approval').start(at.plusSeconds(1200)).end(at.plusSeconds(1800)).metadata([approvalRequired: true]).build()]
+        def changes = ['a', 'b'].collect { id -> PlanChange.builder().id('change-' + id).taskId(id).type('move')
+            .newStart(at).newEnd(at.plusSeconds(600)).reason('stored move').build() }
+        def plan = Plan.builder().id('eligibility').version(1).createdAt(now).scheduledBlocks(blocks).changes(changes).build()
+
+        when:
+        def message = new MessageRenderer(zone, 'C123').renderProposal(plan, now, 'daily', Duration.ofDays(1))
+
+        then:
+        message.metadata.reviewFacts.safeCount == 0
+        message.metadata.reviewFacts.changes*.eligibility == ['frozen/manual (protected)', 'approval required']
+        message.planHash == PlanHash.compute(plan)
+    }
+
     def "daily summary uses 12-hour AM/PM and stored plan fields"() {
         given:
         def plan = fixturePlan()

@@ -48,6 +48,42 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
         JsonOutput.toJson([schemaVersion:1,suggestionType:'task_suggestions',correlationId:'corr-1',suggestions:[]])
     }
 
+    def 'API-key inference receives the same temporal context and authority bounds as subscription inference'() {
+        given:
+        def cfg = openAiConfig()
+        def req = new LlmRequest(correlationId: 'time-request', suggestionType: 'temporary_planning_overrides',
+            provider: cfg.ai.provider, model: cfg.ai.model, planId: 'plan-1', planVersion: 1,
+            planHash: 'a' * 64, planningInputHash: 'b' * 64, requestedAt: now,
+            planningRangeStart: now, planningRangeEnd: now.plusSeconds(7200), allowedTaskIds: ['task-1'],
+            context: [planningTimezone: 'America/New_York', tasks: [[id: 'task-1', ps: now.toString(), ti: 'Text },{ "quoted"\nnext'],
+                [id: 'task-2', dm: 45]], events: [[id:'event-1', ss:-60, es:120]]])
+        LlmTransportRequest captured
+        LlmHttpTransport transport = { r ->
+            captured = r
+            new LlmTransportResponse(200, [:], envelope(JsonOutput.toJson([schemaVersion: 1,
+                suggestionType: req.suggestionType, correlationId: req.correlationId, suggestions: []])))
+        } as LlmHttpTransport
+
+        when:
+        def result = new OpenAiCompatibleLlmGateway(cfg.ai, transport, { 'fixture-key' }).complete(req)
+        Map body = new JsonSlurper().parse(captured.body) as Map
+        Map input = new JsonSlurper().parseText(body.messages[1].content) as Map
+
+        then:
+        result.success
+        input.context.planningTimezone == 'America/New_York'
+        input.context.tasks == req.context.tasks
+        input.context.events == req.context.events
+        body.messages[1].content.readLines().findAll { it.startsWith('{"id":') }.size() == 3
+        !new String(captured.body, StandardCharsets.UTF_8).contains('\n')
+        input.constraints == [planningRangeStart: now.toString(), planningRangeEnd: now.plusSeconds(7200).toString(),
+            validationTime: now.toString(), maxOverrideExpiresAt: now.plusSeconds(31L * 86400).toString()]
+        body.messages[0].content.contains('daily_window')
+        body.messages[0].content.contains('not_before')
+        body.messages[0].content.contains('not_after')
+        !body.containsKey('tools')
+    }
+
     def "disabled default constructs no gateway makes no calls and example stays disabled"() {
         given:
         def cfg=config(null); def constructed=new AtomicInteger(); def called=new AtomicInteger()
@@ -234,6 +270,38 @@ class OpenAiGatewayAndIsolationSpec extends Specification {
         'large'     | LlmErrorClass.RESPONSE_TOO_LARGE
         'tools'     | LlmErrorClass.UNSAFE_OUTPUT
         'malformed' | LlmErrorClass.MALFORMED_JSON
+    }
+
+    def 'API-key validation errors log the rejected response without the request credential'() {
+        given:
+        def cfg = openAiConfig()
+        def records = []
+        def logger = org.apache.log4j.Logger.getLogger(LlmFailureLog.name)
+        def previousLevel = logger.level
+        logger.level = org.apache.log4j.Level.WARN
+        def handler = new org.apache.log4j.AppenderSkeleton() {
+            protected void append(org.apache.log4j.spi.LoggingEvent record) { records << record.renderedMessage }
+            boolean requiresLayout() { false }
+            void close() {}
+        }
+        logger.addAppender(handler)
+        def gateway = new OpenAiCompatibleLlmGateway(cfg.ai,
+            { r -> new LlmTransportResponse(200, [:], envelope('{"unexpected":"diagnostic answer"}')) } as LlmHttpTransport,
+            { 'private-transport-credential' })
+
+        when:
+        def result = gateway.complete(request(cfg))
+
+        then:
+        result.error.reasonCode == 'schema_violation'
+        records.size() == 1
+        records[0].contains('diagnostic answer')
+        records[0].contains('corr-1')
+        !records[0].contains('private-transport-credential')
+
+        cleanup:
+        logger?.removeAppender(handler)
+        logger.level = previousLevel
     }
 
     def "adapter maps timeout and never leaks exception credentials"() {

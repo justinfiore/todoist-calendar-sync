@@ -519,6 +519,34 @@ Sample logging config is `conf/log4j.groovy`:
 
 Run with a different log config by passing another file to `-l`.
 
+Application loggers use SLF4J with the existing reload4j backend. Startup bridges third-party
+Java Util Logging into the same appenders, even when the JVM's `logging.properties` has no handlers.
+CLI results/help remain on stdout and CLI errors remain on stderr. The sample config enables
+DEBUG for the application, keeps third-party libraries at INFO, and disables HTTP wire/header
+logging. Keep log files private; error-only LLM response captures can contain task text or reasoning.
+Packaged logging defaults to OFF before configuration so auth/QA commands retain clean output.
+
+For a planning cycle, correlate the thread name and run/plan IDs in these records:
+
+- `planning_inputs` / `planning_task`: horizon, timezone, source/candidate counts, eligibility gates,
+  duration, priority, source dates and confirmed temporary time constraints, without task prose.
+- `planning_retained`: protected placements and why they remain occupied.
+- `availability_window` / `availability_event` / `availability_slot` / `availability_summary`:
+  local-time working windows, classified event IDs/roles, all-day/transparency flags, buffers,
+  and computed free intervals. A visible calendar gap is not necessarily a computed free slot.
+- `placement_slot_rejected` / `placement_slot_evaluated`: duration/range exclusions, candidate-start
+  counts, rejection counts by constraint, weather, buffer or hard-commitment reservation, and the
+  best feasible score/interval per slot. Counts can overlap across members/constraints; they are
+  diagnostic observations, not unique rejected-task counts. Searches may repeat during stability checks.
+- `planning_result` / `planning_change` / `planning_unscheduled`: persisted candidate identity,
+  per-task keep/move/add intervals and unscheduled codes. A persisted candidate is not an application.
+- `feedback_interpretation` / `feedback_confirmation_ready` / `feedback_preview_refused` / `feedback_failed`: safe attempt metadata,
+  interpretation outcome, readiness for confirmation and refusal reason. No success response or prompt is logged.
+
+DEBUG also enables existing provider-request metadata and writer-lock diagnostics through the
+bounded asynchronous diagnostic queue. Diagnostic drop counters report incomplete coverage;
+logging never grants confirmation/application authority or changes retry/scheduling rules.
+
 ## Native Todoist recurrence
 
 SmartPlanner preserves Todoist's complete Due recurrence tuple and treats its natural-language rule

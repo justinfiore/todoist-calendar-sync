@@ -284,6 +284,13 @@ class SlackMessagingGateway implements MessagingWriteGateway {
         }
         Map page = message.metadata?.page instanceof Map ? message.metadata.page as Map : null
         blocks.addAll(SlackMessagePages.blocks(sections, "${message.proposalId ?: 'message'}-${page?.index ?: 1}"))
+        if (mode == MODE_CHAT_API && message.metadata.reviewMode && message.metadata.reviewReference) {
+            blocks << [type: 'actions', elements: [
+                [type: 'button', action_id: 'review_open', text: [type: 'plain_text', text: 'Review revision ' + message.metadata.reviewFacts.revision],
+                 value: message.metadata.reviewReference, style: 'primary'],
+                [type: 'button', action_id: 'review_full_text', text: [type: 'plain_text', text: 'Full text in thread'],
+                 value: message.metadata.reviewReference]]]
+        }
         List metaBits = []
         if (message.planId) {
             metaBits << "plan=${escapeAndBoundMeta(message.planId)}"

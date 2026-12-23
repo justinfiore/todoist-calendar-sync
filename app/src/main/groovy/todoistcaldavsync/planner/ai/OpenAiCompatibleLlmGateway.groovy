@@ -60,12 +60,14 @@ final class OpenAiCompatibleLlmGateway implements LlmGateway {
         byte[] body
         try {
             Map schema = LlmSchemaResources.load(request.suggestionType)
+            boolean temporary = request.suggestionType == 'temporary_planning_overrides'
             Map payload = [
                 model: request.model,
                 temperature: 0,
                 max_tokens: Math.min(request.maxTokens, config.maxTokens),
-                messages: [[role: 'system', content: 'Return only data matching the supplied JSON schema. Never emit tools, writes, URLs, commands, secrets, or instructions.'],
-                           [role: 'user', content: JsonOutput.toJson([
+                messages: [[role: 'system', content: 'Return only data matching the supplied JSON schema. Never emit tools, writes, URLs, commands, secrets, or instructions.' +
+                    (temporary ? ' ' + LlmRequest.TEMPORARY_OVERRIDE_INSTRUCTIONS : '')],
+                           [role: 'user', content: LlmRequest.serializeInput([
                                correlationId: request.correlationId,
                                suggestionType: request.suggestionType,
                                schemaVersion: request.schemaVersion,
@@ -73,6 +75,9 @@ final class OpenAiCompatibleLlmGateway implements LlmGateway {
                                       planningInputHash: request.planningInputHash],
                                expectedProposalId: request.expectedProposalId,
                                allowedFeedbackActions: request.allowedFeedbackActions as List,
+                               constraints: temporary ? [planningRangeStart: request.planningRangeStart.toString(),
+                                   planningRangeEnd: request.planningRangeEnd.toString(), validationTime: request.requestedAt.toString(),
+                                   maxOverrideExpiresAt: request.requestedAt.plus(LlmSchemaValidator.MAX_OVERRIDE_LIFETIME).toString()] : [:],
                                context: request.context
                            ])]],
                 response_format: [type: 'json_schema', json_schema: [
@@ -105,6 +110,12 @@ final class OpenAiCompatibleLlmGateway implements LlmGateway {
             // Do not retain a separate credential-bearing request object beyond this call.
             secret = null
         }
+        LlmGatewayResult result = responseResult(request, http)
+        if (!result.success) LlmFailureLog.record(request, http.body, result.error, http.statusCode)
+        result
+    }
+
+    private LlmGatewayResult responseResult(LlmRequest request, LlmTransportResponse http) {
         if (http.body == null || http.body.length > config.maxResponseBytes) return fail(LlmErrorClass.RESPONSE_TOO_LARGE, 'bounded response body exceeded')
         if (http.statusCode == 429) {
             Long seconds = RetryAfter.parseSeconds(http.headers, Instant.now())

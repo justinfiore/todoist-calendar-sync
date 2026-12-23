@@ -226,6 +226,11 @@ appointment is invented from a date-only Due or a legacy default time.
 
 Group splits retain maximal consecutive unchanged runs and leave gaps untouched. Completed
 departures get individual historical intervals, not a historical copy of the former full group.
+Newly observed completions prefix the retained event title with the plain text `✓ ` character,
+including the old occurrence of a recurring task. Active successors and unfinished group members
+remain unmarked. Existing historical events are not backfilled, and replaying a verified completion
+does not duplicate the prefix. Google Calendar controls the checkmark's text color with the title;
+the sync does not use a colored emoji or change Todoist task content.
 Eligible native successors project at fresh Todoist Due; undated/ineligible successors are reported.
 No split/departure changes residual Todoist Dues, native durations, Deadline or completion. Group
 resizes allocate positive whole minutes proportionally: [30,60] → 60 gives [20,40], [10,10] → 21
@@ -320,6 +325,16 @@ projections do not block themselves. Focus batching partitions by destination as
 context; sync itself never invents focus groups or work times. A mixed group with a protected member
 is retained whole, not partly moved. Missing required calendars or disagreeing membership/schedules
 withhold planning rather than treating unavailable time as free.
+
+Temporary feedback cannot override these protections. If a confirmed time request conflicts with a
+retained placement, revision generation keeps that placement, continues planning other work, and
+records the task, protected interval, protection reason and unfulfilled request. The shared brief and
+native review expose **Feedback not satisfied**, separate from Deadline risks. Each affected task
+also emits a `smartplanner temporary_feedback_not_satisfied` warning with candidate/task IDs,
+interval, timezone, protection and constraint values, without task titles or raw feedback/model text.
+Generation reuses the exact persisted, validated feedback confirmed in preview and rebinds it to
+fresh provider inputs deterministically; it does not ask the LLM to reinterpret it. Application still
+requires review of the exact successor and fresh source-snapshot checks.
 
 Every routed proposal stores and hashes its original Due, native/resolved duration, occurrence,
 routing fingerprint and current resource/membership snapshots separately from proposed intervals.
@@ -550,6 +565,10 @@ Back up all four together. Do not share one directory between different planner 
 ## Planning inputs
 
 `timezone`, `availability.working_windows`, calendar defaults/rules, task labels/durations/contexts,
+`planner.availability.include_all_day_events` defaults to true. Set it to false to ignore every
+all-day event when calculating availability, including an all-day event promoted to `hard_blocker`
+by a name rule. Timed events are unchanged. A missing or non-boolean value is a configuration error
+when the key is present; omitting the key preserves the default.
 batching, and stability are consumed by the deterministic scheduler. Live Todoist tasks are
 normalized, `@manual` tasks are excluded, live CalDAV events retain configured calendar names, and
 the latest persisted plan is the default stability baseline. Set

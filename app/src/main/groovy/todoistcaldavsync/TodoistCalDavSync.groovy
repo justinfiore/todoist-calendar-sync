@@ -4,7 +4,7 @@ import org.apache.commons.codec.binary.Base32
 import java.time.*;
 import org.apache.commons.lang3.*
 import java.text.ParseException;
-import org.apache.log4j.*
+import org.apache.log4j.PropertyConfigurator
 import groovy.util.logging.*
 import groovy.yaml.YamlSlurper
 import groovy.yaml.YamlBuilder
@@ -74,7 +74,7 @@ import com.google.api.client.googleapis.javanet.GoogleNetHttpTransport
 import org.apache.commons.io.output.AppendableWriter
 
 
-@Log4j
+@Slf4j
 class TodoistCalDavSync {
 
     public static void showHelp(cli) {
@@ -178,6 +178,9 @@ class TodoistCalDavSync {
             if (!(operation in authOperations)) {
                 def logConfig = new ConfigSlurper().parse(new File(options.l.toString()).toURI().toURL())
                 PropertyConfigurator.configure(logConfig.toProperties())
+                org.slf4j.bridge.SLF4JBridgeHandler.removeHandlersForRootLogger()
+                java.util.logging.Logger.getLogger('').level = java.util.logging.Level.ALL
+                org.slf4j.bridge.SLF4JBridgeHandler.install()
                 log.info('----------------------------------------------------------------')
             }
             Set<String> supportedOperations = ['legacy-sync', 'planner-daemon', 'planner-sync', 'planner-sync-preview', 'planner-migrate', 'capacity', 'preview', 'apply', 'apply-safe',

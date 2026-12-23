@@ -10,6 +10,8 @@ import com.slack.api.socket_mode.SocketModeClient.Backend
 import com.slack.api.bolt.socket_mode.SocketModeApp
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.adapters.SlackMessagePages
 import todoistcaldavsync.planner.adapters.SlackMessagingGateway
 import todoistcaldavsync.planner.domain.DeliveryReceipt
@@ -34,6 +36,7 @@ import java.util.function.Consumer
 
 /** Slack Socket Mode inbound events plus channel/thread Web API delivery. */
 final class SlackSocketModeMessagingSurface implements MessagingSurface {
+    private static final Logger LOG = LoggerFactory.getLogger(SlackSocketModeMessagingSurface)
     private static enum Admission { ACCEPTED, INVALID, BUSY }
     private final Map config
     private final Closure<String> envLookup
@@ -49,6 +52,12 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
     private volatile SocketModeApp socketModeApp
     private SlackMessagingGateway outbound
     private String botToken
+    private String teamId
+    private Closure<Map> reviewResolver
+    private final ExecutorService reviewCallbacks = boundedLane(16, 'smartplanner-slack-review')
+    private final Map<String, Map> reviewSessions = new java.util.concurrent.ConcurrentHashMap<>()
+
+    void configureReview(Closure<Map> resolver) { reviewResolver = resolver }
 
     SlackSocketModeMessagingSurface(Map config,
                                     Closure<String> envLookup = { String name -> System.getenv(name) },
@@ -124,6 +133,8 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
             }
         }
         this.outbound = new SlackMessagingGateway(outboundOptions)
+        this.teamId = callApi('auth.test', [:]).team_id?.toString()
+        if (!teamId) throw new SlackSurfaceException('Slack workspace identity is unavailable')
 
         this.socketModeApp = new SocketModeApp(appToken, Backend.JavaWebSocket, createSlackApp())
         this.socketModeApp.startAsync()
@@ -162,7 +173,190 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                 bot: e.botId != null || e.subtype == 'bot_message'))
             return admission == Admission.BUSY ? busyResponse() : ctx.ack()
         }
+        app.blockAction(java.util.regex.Pattern.compile('review_.*')) { req, ctx ->
+            boolean accepted = enqueueReview(sdkPayload(req.payload))
+            accepted ? ctx.ack() : busyResponse()
+        }
+        app.viewSubmission('review_feedback') { req, ctx ->
+            boolean accepted = enqueueReview(sdkPayload(req.payload))
+            // Keep the form open while interpretation runs. No slow inference in Slack's ack deadline.
+            Response.json(200, [response_action: 'errors',
+                errors: [feedback: accepted ? '⏳ Interpreting your feedback… The popup will show progress and the result.' :
+                    'Busy; nothing accepted. Try again.']])
+        }
         app
+    }
+
+    private static Map sdkPayload(Object payload) {
+        new JsonSlurper().parseText(com.slack.api.util.json.GsonFactory.createSnakeCase().toJson(payload)) as Map
+    }
+
+    private boolean enqueueReview(Map payload) {
+        long admittedAt = System.nanoTime()
+        payload.reviewDeadline = admittedAt + 2_000_000_000L
+        try {
+            reviewCallbacks.execute({
+                try {
+                    if (payload.trigger_id && !payload.view && System.nanoTime() - admittedAt > 2_000_000_000L) {
+                        reviewFallback(payload, 'Review trigger expired. Click Review again, or request full text.')
+                    } else handleReview(payload)
+                } catch (Throwable ignored) {
+                    reviewFallback(payload, 'Review could not open or update. Click Review again, or request full text.')
+                }
+            } as Runnable)
+            true
+        } catch (java.util.concurrent.RejectedExecutionException ignored) { false }
+    }
+
+    /** Local-only read lane. Resolver authorizes retained data; all side effects enter the daemon work lane. */
+    void handleReview(Map payload) {
+        if (!teamId || payload.team?.id != teamId || !reviewResolver) return
+        reviewSessions.entrySet().removeIf { it.value.expiresAt < System.currentTimeMillis() }
+        String actor = payload.user?.id
+        Map action = payload.actions ? payload.actions[0] as Map : [:]
+        String name = payload.type == 'view_submission' ? 'preview' : action.action_id?.toString()?.replaceFirst('^review_', '')
+        String oldToken = payload.view?.private_metadata
+        Map prior = oldToken ? reviewSessions[oldToken] : null
+        if (oldToken && (!prior || prior.actor != actor || prior.team != teamId || prior.viewId != payload.view?.id)) {
+            reviewFallback(payload, 'This private review expired. Reopen the candidate from its shared brief.')
+            return
+        }
+        Map session = prior ? new LinkedHashMap(prior) : [actor: actor, team: teamId,
+            reference: action.value, channel: payload.channel?.id, thread: payload.message?.thread_ts ?: payload.message?.ts,
+            state: [:]]
+        session.state = new LinkedHashMap(session.state as Map)
+        Map review = reviewResolver.call(session.reference, actor, session.channel, session.thread)
+        if (!review) {
+            reviewFallback(payload, 'This candidate is unavailable or access was denied. No action was taken.')
+            return
+        }
+        if (name == 'latest') {
+            if (!review.latestReference) return
+            session.reference = review.latestReference
+            session.channel = review.latestChannel ?: session.channel
+            session.thread = review.latestThread ?: session.thread
+            review = reviewResolver.call(session.reference, actor, session.channel, session.thread)
+            if (!review) return
+            session.state = [:]
+        }
+        Map state = session.state
+        state.remove('notice')
+        if (name == 'details' || name == 'full_text' || name in ['preview', 'generate', 'apply']) {
+            if (name == 'apply' && state.screen != 'apply') return
+            if (name == 'generate' && state.screen != 'confirm_feedback') return
+            if (name == 'preview' && state.screen != 'feedback') return
+            String feedback = name == 'preview' ? payload.view?.state?.values?.feedback?.request?.value?.toString() : ''
+            if (name == 'preview') state.feedbackText = feedback ?: ''
+            String token = oldToken ?: "${session.reference}:details"
+            MessagingEvent intent = new MessagingEvent(eventId: "review:${actor}:${token}:${name}", type: 'review_intent',
+                actorId: actor, channelId: session.channel, threadTs: session.thread,
+                text: feedback, review: [reference: session.reference, intent: name, workspace: teamId,
+                    confirmationHash: state.confirmationHash, sessionToken: oldToken])
+            boolean queued = enqueue(intent)
+            if (!queued) {
+                state.notice = 'Busy; no request accepted. Try again.'
+            } else {
+                state.notice = name in ['preview', 'generate'] ? null :
+                    'Request queued. The shared thread will report accepted work and its actual outcome. Closing does not cancel work.'
+                if (name == 'preview') state.screen = 'interpreting'
+                if (name == 'generate') state.putAll([screen: 'revision_status', revisionPhase: 'queued', revisionMessage: null])
+                if (name == 'apply') state.screen = 'plan'
+            }
+            if (!oldToken) return
+            // Keep the same token while asynchronous interpretation/generation updates this view.
+            if (name in ['preview', 'generate']) {
+                showReview(review, session, null, payload.view?.id?.toString(), payload.view?.hash?.toString(), oldToken, queued)
+                return
+            }
+        } else if (name == 'section') {
+            String selected = action.selected_option?.value
+            if (!SlackReviewViews.SECTIONS.containsKey(selected)) return
+            state.putAll([section: selected, page: 0, screen: 'plan'])
+        } else if (name == 'date') {
+            String date = action.selected_date
+            def f = review.message.metadata.reviewFacts
+            def day = java.time.LocalDate.parse(date)
+            def zone = java.time.ZoneId.of(f.zone)
+            if (day < Instant.parse(f.rangeStart).atZone(zone).toLocalDate() || day > Instant.parse(f.rangeEnd).atZone(zone).toLocalDate()) {
+                state.notice = 'Choose a date within the reviewed range.'
+            } else state.putAll([date: date, page: 0])
+        } else if (name == 'next' || name == 'previous') state.page = ((state.page ?: 0) as int) + (name == 'next' ? 1 : -1)
+        else if (name == 'detail_next' || name == 'detail_previous') state.detailPage = ((state.detailPage ?: 0) as int) + (name == 'detail_next' ? 1 : -1)
+        else if (name?.startsWith('task_')) {
+            int index = Integer.parseInt(name.substring(5))
+            if (index < 0 || index >= (state.visible ?: []).size()) return
+            state.putAll([entry: state.visible[index], screen: 'detail', detailPage: 0])
+        } else if (name in ['risks', 'feedback_conflicts']) state.putAll([section: name, page: 0, screen: 'plan'])
+        else if (name == 'unchanged') { state.includeUnchanged = !state.includeUnchanged; state.page = 0 }
+        else if (name == 'reasoning') { state.detailedReasoning = !state.detailedReasoning; state.page = 0 }
+        else if (name == 'back') state.screen = 'plan'
+        else if (name == 'confirm_apply') state.screen = 'apply'
+        else if (name == 'feedback') state.putAll([screen: 'feedback', detailPage: 0])
+        else if (!(name in ['open', 'latest'])) return
+        if (!payload.view && payload.reviewDeadline && System.nanoTime() > (payload.reviewDeadline as long)) {
+            reviewFallback(payload, 'Review trigger expired. Click Review again, or request full text.')
+            return
+        }
+        showReview(review, session, payload.trigger_id?.toString(), payload.view?.id?.toString(), payload.view?.hash?.toString(), oldToken)
+    }
+
+    private void showReview(Map review, Map session, String trigger, String viewId, String hash, String oldToken,
+                            boolean preserveToken = false) {
+        if (reviewSessions.size() >= 256 && !oldToken) throw new SlackSurfaceException('Review session capacity reached')
+        String token = preserveToken && oldToken ? oldToken : UUID.randomUUID().toString()
+        Map view = SlackReviewViews.view(review, session.state as Map, token)
+        Map request = viewId ? [view_id: viewId, view: view] : [trigger_id: trigger, view: view]
+        if (hash) request.hash = hash
+        Map result = callApi(viewId ? 'views.update' : 'views.open', request)
+        if (result.ok != true) throw new SlackSurfaceException('Slack review unavailable; use candidate-bound full text')
+        session.viewId = result.view?.id ?: viewId
+        session.viewHash = result.view?.hash
+        session.expiresAt = System.currentTimeMillis() + 30 * 60_000L
+        reviewSessions[token] = session
+        if (oldToken && oldToken != token) reviewSessions.remove(oldToken)
+    }
+
+    /** Cosmetic only; accepted work never depends on a live browsing session or a successful view update. */
+    void reviewResult(MessagingEvent event, Map result) {
+        // Serialize with loading/navigation updates so a fast result cannot be overwritten by loading.
+        try {
+            reviewCallbacks.execute({
+                String token = event.review.sessionToken
+                if (!token) return
+                Map prior = reviewSessions[token]
+                if (!prior || prior.actor != event.actorId) return
+                Map review = reviewResolver.call(prior.reference, prior.actor, prior.channel, prior.thread)
+                if (!review) return
+                Map session = new LinkedHashMap(prior)
+                session.state = new LinkedHashMap(prior.state as Map) + result
+                try { showReview(review, session, null, prior.viewId?.toString(), prior.viewHash?.toString(), token,
+                    result.screen == 'revision_status') }
+                catch (Throwable ignored) { /* shared receipts and fallback remain authoritative */ }
+            } as Runnable)
+        } catch (java.util.concurrent.RejectedExecutionException ignored) { /* shared receipt remains authoritative */ }
+    }
+
+    void refreshReview(Message complete, String reference, String channel, String rootTs, String status) {
+        Message brief = SlackReviewViews.brief(complete, reference, status)
+        Map payload = new JsonSlurper().parseText(outbound.buildPayload(brief, channel)) as Map
+        payload.ts = rootTs
+        payload.remove('thread_ts')
+        Map result = callApi('chat.update', payload)
+        if (result.ok != true) throw new SlackSurfaceException('Shared brief refresh failed; use successor receipt')
+    }
+
+    private void reviewFallback(Map payload, String explanation) {
+        String channel = payload.channel?.id
+        String user = payload.user?.id
+        String text = explanation + ' Use the exact `details <proposal-id> <hash-prefix>` command shown in the proposal brief.'
+        try {
+            if (payload.view?.id) {
+                callApi('views.update', [view_id: payload.view.id, hash: payload.view.hash,
+                    view: [type: 'modal', title: SlackReviewViews.plain('Review unavailable'), close: SlackReviewViews.plain('Close'),
+                        blocks: [SlackReviewViews.section(SlackReviewViews.escape(text))]]])
+            } else if (channel && user) callApi('chat.postEphemeral', [channel: channel, user: user, text: text])
+        }
+        catch (Throwable ignored) { }
     }
 
     @Override
@@ -235,6 +429,8 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                 socketModeApp = null
             }
             callbacks.shutdown()
+            reviewCallbacks.shutdown()
+            reviewSessions.clear()
             if (ownsInformationalCallbacks) informationalCallbacks.shutdown()
         }
         if (enteredCallbacks.contains(Thread.currentThread())) return
@@ -274,7 +470,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
         if (event == null) return Admission.INVALID
         int maxChars = (config.maxEventTextChars ?: 4000) as int
         if ((event.text ?: '').length() > maxChars) {
-            System.err.println("SmartPlanner ignored oversized Slack event ${event.eventId ?: 'unknown'}")
+            LOG.warn("SmartPlanner ignored oversized Slack event ${event.eventId ?: 'unknown'}".toString())
             return Admission.INVALID
         }
         ExecutorService lane = !recovering && informationalCommand(event) ? informationalCallbacks : callbacks
@@ -291,7 +487,7 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
                         todoistcaldavsync.planner.observability.RunDiagnostics.admitted(workId) { handler?.accept(event) }
                         return
                     } catch (Throwable t) {
-                        System.err.println("SmartPlanner Slack event attempt ${attempt} failed: ${t.class.simpleName}: ${t.message}")
+                        LOG.warn("SmartPlanner Slack event attempt ${attempt} failed: ${t.class.simpleName}".toString())
                         if (recovering || attempt == 3) return
                         try { Thread.sleep(100L * attempt) }
                         catch (InterruptedException interrupted) {
@@ -426,12 +622,13 @@ final class SlackSocketModeMessagingSurface implements MessagingSurface {
     private Map callApi(String method, Map payload) {
         if (apiTransport != null) return apiTransport.call(method, payload, botToken) as Map
         byte[] body = JsonOutput.toJson(payload).getBytes(StandardCharsets.UTF_8)
+        Duration timeout = Duration.ofSeconds(method == 'views.open' ? 1 : 10)
         HttpRequest request = HttpRequest.newBuilder(URI.create("https://slack.com/api/${method}"))
-            .timeout(Duration.ofSeconds(10))
+            .timeout(timeout)
             .header('Authorization', "Bearer ${botToken}")
             .header('Content-Type', 'application/json; charset=utf-8')
             .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build()
-        HttpResponse<InputStream> response = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
+        HttpResponse<InputStream> response = HttpClient.newBuilder().connectTimeout(timeout).build()
             .send(request, HttpResponse.BodyHandlers.ofInputStream())
         byte[] responseBody = readBounded(response.body(), 1_048_576L)
         if (response.statusCode() < 200 || response.statusCode() >= 300) {

@@ -1,6 +1,7 @@
 package todoistcaldavsync.planner.recurrence
 
-import org.apache.log4j.Logger
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.adapters.TodoistCommandState
 import todoistcaldavsync.planner.adapters.TodoistLifecycleGateway
 import todoistcaldavsync.planner.config.PlannerConfig
@@ -11,7 +12,7 @@ import todoistcaldavsync.planner.domain.Task
  * It preserves the provider-owned recurrence tuple and all non-due task state.
  */
 final class GuardedRecurringDueUpdate {
-    private static final Logger LOG = Logger.getLogger(GuardedRecurringDueUpdate)
+    private static final Logger LOG = LoggerFactory.getLogger(GuardedRecurringDueUpdate)
     private static final List<String> DUE_FIELDS =
         Collections.unmodifiableList(['date', 'string', 'is_recurring', 'lang', 'timezone'])
 

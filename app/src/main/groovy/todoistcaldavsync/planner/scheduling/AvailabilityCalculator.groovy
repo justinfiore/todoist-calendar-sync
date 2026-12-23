@@ -1,10 +1,14 @@
 package todoistcaldavsync.planner.scheduling
 
+import groovy.json.JsonOutput
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import todoistcaldavsync.planner.config.PlannerConfig
 import todoistcaldavsync.planner.domain.CalendarEvent
 import todoistcaldavsync.planner.domain.EventRole
 import todoistcaldavsync.planner.domain.PlanningExplanation
 import todoistcaldavsync.planner.domain.TimeSlot
+import todoistcaldavsync.planner.observability.RunDiagnostics
 
 import java.time.Instant
 import java.time.LocalDate
@@ -19,6 +23,7 @@ import java.time.ZonedDateTime
  * so planner-owned blocks are not double-booked; they remain explainable).
  */
 class AvailabilityCalculator {
+    private static final Logger LOG = LoggerFactory.getLogger(AvailabilityCalculator)
     private final PlannerConfig config
 
     AvailabilityCalculator(PlannerConfig config) {
@@ -49,7 +54,18 @@ class AvailabilityCalculator {
         List<CalendarEvent> informational = []
         List<CalendarEvent> managed = []
 
-        events.each { ev ->
+        events.findAll { ev ->
+            if (ev.allDay && !config.includeAllDayEvents) {
+                explanations << PlanningExplanation.of(
+                    'all_day_event_ignored',
+                    "All-day event '${ev.title}' on ${ev.calendarName} is ignored by planner.availability.include_all_day_events",
+                    'event', ev.id,
+                    [role: ev.role?.configValue, matchedRuleName: ev.matchedRuleName, allDay: true, transparent: ev.transparent]
+                )
+                return false
+            }
+            true
+        }.each { ev ->
             switch (ev.role) {
                 case EventRole.HARD_BLOCKER:
                     hardIntervals << new Interval(ev.bufferedStart(), ev.bufferedEnd(), ev)
@@ -119,6 +135,35 @@ class AvailabilityCalculator {
 
         long usableMinutes = sumMinutes(annotated)
         long softPenalizedMinutes = sumMinutes(annotated.findAll { it.softBlocked })
+
+        if (LOG.isDebugEnabled()) {
+            workingSlots.each { slot ->
+                LOG.debug('smartplanner availability_window ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    start: slot.start.atZone(zone).toString(), end: slot.end.atZone(zone).toString()]))
+            }
+            events.each { event ->
+                LOG.debug('smartplanner availability_event ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    eventId: event.id, calendarName: event.calendarName,
+                    role: event.role?.configValue, unknownCalendar: event.unknownCalendar,
+                    allDay: event.allDay, transparent: event.transparent, matchedRule: event.matchedRuleName,
+                    allDayIgnored: event.allDay && !config.includeAllDayEvents,
+                    start: event.start.atZone(zone).toString(), end: event.end.atZone(zone).toString(),
+                    bufferBeforeMinutes: event.bufferBeforeMinutes, bufferAfterMinutes: event.bufferAfterMinutes]))
+            }
+            annotated.each { slot ->
+                LOG.debug('smartplanner availability_slot ' + JsonOutput.toJson([
+                    runId: RunDiagnostics.current()?.runId,
+                    start: slot.start.atZone(zone).toString(), end: slot.end.atZone(zone).toString(),
+                    minutes: java.time.Duration.between(slot.start, slot.end).toMinutes(), softBlocked: slot.softBlocked]))
+            }
+            LOG.debug('smartplanner availability_summary ' + JsonOutput.toJson([
+                runId: RunDiagnostics.current()?.runId,
+                rangeStart: rangeStart.toString(), rangeEnd: rangeEnd.toString(), timezone: zone.id,
+                workingSlots: workingSlots.size(), freeSlots: annotated.size(), usableMinutes: usableMinutes,
+                softPenalizedMinutes: softPenalizedMinutes]))
+        }
 
         return new AvailabilityResult(
             annotated,
